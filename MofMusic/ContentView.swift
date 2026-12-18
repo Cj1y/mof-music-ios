@@ -274,7 +274,7 @@ struct GlassCircleMenu<Content: View>: View {
 }
 
 struct ContentView: View {
-    @StateObject private var state = AppState()
+    @ObservedObject private var state = AppState.shared
     @State private var showPlayer = false
     @State private var tab = 0
     var body: some View {
@@ -398,10 +398,35 @@ struct MiniPlayer: View {
 enum CoverMemory {
     static let cache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
-        c.countLimit = 400
-        c.totalCostLimit = 64 * 1024 * 1024
+        c.countLimit = 600
+        c.totalCostLimit = 96 * 1024 * 1024
         return c
     }()
+    /// 同一张封面同时只下一次：列表里几十行同图/同专辑一起出现时，
+    /// 以前每行各下一份，慢还闪
+    private static var inflight: [String: Task<UIImage?, Never>] = [:]
+    private static let lock = NSLock()
+    static func task(for key: String,
+                     make: @escaping () async -> UIImage?) -> Task<UIImage?, Never> {
+        lock.lock(); defer { lock.unlock() }
+        if let t = inflight[key] { return t }
+        let t = Task<UIImage?, Never> {
+            let img = await make()
+            lock.lock(); inflight[key] = nil; lock.unlock()
+            return img
+        }
+        inflight[key] = t
+        return t
+    }
+    /// 封面地址归一：网易云同一张图带 ?param=140y140 / 300y300
+    /// 是同一张，缓存只记一份，不然列表小图和播放页大图各存一份、
+    /// 还互相顶掉，打开就消失再出现
+    static func normalize(_ url: String) -> String {
+        var u = url.trimmingCharacters(in: .whitespaces)
+        if u.hasPrefix("http://") { u = "https://" + u.dropFirst(7) }
+        if let q = u.firstIndex(of: "?") { u = String(u[..<q]) }
+        return u
+    }
 }
 
 struct CoverImage: View {
@@ -415,7 +440,7 @@ struct CoverImage: View {
     // 缓存只按封面地址记，不按尺寸：列表小图、播放页大图、横屏、
     // 沉浸缩放用的是同一张，进播放页/转屏/缩放直接摆出来，不先空一下。
     // 图不够大时先摆已有的，后台再解大图换上，只变清、不闪空。
-    private var memoryKey: String { url }
+    private var memoryKey: String { CoverMemory.normalize(url) }
     var body: some View {
         Group {
             if let shown = (loadedURL == url ? image : nil)
@@ -449,27 +474,36 @@ struct CoverImage: View {
             // 已有图够大就不用再解；不够大先摆着，下面后台解大图换上
             if hit.size.width * hit.scale >= maxPixel * 0.9 { return }
         }
-        let key = "cover:" + wantURL
+        let key = "cover:" + memoryKey
         let disk = state.coverCache
         let memKey = memoryKey
-        // 读盘、下载、解码、存盘全在后台，主线程只收图：
-        // 以前在主线程逐行解码，滑列表一顿一顿。
-        let img = await Task.detached(priority: .userInitiated) { () -> UIImage? in
-            var data = disk.data(for: key)
-            if data == nil {
-                var req = URLRequest(url: u)
-                req.setValue(API.ua, forHTTPHeaderField: "User-Agent")
-                data = try? await URLSession.shared.data(for: req).0
-                if let data, data.count <= 1_500_000 {
-                    disk.store(data: data, for: key)
-                    disk.prune(limitBytes: 256_000_000)
+        // 本地有就直接用本地，不重下、不消失再出现；
+        // 封面缓存不再自动清（以前 256MB 上限一到就删最久没用的，
+        // 350 张过会儿变 200 多），只在设置里手动清除。
+        let img = await CoverMemory.task(for: memKey) {
+            await Task.detached(priority: .userInitiated) { () -> UIImage? in
+                var data = disk.data(for: key)
+                if data == nil {
+                    var req = URLRequest(url: u)
+                    req.setValue(API.ua, forHTTPHeaderField: "User-Agent")
+                    if let (raw, resp) = try? await URLSession.shared.data(for: req),
+                       (resp as? HTTPURLResponse)?.statusCode == 200,
+                       let img = downsampledImage(data: raw, maxPixel: 900),
+                       let jpg = img.jpegData(compressionQuality: 0.82) {
+                        // 存缩小后的图，不存几 MB 原图；坏图/404 页不存
+                        data = jpg
+                        disk.store(data: jpg, for: key)
+                    }
                 }
-            }
-            guard let data, let decoded = downsampledImage(data: data, maxPixel: maxPixel)
-            else { return nil }
-            let cost = Int(decoded.size.width * decoded.size.height * 4)
-            CoverMemory.cache.setObject(decoded, forKey: memKey as NSString, cost: cost)
-            return decoded
+                guard let data, let decoded = downsampledImage(data: data, maxPixel: maxPixel)
+                else {
+                    disk.remove(key)   // 坏缓存删掉，下次重新下
+                    return nil
+                }
+                let cost = Int(decoded.size.width * decoded.size.height * 4)
+                CoverMemory.cache.setObject(decoded, forKey: memKey as NSString, cost: cost)
+                return decoded
+            }.value
         }.value
         guard !Task.isCancelled, wantURL == url, let img else { return }
         image = img
@@ -582,6 +616,11 @@ struct HomeView: View {
     @State private var loading = false
     var body: some View {
         NavigationStack {
+            if state.homeStyle == "瀑布" {
+                WaterfallView(songs: waterfallSongs, showPlayer: $showPlayer)
+                    .toolbar(.hidden, for: .navigationBar)
+                    .task { await load() }
+            } else {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
@@ -725,7 +764,20 @@ struct HomeView: View {
                 .refreshable { await load() }
                 .onChange(of: state.uid) { _ in Task { await load() } }
             }
+            }
         }
+    }
+    private var waterfallSongs: [Song] {
+        let base: [Song]
+        switch state.homeMode {
+        case "我喜欢的音乐": base = likedSongs
+        case "Mof歌单": base = state.localPlaylists.first?.songs ?? []
+        default: base = recommend
+        }
+        var seen = Set<String>()
+        let clean = base.filter { !$0.cover.isEmpty && seen.insert($0.key).inserted }
+        // 打乱一次的固定顺序（按 key 哈希排，不每次刷新重洗乱跳）
+        return clean.sorted { $0.key.hashValue < $1.key.hashValue }
     }
     private func load() async {
         // 主页模式存了旧值/怪值就回到推荐，不让主页整页消失
@@ -1036,6 +1088,8 @@ struct PlaylistsView: View {
     @EnvironmentObject var state: AppState
     @Binding var showPlayer: Bool
     @State private var showNew = false
+    @State private var showImport = false
+    @State private var showExportAll = false
     var body: some View {
         NavigationStack {
             ScrollViewReader { proxy in
@@ -1049,6 +1103,12 @@ struct PlaylistsView: View {
                             GlassCircleMenu {
                                 Button { showNew = true } label: {
                                     Label("新建歌单", systemImage: "plus")
+                                }
+                                Button { showImport = true } label: {
+                                    Label("导入歌单", systemImage: "square.and.arrow.down")
+                                }
+                                Button { showExportAll = true } label: {
+                                    Label("导出全部歌单", systemImage: "square.and.arrow.up")
                                 }
                             }
                         }
@@ -1074,9 +1134,8 @@ struct PlaylistsView: View {
                         groupCard {
                             ForEach(Array(state.localPlaylists.enumerated()), id: \.element.id) { i, pl in
                                 NavigationLink {
-                                    SongListView(title: pl.name, cover: pl.songs.first?.cover ?? "",
-                                                 localCoverId: pl.id,
-                                                 songs: pl.songs, showPlayer: $showPlayer)
+                                    LocalPlaylistDetailView(playlistId: pl.id,
+                                                            showPlayer: $showPlayer)
                                 } label: {
                                     playlistRow(cover: pl.songs.first?.cover ?? "",
                                                 localCoverId: pl.id,
@@ -1118,6 +1177,12 @@ struct PlaylistsView: View {
                 .toolbar(.hidden, for: .navigationBar)
                 .sheet(isPresented: $showNew) {
                     NewPlaylistSheet().environmentObject(state)
+                }
+                .sheet(isPresented: $showImport) {
+                    ImportSheet().environmentObject(state)
+                }
+                .sheet(isPresented: $showExportAll) {
+                    ExportSheet(text: state.exportText(), title: "全部歌单")
                 }
             }
         }
@@ -1295,9 +1360,9 @@ struct SearchView: View {
     @State private var source = "netease"
     @State private var results: [Song] = []
     @State private var artists: [ArtistInfo] = []
-    @State private var chartName = ""
-    @State private var chart: [Song] = []
-    @State private var recommend: [Song] = []
+    @State private var chartName = SeedData.chartName
+    @State private var chart: [Song] = SeedData.chart
+    @State private var recommend: [Song] = SeedData.searchRecommend
     @State private var searching = false
     @State private var searched = false
     @State private var offset = 0
@@ -1370,7 +1435,7 @@ struct SearchView: View {
                                     HStack(spacing: 18) {
                                         ForEach(artists.prefix(8)) { artist in
                                             NavigationLink {
-                                                ArtistView(artist: artist, showPlayer: $showPlayer)
+                                                ArtistPageView(artist: artist, showPlayer: $showPlayer)
                                             } label: {
                                                 VStack(spacing: 6) {
                                                     CoverImage(url: artist.cover, size: 64)
@@ -1638,7 +1703,9 @@ struct SettingsView: View {
                                         ("Mof歌单", "Mof歌单")],
                               selected: state.homeMode) { state.homeMode = $0; state.persist() }
                     rowDivider
-                    valueRow("主页样式", state.homeStyle)
+                    choiceRow("主页样式", value: state.homeStyle,
+                              options: [("默认", "默认"), ("瀑布", "瀑布")],
+                              selected: state.homeStyle) { state.homeStyle = $0; state.persist() }
                 }
 
                 settingsGroup("播放页和歌词") {
@@ -1646,7 +1713,9 @@ struct SettingsView: View {
                               options: [("极简", "极简"), ("经典", "经典")],
                               selected: state.playerStyle) { state.playerStyle = $0; state.persist() }
                     rowDivider
-                    valueRow("横屏播放样式", state.landStyle)
+                    choiceRow("横屏播放样式", value: state.landStyle,
+                              options: [("跟随", "跟随"), ("空间", "空间"), ("蒙太奇", "蒙太奇")],
+                              selected: state.landStyle) { state.landStyle = $0; state.persist() }
                     rowDivider
                     Toggle("歌词居左", isOn: $state.lyricLeft)
                         .font(.system(size: 17))
@@ -2048,6 +2117,7 @@ struct PlayerView: View {
     @State private var immersive = false
     @State private var immersiveTask: Task<Void, Never>? = nil
     @State private var wakeSwallowDrag = false
+    @State private var landscapeNow = false
 
     private var minimal: Bool { state.playerStyle == "极简" }
     /// 沉浸照网页：播放页 6 秒没操作就藏控件。经典藏歌名/进度/控件/译，
@@ -2139,7 +2209,13 @@ struct PlayerView: View {
                         .allowsHitTesting(false)
                 }
 
-                if landscape {
+                if landscape, state.landStyle == "空间" {
+                    SpacePlayerView(onQueue: { showQueue = true },
+                                    onClose: { dismiss() })
+                } else if landscape, state.landStyle == "蒙太奇" {
+                    MontagePlayerView(onQueue: { showQueue = true },
+                                      onClose: { dismiss() })
+                } else if landscape {
                     landscapePlayer(geo)
                 } else {
                 VStack(spacing: 0) {
@@ -2361,9 +2437,11 @@ struct PlayerView: View {
                 }
             }
             .onChange(of: landscape) { isLand in
+                landscapeNow = isLand
                 // 横屏封面和歌词同屏，不再分封面页/歌词页
                 if isLand { showLyrics = false }
             }
+            .onAppear { landscapeNow = landscape }
             // 播放页屏内：整页钳在屏幕里，封面/歌词/背景都不出边不被切
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
@@ -2444,7 +2522,7 @@ struct PlayerView: View {
                         }
                     }
                 },
-            including: showLyrics ? .none : .all
+            including: (showLyrics || (landscapeNow && state.landStyle != "跟随")) ? .none : .all
         )
         .sheet(isPresented: $showQueue) {
             NavigationStack {
@@ -2951,10 +3029,16 @@ struct LyricsView: View {
                             // 文字只占实际宽度，行其余地方是空白热区
                             WrapWidthLayout {
                                 VStack(alignment: state.lyricLeft ? .leading : .center, spacing: 3) {
-                                    Text(line.text)
-                                        .font(.system(size: size,
-                                                      weight: minimal ? .heavy : .bold))
-                                        .multilineTextAlignment(state.lyricLeft ? .leading : .center)
+                                    if active, line.words.count > 1 {
+                                        WordLyricText(line: line, size: size,
+                                                      weight: minimal ? .heavy : .bold,
+                                                      alignment: state.lyricLeft ? .leading : .center)
+                                    } else {
+                                        Text(line.text)
+                                            .font(.system(size: size,
+                                                          weight: minimal ? .heavy : .bold))
+                                            .multilineTextAlignment(state.lyricLeft ? .leading : .center)
+                                    }
                                     if player.showTranslation && !line.translation.isEmpty {
                                         Text(line.translation)
                                             .font(.system(size: size * 0.66, weight: .semibold))

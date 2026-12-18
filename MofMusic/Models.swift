@@ -32,6 +32,30 @@ struct PlaylistInfo: Codable, Identifiable, Hashable {
 /// 主页缓存：每次拿到一版今日推荐 / 推荐歌单就存下来，
 /// 下次打开先摆缓存的，后台再刷新换新版，不会先空着再突然冒出来。
 /// 刷新失败或拿到空的，就留着缓存那版，不清空。
+/// 预装首屏数据：公开推荐/排行打包进 App，第一次打开、没网、
+/// 接口慢时主页和搜索也有东西，不空不闪。拿到真数据就换真数据，
+/// 这不是用户数据，也不冒充同步结果。
+enum SeedData {
+    private static let raw = #"""
+{"recommend": [{"id": 3468913157, "title": "把烦恼带走", "artist": "ZT", "duration": 166933, "cover": "https://p1.music.126.net/wRD3YpmhEl38yyF9cP-NyA==/109951174393454388.jpg", "maxbr": 999000, "fee": 8}, {"id": 3420071631, "title": "这么爱你为什么", "artist": "鯨", "duration": 160000, "cover": "https://p2.music.126.net/GxF30q8h5nyJCWKWNT2NQw==/109951173737674388.jpg", "maxbr": 999000, "fee": 8}, {"id": 3415652573, "title": "MELTING SNOW 雪融", "artist": "曹唐果TANGGUO", "duration": 243200, "cover": "https://p2.music.126.net/NC9DtAnlrNU4N0HMs1YejQ==/109951173669904417.jpg", "maxbr": 999000, "fee": 8}, {"id": 3419935234, "title": "Butterfly Girl", "artist": "phifi", "duration": 170232, "cover": "https://p2.music.126.net/0qkqDEWBqIMFwFAgo2a5GA==/109951173735118616.jpg", "maxbr": 999000, "fee": 8}, {"id": 3418047421, "title": "失序爱", "artist": "Bunny killer", "duration": 136842, "cover": "https://p2.music.126.net/4Tb4O8ZnVEY37mmTbxvDCw==/109951173713468834.jpg", "maxbr": 999000, "fee": 0}, {"id": 3414449762, "title": "Brand New", "artist": "m9 / Rin / IceTeeth", "duration": 178320, "cover": "https://p2.music.126.net/xlqlzvQvqnRMd1nqWnzguQ==/109951173671249565.jpg", "maxbr": 999000, "fee": 8}, {"id": 3412646418, "title": "纸飞机", "artist": "冰凝伞 / m9 / 阴雨天", "duration": 132799, "cover": "https://p2.music.126.net/QArlShe4W638Ru1J-HKc2Q==/109951173652463026.jpg", "maxbr": 999000, "fee": 8}, {"id": 3408856810, "title": "不擅生长的树", "artist": "房东的猫", "duration": 278858, "cover": "https://p2.music.126.net/4_WWJJSmNBicnKbRzGjMEw==/109951173444248706.jpg", "maxbr": 999000, "fee": 8}, {"id": 3409278275, "title": "宿草经年", "artist": "月引 / 璟轩 / 莺", "duration": 267022, "cover": "https://p2.music.126.net/6HqaXVCU5jOKKAEvs1FH2w==/109951173603048264.jpg", "maxbr": 999000, "fee": 8}, {"id": 3408356724, "title": "倾斜的婚礼", "artist": "道雀Bzz", "duration": 174000, "cover": "https://p2.music.126.net/X7-vwRkiuB9rUZ6yfjbqFw==/109951173499156625.jpg", "maxbr": 999000, "fee": 8}, {"id": 2163210456, "title": "两 难", "artist": "加木", "duration": 170000, "cover": "https://p2.music.126.net/Qvenb5t_hL37b7hRfscjaw==/109951169686160429.jpg", "maxbr": 999000, "fee": 8, "source": "netease"}, {"id": 3462903358, "title": "成全", "artist": "江辰", "duration": 220753, "cover": "https://p2.music.126.net/KEyTobXu64eE_5XKe1Wtsw==/109951174306188045.jpg", "maxbr": 999000, "fee": 8, "source": "netease"}, {"id": 1842728629, "title": "如果呢", "artist": "郑润泽", "duration": 257532, "cover": "https://p2.music.126.net/-xMsNLpquZTmMZlIztTgHg==/109951165953469081.jpg", "maxbr": 999000, "fee": 8, "source": "netease"}, {"id": 1973665667, "title": "海屿你", "artist": "马也_Crabbit", "duration": 295940, "cover": "https://p2.music.126.net/RfguLkQJ8aMVkiIaxdy70Q==/109951170483263672.jpg", "maxbr": 999000, "fee": 8, "source": "netease"}, {"id": 2729390570, "title": "伞", "artist": "江辰", "duration": 209017, "cover": "https://p2.music.126.net/nl3_xgb3EkQ8E_PBPeKxSg==/109951172477768747.jpg", "maxbr": 999000, "fee": 8, "source": "netease"}, {"id": 1851652156, "title": "忘不掉的你", "artist": "h3R3", "duration": 172173, "cover": "https://p2.music.126.net/4BCskpY6Rmm-QReHnY8W6Q==/109951166071009318.jpg", "maxbr": 999000, "fee": 1, "source": "netease"}, {"id": 2041026502, "title": "愿与愁", "artist": "林俊杰", "duration": 231586, "cover": "https://p2.music.126.net/vtnI8JpimWnZSzkXdmIB3w==/109951168558210782.jpg", "maxbr": 999000, "fee": 1, "source": "netease"}, {"id": 287398, "title": "我不难过", "artist": "孙燕姿", "duration": 320400, "cover": "https://p2.music.126.net/Pzxy6py26NgNmhJjYMf2RQ==/109951169724216323.jpg", "maxbr": 999000, "fee": 1, "source": "netease"}, {"id": 2741144144, "title": "99", "artist": "TizzyT", "duration": 282188, "cover": "https://p2.music.126.net/D-kiZM7mbHrqdB6X8Yoi8Q==/109951171947326885.jpg", "maxbr": 999000, "fee": 8, "source": "netease"}, {"id": 3382908505, "title": "玻璃", "artist": "Gareth.T", "duration": 185040, "cover": "https://p2.music.126.net/MSKoQP60up7v3y1P1d3JIQ==/109951173234747322.jpg", "maxbr": 999000, "fee": 1, "source": "netease"}, {"id": 2600493765, "title": "恋人", "artist": "李荣浩", "duration": 275912, "cover": "https://p2.music.126.net/0bk3Iqe2OZGBH2Iuyx7RzA==/109951170045577565.jpg", "maxbr": 999000, "fee": 1, "source": "netease"}, {"id": 1334270252, "title": "谢谢一辈子", "artist": "成龙", "duration": 292905, "cover": "https://p2.music.126.net/zNPtqdQ2XSVApEYZJUgMeQ==/109951163736768613.jpg", "maxbr": 999000, "fee": 1, "source": "netease"}, {"id": 167691, "title": "天龙八部之宿敌", "artist": "许嵩", "duration": 263340, "cover": "https://p2.music.126.net/Ezo6K3rPFowvnkDtxf-w6Q==/109951172321459335.jpg", "maxbr": 999000, "fee": 1, "source": "netease"}, {"id": 27867073, "title": "연애의 조건 (LOVE OPTIONS)", "artist": "BESTie", "duration": 194118, "cover": "https://p2.music.126.net/qQzg5t51Hqbv_oiyNcGT9Q==/109951174317388290.jpg", "maxbr": 999000, "fee": 1, "source": "netease"}, {"id": 3342319503, "title": "明知故犯", "artist": "Max李玄", "duration": 166416, "cover": "https://p2.music.126.net/H2DFRdwP2y5SuCAn-Tuikw==/109951172568091306.jpg", "maxbr": 999000, "fee": 8, "source": "netease"}], "playlists": [{"id": 691394551, "name": "那人那景都将在遗忘中重新拾起", "cover": "https://p1.music.126.net/LmEn2OfY3SbJ96t-FU2_Pw==/109951164026376663.jpg", "count": 96}, {"id": 123243715, "name": "[声线] 空 灵 女 声", "cover": "https://p1.music.126.net/3RANMlMM-udSsHyInyVbrQ==/528865105234307.jpg", "count": 59}, {"id": 3136179094, "name": "华语经典丨不容错过的神级Live现场", "cover": "https://p1.music.126.net/8g2Pn9Xw1m7cFhxOlc3BMg==/109951167875709379.jpg", "count": 113}, {"id": 2015408138, "name": "爱情不卑微不施舍，别以为你是谁", "cover": "https://p1.music.126.net/cMStfVtF2S9BweyhlcHKnQ==/109951163124871887.jpg", "count": 113}, {"id": 2430524968, "name": "别急，甜甜的恋爱马上就轮到你了", "cover": "https://p1.music.126.net/vZ5ef3WzRneTTydXSzPauQ==/109951165994871935.jpg", "count": 306}, {"id": 717848220, "name": "Trap Remix丨当欧美热单遇上毒性低音", "cover": "https://p1.music.126.net/zrMDwLyZk17F3unB8ZyYYQ==/18872017579261383.jpg", "count": 78}, {"id": 129627424, "name": "如果你想听民谣，可以从这些歌曲开始。", "cover": "https://p1.music.126.net/KzeifdqziIovPjKqtEOdVA==/3274345632105421.jpg", "count": 110}, {"id": 606061417, "name": "『纯音』世界本来很静，喧闹的是人心", "cover": "https://p1.music.126.net/tq2fMWkShhtIVpwW77_Q7A==/18713687906560937.jpg", "count": 46}, {"id": 443637511, "name": "欧美轻快小调//让烦恼随风飘散", "cover": "https://p1.music.126.net/nfQKnQ4qCy2sDSDsSSYCzA==/18776360069195764.jpg", "count": 15}, {"id": 7487805161, "name": "说不出口的话歌词一句一句都替你讲了", "cover": "https://p1.music.126.net/Uv5ovfOWKt-5X_9zWJSE1Q==/109951174482979039.jpg", "count": 86}, {"id": 2088799380, "name": "日系温柔女声| 沐浴在歌声中的暖阳下", "cover": "https://p1.music.126.net/Y2nqa5UA22IQzoOX6cWIpg==/109951164395932097.jpg", "count": 123}, {"id": 115900031, "name": "【健身运动】必备单曲", "cover": "https://p1.music.126.net/6u3Pl-NDyZpMn0zmS2Qkdw==/3298534890107663.jpg", "count": 309}], "chartName": "网易云 · 热歌榜", "chart": [{"id": 2163210456, "title": "两 难", "artist": "加木", "duration": 170000, "cover": "https://p2.music.126.net/Qvenb5t_hL37b7hRfscjaw==/109951169686160429.jpg", "maxbr": 999000, "fee": 8, "source": "netease"}, {"id": 3462903358, "title": "成全", "artist": "江辰", "duration": 220753, "cover": "https://p2.music.126.net/KEyTobXu64eE_5XKe1Wtsw==/109951174306188045.jpg", "maxbr": 999000, "fee": 8, "source": "netease"}, {"id": 1842728629, "title": "如果呢", "artist": "郑润泽", "duration": 257532, "cover": "https://p2.music.126.net/-xMsNLpquZTmMZlIztTgHg==/109951165953469081.jpg", "maxbr": 999000, "fee": 8, "source": "netease"}, {"id": 1973665667, "title": "海屿你", "artist": "马也_Crabbit", "duration": 295940, "cover": "https://p2.music.126.net/RfguLkQJ8aMVkiIaxdy70Q==/109951170483263672.jpg", "maxbr": 999000, "fee": 8, "source": "netease"}, {"id": 2729390570, "title": "伞", "artist": "江辰", "duration": 209017, "cover": "https://p2.music.126.net/nl3_xgb3EkQ8E_PBPeKxSg==/109951172477768747.jpg", "maxbr": 999000, "fee": 8, "source": "netease"}, {"id": 1851652156, "title": "忘不掉的你", "artist": "h3R3", "duration": 172173, "cover": "https://p2.music.126.net/4BCskpY6Rmm-QReHnY8W6Q==/109951166071009318.jpg", "maxbr": 999000, "fee": 1, "source": "netease"}, {"id": 2041026502, "title": "愿与愁", "artist": "林俊杰", "duration": 231586, "cover": "https://p2.music.126.net/vtnI8JpimWnZSzkXdmIB3w==/109951168558210782.jpg", "maxbr": 999000, "fee": 1, "source": "netease"}, {"id": 287398, "title": "我不难过", "artist": "孙燕姿", "duration": 320400, "cover": "https://p2.music.126.net/Pzxy6py26NgNmhJjYMf2RQ==/109951169724216323.jpg", "maxbr": 999000, "fee": 1, "source": "netease"}, {"id": 2741144144, "title": "99", "artist": "TizzyT", "duration": 282188, "cover": "https://p2.music.126.net/D-kiZM7mbHrqdB6X8Yoi8Q==/109951171947326885.jpg", "maxbr": 999000, "fee": 8, "source": "netease"}, {"id": 3382908505, "title": "玻璃", "artist": "Gareth.T", "duration": 185040, "cover": "https://p2.music.126.net/MSKoQP60up7v3y1P1d3JIQ==/109951173234747322.jpg", "maxbr": 999000, "fee": 1, "source": "netease"}, {"id": 2600493765, "title": "恋人", "artist": "李荣浩", "duration": 275912, "cover": "https://p2.music.126.net/0bk3Iqe2OZGBH2Iuyx7RzA==/109951170045577565.jpg", "maxbr": 999000, "fee": 1, "source": "netease"}, {"id": 1334270252, "title": "谢谢一辈子", "artist": "成龙", "duration": 292905, "cover": "https://p2.music.126.net/zNPtqdQ2XSVApEYZJUgMeQ==/109951163736768613.jpg", "maxbr": 999000, "fee": 1, "source": "netease"}, {"id": 167691, "title": "天龙八部之宿敌", "artist": "许嵩", "duration": 263340, "cover": "https://p2.music.126.net/Ezo6K3rPFowvnkDtxf-w6Q==/109951172321459335.jpg", "maxbr": 999000, "fee": 1, "source": "netease"}, {"id": 27867073, "title": "연애의 조건 (LOVE OPTIONS)", "artist": "BESTie", "duration": 194118, "cover": "https://p2.music.126.net/qQzg5t51Hqbv_oiyNcGT9Q==/109951174317388290.jpg", "maxbr": 999000, "fee": 1, "source": "netease"}, {"id": 3342319503, "title": "明知故犯", "artist": "Max李玄", "duration": 166416, "cover": "https://p2.music.126.net/H2DFRdwP2y5SuCAn-Tuikw==/109951172568091306.jpg", "maxbr": 999000, "fee": 8, "source": "netease"}], "searchRecommend": [{"id": 3468913157, "title": "把烦恼带走", "artist": "ZT", "duration": 166933, "cover": "https://p1.music.126.net/wRD3YpmhEl38yyF9cP-NyA==/109951174393454388.jpg", "maxbr": 999000, "fee": 8, "source": "netease"}, {"id": 3420071631, "title": "这么爱你为什么", "artist": "鯨", "duration": 160000, "cover": "https://p2.music.126.net/GxF30q8h5nyJCWKWNT2NQw==/109951173737674388.jpg", "maxbr": 999000, "fee": 8, "source": "netease"}, {"id": 3415652573, "title": "MELTING SNOW 雪融", "artist": "曹唐果TANGGUO", "duration": 243200, "cover": "https://p2.music.126.net/NC9DtAnlrNU4N0HMs1YejQ==/109951173669904417.jpg", "maxbr": 999000, "fee": 8, "source": "netease"}, {"id": 3419935234, "title": "Butterfly Girl", "artist": "phifi", "duration": 170232, "cover": "https://p2.music.126.net/0qkqDEWBqIMFwFAgo2a5GA==/109951173735118616.jpg", "maxbr": 999000, "fee": 8, "source": "netease"}, {"id": 3418047421, "title": "失序爱", "artist": "Bunny killer", "duration": 136842, "cover": "https://p2.music.126.net/4Tb4O8ZnVEY37mmTbxvDCw==/109951173713468834.jpg", "maxbr": 999000, "fee": 0, "source": "netease"}, {"id": 3414449762, "title": "Brand New", "artist": "m9 / Rin / IceTeeth", "duration": 178320, "cover": "https://p2.music.126.net/xlqlzvQvqnRMd1nqWnzguQ==/109951173671249565.jpg", "maxbr": 999000, "fee": 8, "source": "netease"}, {"id": 3412646418, "title": "纸飞机", "artist": "冰凝伞 / m9 / 阴雨天", "duration": 132799, "cover": "https://p2.music.126.net/QArlShe4W638Ru1J-HKc2Q==/109951173652463026.jpg", "maxbr": 999000, "fee": 8, "source": "netease"}, {"id": 3408856810, "title": "不擅生长的树", "artist": "房东的猫", "duration": 278858, "cover": "https://p2.music.126.net/4_WWJJSmNBicnKbRzGjMEw==/109951173444248706.jpg", "maxbr": 999000, "fee": 8, "source": "netease"}, {"id": 3409278275, "title": "宿草经年", "artist": "月引 / 璟轩 / 莺", "duration": 267022, "cover": "https://p2.music.126.net/6HqaXVCU5jOKKAEvs1FH2w==/109951173603048264.jpg", "maxbr": 999000, "fee": 8, "source": "netease"}, {"id": 3408356724, "title": "倾斜的婚礼", "artist": "道雀Bzz", "duration": 174000, "cover": "https://p2.music.126.net/X7-vwRkiuB9rUZ6yfjbqFw==/109951173499156625.jpg", "maxbr": 999000, "fee": 8, "source": "netease"}]}
+"""#
+    private static let obj: [String: Any] = {
+        (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] ?? [:]
+    }()
+    static var recommend: [Song] { API.parseSongs(obj["recommend"], source: "netease") }
+    static var chart: [Song] { API.parseSongs(obj["chart"], source: "netease") }
+    static var searchRecommend: [Song] { API.parseSongs(obj["searchRecommend"], source: "netease") }
+    static var chartName: String { obj["chartName"] as? String ?? "排行" }
+    static var playlists: [PlaylistInfo] {
+        ((obj["playlists"] as? [[String: Any]]) ?? []).compactMap { d in
+            guard let id = (d["id"] as? NSNumber)?.int64Value else { return nil }
+            return PlaylistInfo(id: id, name: d["name"] as? String ?? "",
+                                cover: d["cover"] as? String ?? "",
+                                count: (d["count"] as? NSNumber)?.intValue ?? 0, liked: false)
+        }
+    }
+}
+
 enum HomeCache {
     private static let recommendKey = "homeRecommendCacheV1"
     private static let playlistsKey = "homeRecommendPlaylistsCacheV1"
@@ -39,17 +63,19 @@ enum HomeCache {
     static var recommend: [Song] {
         guard let data = UserDefaults.standard.data(forKey: recommendKey),
               let songs = try? JSONDecoder().decode([Song].self, from: data)
-        else { return [] }
+        else { return SeedData.recommend }
         var seen = Set<String>()
-        return songs.filter { !$0.title.isEmpty && seen.insert($0.key).inserted }
+        let clean = songs.filter { !$0.title.isEmpty && seen.insert($0.key).inserted }
+        return clean.isEmpty ? SeedData.recommend : clean
     }
 
     static var playlists: [PlaylistInfo] {
         guard let data = UserDefaults.standard.data(forKey: playlistsKey),
               let list = try? JSONDecoder().decode([PlaylistInfo].self, from: data)
-        else { return [] }
+        else { return SeedData.playlists }
         var seen = Set<Int64>()
-        return list.filter { !$0.name.isEmpty && seen.insert($0.id).inserted }
+        let clean = list.filter { !$0.name.isEmpty && seen.insert($0.id).inserted }
+        return clean.isEmpty ? SeedData.playlists : clean
     }
 
     static func saveRecommend(_ songs: [Song]) {
@@ -162,6 +188,23 @@ struct LocalPlaylist: Codable, Identifiable, Hashable {
     var id: String
     var name: String
     var songs: [Song]
+    // 网页版的排序/导入标记，跟着云端走，原生同步时不能冲掉
+    var sortMode: String? = nil
+    var sortAt: Double? = nil
+    var neImported: Bool? = nil
+}
+
+struct AlbumInfo: Codable, Identifiable, Hashable {
+    var id: Int64
+    var name: String
+    var cover: String
+    var count: Int
+    var publishTime: Double
+    var yearText: String {
+        guard publishTime > 0 else { return "" }
+        let d = Date(timeIntervalSince1970: publishTime / 1000)
+        return String(Calendar.current.component(.year, from: d))
+    }
 }
 
 /// 自建歌单封面：新建时选的照片存本机文件，不进云端同步数据，
@@ -204,11 +247,18 @@ struct ArtistInfo: Codable, Identifiable, Hashable {
     var musicSize: Int
 }
 
+struct LyricWord: Hashable {
+    var start: Double
+    var duration: Double
+    var text: String
+}
+
 struct LyricLine: Identifiable, Hashable {
     var time: Double
     var text: String
     var translation: String = ""
     var seq: Int = 0
+    var words: [LyricWord] = []
     var id: Int { seq }
 }
 
@@ -392,8 +442,29 @@ enum API {
     }
 
     static func artistSongs(id: Int64) async -> (name: String, cover: String, songs: [Song]) {
+        let r = await artistDetail(id: id)
+        return (r.name, r.cover, r.songs)
+    }
+
+    /// 艺人全部歌曲（热门在前、分页拿全）+ 专辑（最新在前），照网页接口
+    static func artistDetail(id: Int64) async -> (name: String, cover: String, songs: [Song], albums: [AlbumInfo]) {
         let d = await get("/api/artist?id=\(id)")
+        let albums = ((d?["albums"] as? [[String: Any]]) ?? []).compactMap { a -> AlbumInfo? in
+            guard let aid = (a["id"] as? NSNumber)?.int64Value else { return nil }
+            return AlbumInfo(id: aid, name: a["name"] as? String ?? "",
+                             cover: a["cover"] as? String ?? "",
+                             count: (a["count"] as? NSNumber)?.intValue ?? 0,
+                             publishTime: (a["publishTime"] as? NSNumber)?.doubleValue ?? 0)
+        }
         return (d?["name"] as? String ?? "", d?["cover"] as? String ?? "",
+                parseSongs(d?["songs"], source: "netease"), albums)
+    }
+
+    static func albumSongs(id: Int64) async -> (name: String, cover: String, artist: String, publishTime: Double, songs: [Song]) {
+        let d = await get("/api/album?id=\(id)")
+        return (d?["name"] as? String ?? "", d?["cover"] as? String ?? "",
+                d?["artist"] as? String ?? "",
+                (d?["publishTime"] as? NSNumber)?.doubleValue ?? 0,
                 parseSongs(d?["songs"], source: "netease"))
     }
 
@@ -465,53 +536,99 @@ enum API {
     /// 提前拿前几首的播放地址（列表打开时、播着时拿下一首），
     /// 点下去不用再等拿地址。一次最多 4 首一起拿，不刷爆接口。
     static func prefetchPlayURLs(_ songs: [Song]) async {
+        // 预备别一上来就给每首发酷我搜索：12 首一起搜会把接口刷慢，
+        // 点下去那首反而等。预备先拿原源，原源没有才走兜底，一次 3 首。
         var i = 0
         while i < songs.count {
-            let chunk = Array(songs[i..<min(i + 4, songs.count)])
+            let chunk = Array(songs[i..<min(i + 3, songs.count)])
             await withTaskGroup(of: Void.self) { group in
-                for song in chunk {
-                    group.addTask { _ = await resolveURL(song: song) }
+                for song in chunk where cachedPlayURL(key: song.key) == nil {
+                    group.addTask {
+                        if await playURL(song: song) == nil {
+                            _ = await resolveURL(song: song)
+                        }
+                    }
                 }
             }
-            i += 4
+            i += 3
         }
+    }
+
+    static func forgetPlayURL(key: String) {
+        urlLock.lock(); urlCache[key] = nil; urlLock.unlock()
     }
 
     /// 严格同歌兜底：歌名本体 + 歌手对上、时长差 ≤6 秒（短歌名 ≤4 秒），
     /// 不换翻唱/DJ/Live。酷我优先，其次网易云。
+    /// 搜索写法多试几种（无空格/有空格/只歌名）：酷我搜「可爱女人周杰伦」
+    /// 和「可爱女人 周杰伦」结果不一样，只试一种会漏掉原唱。
+    static func normalizeName(_ t: String) -> String {
+        t.lowercased().filter { !$0.isWhitespace && !"·・-—_.,，。'’\"“”".contains($0) }
+    }
+    static func sameSong(_ c: Song, as song: Song) -> Bool {
+        let title = cleanTitle(song.title)
+        guard cleanTitle(c.title) == title else { return false }
+        let mine = song.artist.split(separator: "/").map {
+            normalizeName(String($0))
+        }.filter { !$0.isEmpty }
+        let theirs = c.artist.split(separator: "/").map {
+            normalizeName(String($0))
+        }.filter { !$0.isEmpty }
+        guard mine.contains(where: { m in theirs.contains { t in
+            t == m || t.contains(m) || m.contains(t)
+        } }) else { return false }
+        let bad = ["dj", "live", "翻唱", "cover", "伴奏", "remix", "盗版",
+                   "pirated", "bootleg", "unofficial", "ktv", "演唱会"]
+        let ct = c.title.lowercased(), st = song.title.lowercased()
+        for b in bad where ct.contains(b) != st.contains(b) { return false }
+        // 版本标记（括号里那截）也要一致：原版不认 (Live)/(Remix) 那版
+        func version(_ t: String) -> String {
+            guard let i = t.firstIndex(where: { "（([".contains($0) }) else { return "" }
+            return normalizeName(String(t[i...]))
+        }
+        let cv = version(c.title), sv = version(song.title)
+        if !cv.isEmpty || !sv.isEmpty {
+            let keys = ["live", "remix", "伴奏", "翻唱", "cover", "dj", "sped", "slowed"]
+            for k in keys where cv.contains(k) != sv.contains(k) { return false }
+        }
+        if song.durationMs > 0 && c.durationMs > 0 {
+            let limit = title.count <= 2 ? 4000 : 6000
+            if abs(song.durationMs - c.durationMs) > limit { return false }
+        } else { return false }
+        return true
+    }
+
     private static func sameSongFallback(song: Song) async -> URL? {
         let title = cleanTitle(song.title)
-        let artist = song.artist.split(separator: "/").first.map { String($0).trimmingCharacters(in: .whitespaces) } ?? song.artist
-        func ok(_ c: Song) -> Bool {
-            guard cleanTitle(c.title) == title else { return false }
-            let ca = c.artist.lowercased(), sa = artist.lowercased()
-            guard ca.contains(sa) || sa.contains(ca.split(separator: "/").first.map { String($0).trimmingCharacters(in: .whitespaces) } ?? ca) else { return false }
-            let bad = ["dj", "live", "翻唱", "cover", "伴奏", "remix", "盗版", "pirated", "bootleg", "unofficial"]
-            let ct = c.title.lowercased(), st = song.title.lowercased()
-            for b in bad where ct.contains(b) != st.contains(b) { return false }
-            if song.durationMs > 0 && c.durationMs > 0 {
-                let limit = title.count <= 2 ? 4000 : 6000
-                if abs(song.durationMs - c.durationMs) > limit { return false }
-            } else { return false }
-            return true
-        }
-        if song.source != "kuwo" {
-            let hits = await search(title + artist, source: "kuwo").filter(ok)
-            for hit in hits.prefix(3) {
+        let artist = song.artist.split(separator: "/").first
+            .map { String($0).trimmingCharacters(in: .whitespaces) } ?? song.artist
+        func tryHits(_ hits: [Song]) async -> URL? {
+            for hit in hits.filter({ sameSong($0, as: song) }).prefix(3) {
                 if Task.isCancelled { return nil }
                 if let u = await playURL(song: hit) { return u }
+            }
+            return nil
+        }
+        if song.source != "kuwo" {
+            // 酷我优先：无空格写法先（她实测原唱在这），再有空格，再只歌名
+            for q in [title + artist, "\(title) \(artist)", title] {
+                if Task.isCancelled { return nil }
+                if let u = await tryHits(await search(q, source: "kuwo")) { return u }
             }
         }
         if song.source != "netease" {
-            let hits = await search("\(title) \(artist)", source: "netease").filter(ok)
-            for hit in hits.prefix(3) {
+            for q in ["\(title) \(artist)", title + artist] {
                 if Task.isCancelled { return nil }
-                if let u = await playURL(song: hit) { return u }
+                if let u = await tryHits(await search(q, source: "netease")) { return u }
             }
+        }
+        if song.source != "qq" {
+            if let u = await tryHits(await search("\(title) \(artist)", source: "qq")) { return u }
         }
         return nil
     }
 
+    static func cleanTitlePublic(_ t: String) -> String { cleanTitle(t) }
     private static func cleanTitle(_ t: String) -> String {
         var s = t
         for sep in ["(", "（", "[", "【"] {
@@ -556,23 +673,90 @@ enum API {
     }
 
     static func lyrics(song: Song) async -> [LyricLine] {
-        var lrc = "", tlrc = ""
-        if song.source == "qq" {
-            let d = await get("/api/qq-detail?mid=\(enc(song.remoteId))")
-            lrc = d?["lyric"] as? String ?? ""
-        } else if song.source == "netease" {
-            let d = await get("/api/lyric?id=\(song.remoteId)")
-            lrc = d?["lyric"] as? String ?? ""
-            tlrc = d?["tlyric"] as? String ?? ""
+        if song.source == "netease" {
+            if let lines = await neteaseLyrics(id: song.remoteId), !lines.isEmpty {
+                return lines
+            }
+            return []
         }
-        if lrc.isEmpty { return [] }
-        let trans = parseLRC(tlrc)
-        var tmap: [Int: String] = [:]
-        for t in trans { tmap[Int(t.time * 10)] = t.text }
-        return parseLRC(lrc).map { line in
+        // QQ/酷我：先拿自己的逐行，再去网易云严格配同一首拿逐字+译文；
+        // 配不上就用逐行，不拿翻唱版顶。两路一起跑，音频不等歌词。
+        async let own: [LyricLine] = {
+            if song.source == "qq" {
+                let d = await get("/api/qq-detail?mid=\(enc(song.remoteId))")
+                return parseLRC(d?["lyric"] as? String ?? "")
+            }
+            return []
+        }()
+        async let matched: [LyricLine]? = {
+            let title = cleanTitle(song.title)
+            let artist = song.artist.split(separator: "/").first
+                .map { String($0).trimmingCharacters(in: .whitespaces) } ?? song.artist
+            let hits = await search("\(title) \(artist)", source: "netease")
+            guard let hit = hits.first(where: { sameSong($0, as: song) }) else { return nil }
+            return await neteaseLyrics(id: hit.remoteId)
+        }()
+        if let m = await matched, !m.isEmpty { return m }
+        return await own
+    }
+
+    private static func neteaseLyrics(id: String) async -> [LyricLine]? {
+        let d = await get("/api/lyric?id=\(id)")
+        let lrc = d?["lyric"] as? String ?? ""
+        let tlrc = d?["tlyric"] as? String ?? ""
+        let yrc = d?["yrc"] as? String ?? ""
+        let ytlrc = d?["ytlrc"] as? String ?? ""
+        let yrcLines = parseYRC(yrc)
+        // 有真逐字（至少 3 句、3 句不止一个字）才用逐字那份当基准
+        let useYrc = yrcLines.count >= 3
+            && yrcLines.filter { $0.words.count > 1 }.count >= 3
+        let base = useYrc ? yrcLines : parseLRC(lrc)
+        if base.isEmpty { return nil }
+        let transRaw = (useYrc && !parseLRC(ytlrc).isEmpty) ? ytlrc : tlrc
+        let trans = parseLRC(transRaw)
+        if trans.isEmpty { return base }
+        // 译文按时间就近对齐（两份句首差零点几秒也对得上）
+        return base.map { line in
             var l = line
-            l.translation = tmap[Int(line.time * 10)] ?? ""
+            if let t = trans.min(by: { abs($0.time - line.time) < abs($1.time - line.time) }),
+               abs(t.time - line.time) < 1.2 {
+                l.translation = t.text
+            }
             return l
+        }
+    }
+
+    /// 逐字歌词 yrc：[句开始ms,句时长ms](字开始ms,字时长ms,0)字(…)字…
+    static func parseYRC(_ text: String) -> [LyricLine] {
+        var out: [LyricLine] = []
+        for raw in text.split(separator: "\n") {
+            let line = String(raw)
+            guard line.hasPrefix("["), let close = line.firstIndex(of: "]") else { continue }
+            let head = line[line.index(after: line.startIndex)..<close]
+                .split(separator: ",")
+            guard head.count >= 1, let startMs = Double(head[0]) else { continue }
+            var rest = String(line[line.index(after: close)...])
+            var words: [LyricWord] = []
+            while rest.hasPrefix("(") {
+                guard let c = rest.firstIndex(of: ")") else { break }
+                let inside = rest[rest.index(after: rest.startIndex)..<c]
+                    .split(separator: ",")
+                rest = String(rest[rest.index(after: c)...])
+                let nextParen = rest.firstIndex(of: "(") ?? rest.endIndex
+                let w = String(rest[..<nextParen])
+                rest = String(rest[nextParen...])
+                if inside.count >= 2, let ws = Double(inside[0]),
+                   let wd = Double(inside[1]), !w.isEmpty {
+                    words.append(LyricWord(start: ws / 1000, duration: wd / 1000, text: w))
+                }
+            }
+            let txt = words.map { $0.text }.joined()
+                .trimmingCharacters(in: .whitespaces)
+            if txt.isEmpty { continue }
+            out.append(LyricLine(time: startMs / 1000, text: txt, words: words))
+        }
+        return out.sorted { $0.time < $1.time }.enumerated().map { i, line in
+            var l = line; l.seq = i; return l
         }
     }
 
@@ -604,13 +788,15 @@ enum API {
 
 final class DiskCache {
     let dir: URL
-    private let defaultsKey: String
-    // key -> [size, lastUsed]
+    private let indexFile: URL
+    // key -> [size, lastUsed]。账本存缓存目录里的文件，每次改立刻落盘，
+    // 不再攒 2 秒写 UserDefaults——进程被杀丢账后，旧版对账把文件
+    // 当没账删掉/不认，封面 350 张过会儿变 200 多就是这么来的。
+    // 现在磁盘文件是真相：启动扫目录，文件在就认账，数量只增不乱减。
     private var index: [String: [Double]] = [:]
     private var knownKeys: Set<String> = []
+    private var knownFiles: Set<String> = []
     private var totalCached: Int64 = 0
-    private var saveWork: DispatchWorkItem?
-    // 封面行并发加载会同时读写 index，不加锁字典并发改会直接闪退
     private let lock = NSLock()
     private func locked<T>(_ body: () -> T) -> T {
         lock.lock(); defer { lock.unlock() }; return body()
@@ -620,21 +806,49 @@ final class DiskCache {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         dir = base.appendingPathComponent(name, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defaultsKey = "cache-index-\(name)"
-        if let data = UserDefaults.standard.data(forKey: defaultsKey),
+        indexFile = dir.appendingPathComponent("index.json")
+        if let data = try? Data(contentsOf: indexFile),
            let obj = try? JSONDecoder().decode([String: [Double]].self, from: data) {
-            index = obj
+            index = obj.filter { $0.value.count >= 2 }
         }
-        // 对账：文件没了的账删掉；记录不全（少于两项）的也删掉，免得 touch 越界闪退
-        index = index.filter { $0.value.count >= 2 && FileManager.default.fileExists(atPath: fileURL(for: $0.key).path) }
+        // 旧版账在 UserDefaults，搬过来，别让老缓存变没账
+        if index.isEmpty,
+           let data = UserDefaults.standard.data(forKey: "cache-index-\(name)"),
+           let obj = try? JSONDecoder().decode([String: [Double]].self, from: data) {
+            index = obj.filter { $0.value.count >= 2 }
+        }
+        // 以磁盘文件为准对账：文件在、账没有的补账（大小+修改时间）；
+        // 账在、文件没了的删账。文件名是 key 转义过的，反推回 key。
+        let fm = FileManager.default
+        let files = (try? fm.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey])) ?? []
+        var onDisk: [String: [Double]] = [:]
+        for f in files where f.lastPathComponent != "index.json" {
+            let key = f.lastPathComponent
+                .replacingOccurrences(of: "_", with: ":")
+            // 上面把路径里的 _ 全换回 : 会误伤地址里的下划线，
+            // 所以优先用账里已有的 key 对文件名
+            let known = index.keys.first { fileName(for: $0) == f.lastPathComponent }
+            let vals = try? f.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = Double(vals?.fileSize ?? 0)
+            guard size > 0 else { continue }
+            let used = vals?.contentModificationDate?.timeIntervalSince1970
+                ?? Date().timeIntervalSince1970
+            onDisk[known ?? key] = [size, index[known ?? key]?.last ?? used]
+        }
+        index = onDisk
         knownKeys = Set(index.keys)
+        knownFiles = Set(index.keys.map { fileName(for: $0) })
         totalCached = index.values.reduce(0) { $0 + Int64($1.first ?? 0) }
+        saveLocked()
     }
 
-    private func fileURL(for key: String) -> URL {
-        let safe = key.replacingOccurrences(of: ":", with: "_")
+    private func fileName(for key: String) -> String {
+        key.replacingOccurrences(of: ":", with: "_")
             .replacingOccurrences(of: "/", with: "_")
-        return dir.appendingPathComponent(safe)
+    }
+    private func fileURL(for key: String) -> URL {
+        dir.appendingPathComponent(fileName(for: key))
     }
 
     func cachedURL(for key: String) -> URL? {
@@ -646,8 +860,9 @@ final class DiskCache {
 
     /// 只看有没有，不改账（列表行渲染时用，渲染里不能改数据）
     func peekURL(for key: String) -> URL? {
-        // 列表行每次渲染都问，查内存集合，不查文件系统
-        locked { knownKeys.contains(key) } ? fileURL(for: key) : nil
+        // 按文件名认：key 里有 / 和 _，转义后反推不完全可靠，
+        // 文件名对上就是本地有，直接用本地
+        locked { knownFiles.contains(fileName(for: key)) } ? fileURL(for: key) : nil
     }
 
     func fileSize(for key: String) -> Int64 {
@@ -660,7 +875,7 @@ final class DiskCache {
             if let old = index.removeValue(forKey: key) {
                 totalCached -= Int64(old.first ?? 0)
             }
-            knownKeys.remove(key)
+            knownKeys.remove(key); knownFiles.remove(fileName(for: key))
             saveLocked()
         }
     }
@@ -671,17 +886,29 @@ final class DiskCache {
     }
 
     func store(data: Data, for key: String) {
+        // 本地已有就别动、别重写：缓存了就用本地那份
+        if peekURL(for: key) != nil,
+           FileManager.default.fileExists(atPath: fileURL(for: key).path) {
+            touch(key)
+            return
+        }
         let u = fileURL(for: key)
         try? data.write(to: u, options: .atomic)
         locked {
             totalCached += Int64(data.count) - Int64(index[key]?.first ?? 0)
             index[key] = [Double(data.count), Date().timeIntervalSince1970]
-            knownKeys.insert(key)
+            knownKeys.insert(key); knownFiles.insert(fileName(for: key))
             saveLocked()
         }
     }
 
     func store(fileAt src: URL, for key: String) {
+        if peekURL(for: key) != nil,
+           FileManager.default.fileExists(atPath: fileURL(for: key).path) {
+            try? FileManager.default.removeItem(at: src)
+            touch(key)
+            return
+        }
         let u = fileURL(for: key)
         try? FileManager.default.removeItem(at: u)
         guard (try? FileManager.default.moveItem(at: src, to: u)) != nil else { return }
@@ -689,15 +916,15 @@ final class DiskCache {
         locked {
             totalCached += Int64(size) - Int64(index[key]?.first ?? 0)
             index[key] = [size, Date().timeIntervalSince1970]
-            knownKeys.insert(key)
+            knownKeys.insert(key); knownFiles.insert(fileName(for: key))
             saveLocked()
         }
     }
 
     private func touch(_ key: String) {
-        // 封面每行读一次都改账写盘是卡顿大头：一分钟内只记一次
+        // 一分钟内只记一次，免得列表滑动时不停写盘
         locked {
-            guard var v = index[key] else { return }
+            guard var v = index[key], v.count >= 2 else { return }
             let now = Date().timeIntervalSince1970
             guard now - (v.last ?? 0) > 60 else { return }
             v[1] = now; index[key] = v; saveLocked()
@@ -707,7 +934,9 @@ final class DiskCache {
     var totalBytes: Int64 { locked { totalCached } }
     var count: Int { locked { index.count } }
 
-    /// 超出上限：按最久没用删，keepKey（正在播）不删
+    /// 超出上限才删最久没用的，keepKey（正在播）不删。
+    /// 封面不再调这个（见 CoverImage）：封面缓存了别动，
+    /// 只在她手动点清除时清。歌曲按她设的上限走。
     func prune(limitBytes: Int64, keepKey: String? = nil) {
         locked {
             var total = totalCached
@@ -719,7 +948,7 @@ final class DiskCache {
                 try? FileManager.default.removeItem(at: fileURL(for: key))
                 total -= Int64(v.first ?? 0)
                 index.removeValue(forKey: key)
-                knownKeys.remove(key)
+                knownKeys.remove(key); knownFiles.remove(fileName(for: key))
             }
             totalCached = total
             saveLocked()
@@ -728,27 +957,25 @@ final class DiskCache {
 
     func clearAll() {
         locked {
-            for key in index.keys { try? FileManager.default.removeItem(at: fileURL(for: key)) }
+            // 整个目录清（包括没账的孤儿文件），只留账本文件重写
+            let files = (try? FileManager.default.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: nil)) ?? []
+            for f in files where f.lastPathComponent != "index.json" {
+                try? FileManager.default.removeItem(at: f)
+            }
             index = [:]
-            knownKeys = []
+            knownKeys = []; knownFiles = []
             totalCached = 0
             saveLocked()
         }
     }
 
     private func saveLocked() {
-        // 索引别每存一张封面就整份编码写盘：攒 2 秒后台写一次。
-        // 进程被杀最多丢最近 2 秒的账，文件还在、账对不上会被对账清掉，不崩。
-        saveWork?.cancel()
-        let snapshot = index
-        let key = defaultsKey
-        let work = DispatchWorkItem {
-            if let data = try? JSONEncoder().encode(snapshot) {
-                UserDefaults.standard.set(data, forKey: key)
-            }
+        // 立刻写、原子写。账不大（几百条），写一次很快；
+        // 攒着写正是丢账的源头，不攒了。
+        if let data = try? JSONEncoder().encode(index) {
+            try? data.write(to: indexFile, options: .atomic)
         }
-        saveWork = work
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2, execute: work)
     }
 }
 
@@ -822,6 +1049,8 @@ final class Player: ObservableObject {
     private var shuffleOrder: [Int] = []
     private var playToken = 0
     private var cacheTask: Task<Void, Never>?
+    private var watchdogTask: Task<Void, Never>?
+    private var retriedKeys: Set<String> = []
     var onSongPlayed: ((Song) -> Void)?
     var cacheLimitBytes: () -> Int64 = { 2_000_000_000 }
     var shouldAutoDownload: () -> Bool = { true }
@@ -833,6 +1062,7 @@ final class Player: ObservableObject {
 
     func play(songs: [Song], startAt: Int) {
         guard !songs.isEmpty else { return }
+        retriedKeys = []
         queue = songs
         index = min(max(0, startAt), songs.count - 1)
         rebuildShuffle()
@@ -870,7 +1100,8 @@ final class Player: ObservableObject {
         onSongPlayed?(song)
         Task {
             // 本地缓存优先：播过的歌断网也能播
-            if let local = songCache.cachedURL(for: song.key), songCache.fileSize(for: song.key) > 50_000 {
+            if let local = songCache.cachedURL(for: song.key),
+               ((try? FileManager.default.attributesOfItem(atPath: local.path)[.size] as? NSNumber)?.int64Value ?? 0) > 50_000 {
                 guard token == playToken else { return }
                 mount(url: local, song: song, token: token)
                 loadLyrics(song: song, token: token)
@@ -919,17 +1150,19 @@ final class Player: ObservableObject {
 
     /// 播稳了再后台存整首到本地，下次断网也能播；快速切歌不存
     private func scheduleCacheDownload(song: Song, url: URL, token: Int) {
-        cacheTask?.cancel()
+        // 播 2 秒就开始存，切歌不取消已排队的下载（串行跑，不抢当前播放）
+        let previous = cacheTask
         cacheTask = Task {
-            try? await Task.sleep(nanoseconds: 8_000_000_000)
-            guard !Task.isCancelled, token == playToken, isPlaying else { return }
+            await previous?.value
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
             guard shouldAutoDownload() else { return }
             guard songCache.cachedURL(for: song.key) == nil else { return }
             var req = URLRequest(url: url)
             req.setValue(API.ua, forHTTPHeaderField: "User-Agent")
             guard let (tmp, resp) = try? await URLSession.shared.download(for: req),
                   let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                  (http.mimeType ?? "").contains("audio") || (http.mimeType ?? "").contains("octet-stream"),
+                  !(http.mimeType ?? "").contains("text/html"),
                   ((try? FileManager.default.attributesOfItem(atPath: tmp.path)[.size] as? NSNumber)?.int64Value ?? 0) > 50_000
             else { return }
             songCache.store(fileAt: tmp, for: song.key)
@@ -939,6 +1172,29 @@ final class Player: ObservableObject {
     }
 
     private func mount(url: URL, song: Song, token: Int) {
+        watchdogTask?.cancel()
+        // 地址拿到了不等于能播：挂上 5 秒还没真正出声（进度没走），
+        // 就忘掉这个地址、重新拿一次（换路），还不行才下一首。
+        // 以前挂个坏地址就一直卡着，看着像很多歌放不了。
+        watchdogTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard let self, !Task.isCancelled, token == self.playToken,
+                  self.current?.key == song.key else { return }
+            let item = self.avPlayer?.currentItem
+            let failed = item?.status == .failed
+            let stuck = self.currentTime < 0.5 && (self.avPlayer?.rate ?? 0) == 0
+            guard failed || stuck else { return }
+            if !self.retriedKeys.contains(song.key) {
+                self.retriedKeys.insert(song.key)
+                API.forgetPlayURL(key: song.key)
+                self.message = "加载中"
+                self.startCurrent()
+            } else {
+                self.loading = false
+                self.message = "加载中"
+                self.next(auto: true)
+            }
+        }
         let item = AVPlayerItem(url: url)
         if let p = avPlayer {
             p.replaceCurrentItem(with: item)
@@ -977,11 +1233,19 @@ final class Player: ObservableObject {
         NotificationCenter.default.addObserver(
             forName: .AVPlayerItemFailedToPlayToEndTime, object: nil, queue: .main) { [weak self] note in
             Task { @MainActor in
-                guard let self, (note.object as? AVPlayerItem) === self.avPlayer?.currentItem else { return }
-                self.loading = false
-                self.isPlaying = false
-                self.message = "加载中"
-                self.next(auto: true)
+                guard let self, (note.object as? AVPlayerItem) === self.avPlayer?.currentItem,
+                      let song = self.current else { return }
+                if !self.retriedKeys.contains(song.key) {
+                    self.retriedKeys.insert(song.key)
+                    API.forgetPlayURL(key: song.key)
+                    self.message = "加载中"
+                    self.startCurrent()
+                } else {
+                    self.loading = false
+                    self.isPlaying = false
+                    self.message = "加载中"
+                    self.next(auto: true)
+                }
             }
         }
     }
@@ -1126,6 +1390,7 @@ final class Player: ObservableObject {
 
 @MainActor
 final class AppState: ObservableObject {
+    static let shared = AppState()
     let player = Player()
     let coverCache = DiskCache(name: "CoverCache")
 
@@ -1159,6 +1424,9 @@ final class AppState: ObservableObject {
             Int64((self?.cacheGB ?? 2) * 1_000_000_000)
         }
         player.shouldAutoDownload = { [weak self] in self?.autoDownload ?? true }
+        if !uid.isEmpty {
+            Task { [weak self] in await self?.pullCloud() }
+        }
         player.onSongPlayed = { [weak self] song in
             guard let self else { return }
             self.recent.removeAll { $0.key == song.key }
@@ -1251,6 +1519,8 @@ final class AppState: ObservableObject {
     }
 
     func logout() {
+        pushTask?.cancel()
+        cloudPulled = false
         uid = ""
         nickname = ""
         avatar = ""
@@ -1258,33 +1528,65 @@ final class AppState: ObservableObject {
         save()
     }
 
-    /// 云端 Mof 歌单：绑 UID 存云端，本地空时从云端恢复，不覆盖
-    private func pullCloud() async {
-        guard !uid.isEmpty,
-              let d = await API.get("/api/sync/bind?uid=\(uid)"),
-              (d["found"] as? Bool) == true,
+    /// 云端 Mof 歌单：绑定后从云端恢复。本地空就整份恢复；
+    /// 本地有歌也不覆盖云端、不被云端覆盖：两边按歌单 id 合并，
+    /// 同一歌单歌曲取并集（本地顺序在前，云端多的补后面）。
+    /// 以前本地只要有一首歌就不拉云端，换机/重装绑了 UID
+    /// 云端歌单也不回来，就是这个。
+    private var cloudPulled = false
+    func pullCloud() async {
+        guard !uid.isEmpty else { return }
+        guard let d = await API.get("/api/sync/bind?uid=\(uid)") else {
+            return   // 拉失败：不许 push，免得本地旧/空把云端盖掉
+        }
+        guard (d["found"] as? Bool) == true,
               let data = d["data"] as? [String: Any],
               let raw = data["localPlaylists"] as? [[String: Any]],
               let json = try? JSONSerialization.data(withJSONObject: raw),
-              let lists = try? JSONDecoder().decode([LocalPlaylist].self, from: json)
-        else { return }
-        if localPlaylists.allSatisfy({ $0.songs.isEmpty }) && !lists.isEmpty {
-            localPlaylists = lists
+              let cloud = try? JSONDecoder().decode([LocalPlaylist].self, from: json)
+        else { cloudPulled = true; return }
+        cloudPulled = true
+        guard !cloud.isEmpty else { return }
+        let localEmpty = localPlaylists.allSatisfy { $0.songs.isEmpty }
+        if localEmpty {
+            localPlaylists = cloud
+            save()
+            return
+        }
+        var merged = localPlaylists
+        for c in cloud {
+            if let i = merged.firstIndex(where: { $0.id == c.id }) {
+                let have = Set(merged[i].songs.map { $0.key })
+                merged[i].songs += c.songs.filter { !have.contains($0.key) }
+                if merged[i].sortMode == nil { merged[i].sortMode = c.sortMode }
+                if merged[i].sortAt == nil { merged[i].sortAt = c.sortAt }
+                if merged[i].neImported == nil { merged[i].neImported = c.neImported }
+            } else if !(c.songs.isEmpty && merged.contains { $0.name == c.name }) {
+                merged.append(c)
+            }
+        }
+        if merged != localPlaylists {
+            localPlaylists = merged
             save()
         }
     }
 
     private var pushTask: Task<Void, Never>?
     func pushCloud() {
-        guard !uid.isEmpty else { return }
+        // 没拉过云端之前不推：本地空/旧的那份推上去会把云端冲掉
+        guard !uid.isEmpty, cloudPulled else { return }
+        guard !localPlaylists.allSatisfy({ $0.songs.isEmpty }) else { return }
         pushTask?.cancel()
+        // 调用时就固定 UID 和歌单快照：登出重绑不会把旧歌单推到新 UID
+        let snapUID = uid, snapName = nickname, snapAvatar = avatar
+        let snapLists = localPlaylists
         pushTask = Task {
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             guard !Task.isCancelled else { return }
-            let listsData = (try? JSONEncoder().encode(localPlaylists)) ?? Data()
+            let listsData = (try? JSONEncoder().encode(snapLists)) ?? Data()
             let lists = (try? JSONSerialization.jsonObject(with: listsData)) ?? []
             _ = await API.post("/api/sync/bind", body: [
-                "uid": uid, "nickname": nickname, "avatar": avatar,
+                "uid": snapUID, "nickname": snapName, "avatar": snapAvatar,
                 "localPlaylists": lists,
             ])
         }
