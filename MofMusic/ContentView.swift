@@ -98,11 +98,19 @@ private final class RuntimeGlassView: UIVisualEffectView {
 
     private func applyCapsuleCorners() {
         // 玻璃的形状认 cornerConfiguration，不认 layer.cornerRadius
+        let capsuleSel = Selector(("capsuleConfiguration"))
         guard let cfgCls = NSClassFromString("UICornerConfiguration") as? NSObject.Type,
-              cfgCls.responds(to: Selector(("capsuleConfiguration"))),
-              responds(to: Selector(("setCornerConfiguration:"))),
-              let config = cfgCls.perform(Selector(("capsuleConfiguration")))?
-                  .takeUnretainedValue() else {
+              cfgCls.responds(to: capsuleSel),
+              responds(to: Selector(("setCornerConfiguration:"))) else {
+            layer.cornerRadius = bounds.height / 2
+            layer.cornerCurve = .continuous
+            clipsToBounds = true
+            return
+        }
+        // 类方法不能用 perform（那是实例方法），走 IMP 调用
+        typealias MakeConfig = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>?
+        let makeConfig = unsafeBitCast(cfgCls.method(for: capsuleSel), to: MakeConfig.self)
+        guard let config = makeConfig(cfgCls, capsuleSel)?.takeUnretainedValue() else {
             layer.cornerRadius = bounds.height / 2
             layer.cornerCurve = .continuous
             clipsToBounds = true

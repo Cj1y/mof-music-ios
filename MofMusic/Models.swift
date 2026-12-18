@@ -79,7 +79,7 @@ struct CachedPlaylist: Codable {
 }
 
 enum PlaylistCache {
-    private static var memory: [String: CachedPlaylist] = [:]
+    private static var memoryStore: [String: CachedPlaylist] = [:]
     private static let lock = NSLock()
     static let ttl: Double = 15 * 60
 
@@ -95,7 +95,7 @@ enum PlaylistCache {
 
     static func memory(_ key: String) -> CachedPlaylist? {
         lock.lock(); defer { lock.unlock() }
-        return memory[key]
+        return memoryStore[key]
     }
 
     /// 内存没有就读磁盘（后台读，不堵主线程），读到放进内存
@@ -109,7 +109,7 @@ enum PlaylistCache {
             return c
         }.value
         if let loaded {
-            lock.lock(); memory[key] = loaded; lock.unlock()
+            lock.lock(); memoryStore[key] = loaded; lock.unlock()
         }
         return loaded
     }
@@ -122,7 +122,7 @@ enum PlaylistCache {
         guard !songs.isEmpty else { return }
         let c = CachedPlaylist(name: name, cover: cover, songs: songs,
                                savedAt: Date().timeIntervalSince1970)
-        lock.lock(); memory[key] = c; lock.unlock()
+        lock.lock(); memoryStore[key] = c; lock.unlock()
         let url = file(key)
         let dirURL = dir
         Task.detached(priority: .utility) {
