@@ -2056,6 +2056,11 @@ struct PlayerView: View {
                         .blur(radius: 55)
                         .drawingGroup()
                         .opacity(minimal ? 0.75 : 0.6)
+                        // 背景图比屏大，布局尺寸必须钳回整屏：
+                        // 以前它把 ZStack 撑成大方块，整页往右下溢出，
+                        // 封面错位、歌词长句出屏、控件被挤到屏外。
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped()
                         .ignoresSafeArea()
                     LinearGradient(colors: [.black.opacity(0.12), .black.opacity(0.28),
                                             .black.opacity(0.58)],
@@ -2085,10 +2090,11 @@ struct PlayerView: View {
                         }
                         // 封面顶照网页：安全区 + clamp(26, 屏高6.5%, 60)。
                         // 全屏是整页全屏，封面不贴顶，上面留取色过渡区。
-                        .position(x: geo.size.width / 2 + coverDragX,
-                                  y: geo.safeAreaInsets.top
-                                     + min(max(geo.size.height * 0.065, 26), 60)
-                                     + geo.size.width / 2)
+                        .frame(width: geo.size.width, height: geo.size.height,
+                               alignment: .top)
+                        .offset(x: coverDragX,
+                                y: geo.safeAreaInsets.top
+                                   + min(max(geo.size.height * 0.065, 26), 60))
                         .allowsHitTesting(false)
                 }
 
@@ -2310,6 +2316,7 @@ struct PlayerView: View {
                 .padding(.bottom, minimal
                          ? 2 + max(geo.safeAreaInsets.bottom, 18)
                          : 14 + geo.safeAreaInsets.bottom)
+                .frame(width: geo.size.width, height: geo.size.height)
                 }
             }
             .onChange(of: landscape) { isLand in
@@ -2320,6 +2327,7 @@ struct PlayerView: View {
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
         }
+        .ignoresSafeArea()
         .onAppear { scheduleImmersive() }
         .onDisappear {
             immersiveTask?.cancel()
@@ -2585,6 +2593,7 @@ struct PlayerView: View {
                 }
             }
             .padding(.top, 6 + geo.safeAreaInsets.top)
+            .frame(width: w, height: h)
 
             // 横屏歌词同屏，“译”在右上角（照网页），无框、关细开粗
             if hasTranslation {
@@ -2712,7 +2721,12 @@ struct WrapWidthLayout: Layout {
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews,
                       cache: inout ()) -> CGSize {
         guard let v = subviews.first else { return .zero }
-        return v.sizeThatFits(proposal)
+        let measured = v.sizeThatFits(proposal)
+        // 长句钳在给的宽度里折行，不许把整列撑出屏外
+        if let maxW = proposal.width, maxW.isFinite {
+            return CGSize(width: min(measured.width, maxW), height: measured.height)
+        }
+        return measured
     }
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize,
                        subviews: Subviews, cache: inout ()) {
