@@ -49,7 +49,7 @@ private enum RuntimeGlass {
 private final class RuntimeGlassView: UIVisualEffectView {
     private var installed = false
 
-    override init(frame: CGRect) {
+    init() {
         super.init(effect: nil)
         backgroundColor = .clear
         layer.shadowColor = UIColor.black.cgColor
@@ -126,7 +126,7 @@ private final class RuntimeGlassView: UIVisualEffectView {
 
 private struct RuntimeGlassCapsule: UIViewRepresentable {
     func makeUIView(context: Context) -> RuntimeGlassView {
-        RuntimeGlassView(frame: .zero)
+        RuntimeGlassView()
     }
     func updateUIView(_ uiView: RuntimeGlassView, context: Context) {}
 }
@@ -730,9 +730,10 @@ struct HomeView: View {
         for attempt in 0..<2 {
             async let freshPlaylists = API.recommendPlaylists()
             async let freshRecommend = API.recommendSongs()
+            let likedId = state.likedPlaylist?.id
             async let freshLiked: [Song] = {
-                guard let liked = state.likedPlaylist else { return [] }
-                return await API.playlistSongs(id: liked.id).songs
+                guard let likedId else { return [] }
+                return await API.playlistSongs(id: likedId).songs
             }()
             // 先摆推荐歌单和今日推荐，不等我喜欢整单拿完才显示
             let pls = await freshPlaylists
