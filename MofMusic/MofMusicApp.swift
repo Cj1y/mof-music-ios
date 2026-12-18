@@ -3,6 +3,9 @@ import AVFoundation
 
 @main
 struct MofMusicApp: App {
+    // 图标长按快捷菜单走 AppDelegate（冷启动/后台都真执行）
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+
     init() {
         Self.configureAudioSession()
         // 玻璃只在导航层，全用系统控件：底栏/搜索圆钮/迷你槽位/

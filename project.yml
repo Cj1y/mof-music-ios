@@ -5,17 +5,20 @@ name: MofMusic
 options:
   bundleIdPrefix: com.mofmusic
   deploymentTarget:
-    iOS: "16.0"
+    iOS: "16.1"
   createIntermediateGroups: true
 targets:
   MofMusic:
     type: application
     platform: iOS
-    deploymentTarget: "16.0"
+    deploymentTarget: "16.1"
     sources:
       - path: MofMusic
         excludes:
           - "Info.plist"
+    dependencies:
+      - target: MofMusicWidget
+        embed: true
     info:
       path: MofMusic/Info.plist
     settings:
@@ -30,3 +33,29 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         CODE_SIGN_STYLE: Automatic
         DEVELOPMENT_TEAM: ""
+
+  # 灵动岛 / 锁屏歌词小组件扩展
+  MofMusicWidget:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "16.1"
+    sources:
+      - path: MofMusicWidget
+        excludes:
+          - "Info.plist"
+      - path: MofMusic/LyricActivityAttributes.swift
+    info:
+      path: MofMusicWidget/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mofmusic.app.widget
+        PRODUCT_NAME: "$(TARGET_NAME)"
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: ""
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES

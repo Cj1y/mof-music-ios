@@ -300,11 +300,11 @@ enum API {
     static let base = "https://mmmmmof.us.ci"
     static let ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 
-    static func get(_ path: String) async -> [String: Any]? {
+    static func get(_ path: String, timeout: TimeInterval = 12) async -> [String: Any]? {
         guard let url = URL(string: base + path) else { return nil }
         var req = URLRequest(url: url)
         req.setValue(ua, forHTTPHeaderField: "User-Agent")
-        req.timeoutInterval = 20
+        req.timeoutInterval = timeout
         guard let (data, _) = try? await URLSession.shared.data(for: req) else { return nil }
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
@@ -376,16 +376,17 @@ enum API {
             .trimmingCharacters(in: .whitespaces)
     }
 
-    static func search(_ q: String, source: String, offset: Int = 0) async -> [Song] {
+    static func search(_ q: String, source: String, offset: Int = 0,
+                       timeout: TimeInterval = 12) async -> [Song] {
         switch source {
         case "qq":
-            let d = await get("/api/qq-search?q=\(enc(q))")
+            let d = await get("/api/qq-search?q=\(enc(q))", timeout: timeout)
             return parseSongs(d?["songs"], source: "qq")
         case "kuwo":
-            let d = await get("/api/kuwo-search?q=\(enc(q))")
+            let d = await get("/api/kuwo-search?q=\(enc(q))", timeout: timeout)
             return parseSongs(d?["songs"], source: "kuwo")
         default:
-            let d = await get("/api/search?q=\(enc(q))&offset=\(offset)")
+            let d = await get("/api/search?q=\(enc(q))&offset=\(offset)", timeout: timeout)
             return parseSongs(d?["songs"], source: "netease")
         }
     }
@@ -845,6 +846,8 @@ enum API {
     // 拿到的先存 5 分钟，点歌/切歌直接用；提前拿的也存这里。
     private static var urlCache: [String: (url: URL, at: Date)] = [:]
     private static var urlInflight: [String: Task<URL?, Never>] = [:]
+    private static var urlInflightGen: [String: Int] = [:]
+    private static var urlGen = 0
     private static let urlLock = NSLock()
 
     static func cachedPlayURL(key: String) -> URL? {
@@ -857,68 +860,317 @@ enum API {
         urlLock.lock(); urlCache[key] = (url, Date()); urlLock.unlock()
     }
 
-    /// 拿能播的地址：原源和严格同歌兜底两路一起拿，谁先拿到用谁，
-    /// 不再等原源几秒拿不到才去兜底。同一首同时只拿一次，
-    /// 提前拿还没完时点歌就等那一次，不重复发。
-    static func resolveURL(song: Song) async -> URL? {
+    /// 拿能播的地址：照网页竞速。酷我一路（严格同歌）、其他源一路
+    /// （原源/同编号镜像/网易云QQ严格同歌）同时跑；酷我先到直接用，
+    /// 其他源先到只扣 700ms 等酷我（酷我体验最快），扣满就用先到的。
+    /// 每路都有短超时（搜索 4 秒、拿地址 3.5~4 秒），整首 8 秒封顶，
+    /// 不再一路挂 20 秒把切歌卡死。同一首同时只拿一次，
+    /// 提前拿还没完时点歌就等那一次；force 是看门狗换路，
+    /// 不等旧那次、重新竞速。
+    static func resolveURL(song: Song, force: Bool = false) async -> URL? {
         // 本地缓存了就直接用本地文件，不拿网络地址、不等网络
         if let local = DiskCache.song.peekURL(for: song.key),
            ((try? FileManager.default.attributesOfItem(atPath: local.path)[.size] as? NSNumber)?.int64Value ?? 0) > 50_000 {
             return local
         }
-        if let hit = cachedPlayURL(key: song.key) { return hit }
+        if !force, let hit = cachedPlayURL(key: song.key) { return hit }
         urlLock.lock()
-        if let task = urlInflight[song.key] {
+        if !force, let task = urlInflight[song.key] {
             urlLock.unlock()
             return await task.value
         }
+        urlGen += 1
+        let gen = urlGen
         let task = Task<URL?, Never> {
             let url = await racePlayURL(song: song)
             if let url { storePlayURL(url, key: song.key) }
-            urlLock.lock(); urlInflight[song.key] = nil; urlLock.unlock()
+            urlLock.lock()
+            if urlInflightGen[song.key] == gen {
+                urlInflight[song.key] = nil
+                urlInflightGen[song.key] = nil
+            }
+            urlLock.unlock()
             return url
         }
+        urlInflightGen[song.key] = gen
         urlInflight[song.key] = task
         urlLock.unlock()
         return await task.value
     }
 
     private static func racePlayURL(song: Song) async -> URL? {
-        await withTaskGroup(of: URL?.self, returning: URL?.self) { group in
-            group.addTask { await playURL(song: song) }
-            group.addTask { await sameSongFallback(song: song) }
-            for await url in group {
-                if let url {
-                    group.cancelAll()
-                    return url
+        // kind: 0 酷我路 / 1 其他路 / 2 扣满 / 3 封顶
+        await withTaskGroup(of: (Int, URL?).self, returning: URL?.self) { group in
+            group.addTask { (0, await kuwoLane(song: song)) }
+            group.addTask { (1, await otherLane(song: song)) }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                return (3, nil)
+            }
+            var held: URL?
+            var kuwoDone = false
+            var holdStarted = false
+            for await (kind, url) in group {
+                switch kind {
+                case 0:
+                    kuwoDone = true
+                    if let url { group.cancelAll(); return url }
+                    if let held { group.cancelAll(); return held }
+                case 1:
+                    if let url {
+                        if kuwoDone { group.cancelAll(); return url }
+                        held = url
+                        if !holdStarted {
+                            holdStarted = true
+                            group.addTask {
+                                try? await Task.sleep(nanoseconds: 700_000_000)
+                                return (2, nil)
+                            }
+                        }
+                    }
+                case 2:
+                    if let held { group.cancelAll(); return held }
+                default:
+                    group.cancelAll(); return held
                 }
+            }
+            return held
+        }
+    }
+
+    /// 酷我路：酷我歌拿自己的；别的源按严格同歌去酷我找，
+    /// 三种写法（只歌名/无空格/有空格）并行搜，不串行等。
+    private static func kuwoLane(song: Song) async -> URL? {
+        if song.source == "kuwo" { return await playURL(song: song) }
+        let title = cleanTitle(song.title)
+        let artist = firstArtist(song)
+        var queries = [title, title + artist, "\(title) \(artist)"]
+        var seenQ = Set<String>()
+        queries = queries.filter { seenQ.insert($0).inserted }
+        let hits = await parallelSearch(queries: queries, source: "kuwo", as: song)
+        return await raceHitURLs(hits)
+    }
+
+    /// 其他路：原源、同编号镜像（网易云）、网易云/QQ 严格同歌，
+    /// 谁先拿到用谁。镜像同编号原唱、128K，不认错歌。
+    private static func otherLane(song: Song) async -> URL? {
+        await withTaskGroup(of: URL?.self, returning: URL?.self) { group in
+            if song.source != "kuwo" {
+                group.addTask { await playURL(song: song) }
+            }
+            if song.source == "netease" {
+                group.addTask { await mirrorURL(song: song) }
+            }
+            group.addTask { await otherFallback(song: song) }
+            for await url in group {
+                if let url { group.cancelAll(); return url }
             }
             return nil
         }
     }
 
-    /// 提前拿前几首的播放地址（列表打开时、播着时拿下一首），
-    /// 点下去不用再等拿地址。一次最多 4 首一起拿，不刷爆接口。
-    static func prefetchPlayURLs(_ songs: [Song]) async {
-        // 预备别一上来就给每首发酷我搜索：12 首一起搜会把接口刷慢，
-        // 点下去那首反而等。预备先拿原源，原源没有才走兜底，一次 3 首。
-        var i = 0
-        while i < songs.count {
-            let chunk = Array(songs[i..<min(i + 3, songs.count)])
-            await withTaskGroup(of: Void.self) { group in
-                // 本地已缓存的歌不预备网络地址：白占带宽，
-                // 点下去那首反而被预备请求拖慢
-                for song in chunk where cachedPlayURL(key: song.key) == nil
-                    && DiskCache.song.peekURL(for: song.key) == nil {
-                    group.addTask {
-                        if await playURL(song: song) == nil {
-                            _ = await resolveURL(song: song)
-                        }
-                    }
+    private static func otherFallback(song: Song) async -> URL? {
+        let title = cleanTitle(song.title)
+        let artist = firstArtist(song)
+        var lanes: [(String, String)] = []
+        if song.source != "netease" { lanes.append(("\(title) \(artist)", "netease")) }
+        if song.source != "qq" { lanes.append(("\(title) \(artist)", "qq")) }
+        guard !lanes.isEmpty else { return nil }
+        let hits = await withTaskGroup(of: [Song].self, returning: [Song].self) { group in
+            for (q, src) in lanes {
+                group.addTask {
+                    await search(q, source: src, timeout: 4)
+                        .filter { sameSong($0, as: song) }
                 }
             }
-            i += 3
+            var all: [Song] = []
+            for await part in group { all += part }
+            return sortedHits(all, as: song)
         }
+        return await raceHitURLs(hits)
+    }
+
+    private static func firstArtist(_ song: Song) -> String {
+        song.artist.split(separator: "/").first
+            .map { String($0).trimmingCharacters(in: .whitespaces) } ?? song.artist
+    }
+
+    private static func sortedHits(_ hits: [Song], as song: Song) -> [Song] {
+        var seen = Set<String>()
+        let uniq = hits.filter { seen.insert($0.key).inserted }
+        return uniq.sorted {
+            let a = song.durationMs > 0 && $0.durationMs > 0
+                ? abs(song.durationMs - $0.durationMs) : Int.max
+            let b = song.durationMs > 0 && $1.durationMs > 0
+                ? abs(song.durationMs - $1.durationMs) : Int.max
+            return a < b
+        }
+    }
+
+    private static func parallelSearch(queries: [String], source: String,
+                                       as song: Song) async -> [Song] {
+        await withTaskGroup(of: [Song].self, returning: [Song].self) { group in
+            for q in queries {
+                group.addTask {
+                    await search(q, source: source, timeout: 4)
+                        .filter { sameSong($0, as: song) }
+                }
+            }
+            var all: [Song] = []
+            for await part in group { all += part }
+            return sortedHits(all, as: song)
+        }
+    }
+
+    /// 候选前 3 首同时拿地址，谁先拿到用谁，不一首首串行等
+    private static func raceHitURLs(_ hits: [Song]) async -> URL? {
+        let top = Array(hits.prefix(3))
+        guard !top.isEmpty else { return nil }
+        return await withTaskGroup(of: URL?.self, returning: URL?.self) { group in
+            for hit in top { group.addTask { await playURL(song: hit) } }
+            for await url in group {
+                if let url { group.cancelAll(); return url }
+            }
+            return nil
+        }
+    }
+
+    /// 同编号镜像 128K（照网页 gd 路）：独家歌官方拿不到时，
+    /// 同一首原唱的小文件地址。只认 128 以内、不要 FLAC 大文件。
+    private static func mirrorURL(song: Song) async -> URL? {
+        for attempt in 0..<2 {
+            if attempt > 0 {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            if Task.isCancelled { return nil }
+            let u = "https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id=\(song.remoteId)&br=128"
+            guard let url = URL(string: u) else { return nil }
+            var req = URLRequest(url: url)
+            req.setValue(ua, forHTTPHeaderField: "User-Agent")
+            req.timeoutInterval = 1.6
+            guard let (data, _) = try? await URLSession.shared.data(for: req),
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let s = obj["url"] as? String,
+                  let br = (obj["br"] as? NSNumber)?.intValue,
+                  br > 0, br <= 128, usableAudioURL(s)
+            else { continue }
+            return webURL(s)
+        }
+        return nil
+    }
+
+    static func usableAudioURL(_ s: String) -> Bool {
+        let t = s.lowercased()
+        return (t.hasPrefix("http://") || t.hasPrefix("https://"))
+            && !t.contains(".flac") && !t.contains("/m800") && !t.contains("/f000")
+    }
+
+    // MARK: 预备（地址 + 开头音频，照网页 warm）
+
+    private static var warmQueue: [Song] = []
+    private static var warmRunning = 0
+    private static var warmSeen: [String: Date] = [:]
+    private static var prepared: [String: (url: URL, item: AVPlayerItem, at: Date)] = [:]
+
+    /// 屏幕上那行出现就备：滑到哪备到哪，4 路并行、去重、
+    /// 5 分钟内备过的不重复备，不拖滑动、不刷爆接口。
+    static func warmVisible(_ song: Song) {
+        enqueueWarm([song], front: false)
+    }
+
+    /// 下一首/列表开头优先备，插到队头。
+    static func prefetchPlayURLs(_ songs: [Song]) async {
+        enqueueWarm(songs, front: true)
+    }
+
+    private static func enqueueWarm(_ songs: [Song], front: Bool) {
+        urlLock.lock()
+        let now = Date()
+        var fresh: [Song] = []
+        for song in songs {
+            if cachedPlayURLLocked(key: song.key) != nil { continue }
+            if DiskCache.song.peekURL(for: song.key) != nil { continue }
+            if let at = warmSeen[song.key], now.timeIntervalSince(at) < 300 { continue }
+            if warmQueue.contains(where: { $0.key == song.key }) { continue }
+            warmSeen[song.key] = now
+            fresh.append(song)
+        }
+        if front { warmQueue = fresh + warmQueue } else { warmQueue += fresh }
+        if warmQueue.count > 60 {
+            // 队尾没轮到的撤掉已备标记，下次滑回来还能再备
+            for dropped in warmQueue[60...] { warmSeen[dropped.key] = nil }
+            warmQueue = Array(warmQueue.prefix(60))
+        }
+        urlLock.unlock()
+        pumpWarm()
+    }
+
+    private static func cachedPlayURLLocked(key: String) -> URL? {
+        guard let hit = urlCache[key], Date().timeIntervalSince(hit.at) < 300
+        else { return nil }
+        return hit.url
+    }
+
+    private static func pumpWarm() {
+        while true {
+            urlLock.lock()
+            guard warmRunning < 4, !warmQueue.isEmpty else {
+                urlLock.unlock(); return
+            }
+            let song = warmQueue.removeFirst()
+            warmRunning += 1
+            urlLock.unlock()
+            Task {
+                await warmOne(song)
+                urlLock.lock(); warmRunning -= 1; urlLock.unlock()
+                pumpWarm()
+            }
+        }
+    }
+
+    /// 预备只备原源 + 酷我一路（照网页 kuwoOnly），不刷整套搜索；
+    /// 地址备好再备开头：建好播放项预加载 + 拉开头 256KB，
+    /// 点下去挂上就能出声。
+    private static func warmOne(_ song: Song) async {
+        var url = await playURL(song: song)
+        if url == nil, song.source != "kuwo" {
+            url = await kuwoLane(song: song)
+            if let url { storePlayURL(url, key: song.key) }
+        }
+        guard let url, !url.isFileURL else { return }
+        prepareHead(song: song, url: url)
+    }
+
+    static func prepareHead(song: Song, url: URL) {
+        urlLock.lock()
+        if prepared[song.key]?.url != url {
+            if prepared.count >= 24,
+               let oldest = prepared.min(by: { $0.value.at < $1.value.at })?.key {
+                prepared[oldest] = nil
+            }
+            let item = AVPlayerItem(url: url)
+            item.preferredForwardBufferDuration = 4
+            prepared[song.key] = (url, item, Date())
+            item.asset.loadValuesAsynchronously(
+                forKeys: ["playable", "tracks", "duration"]) {}
+        }
+        urlLock.unlock()
+        // 开头 256KB 先拉一遍：连接和 CDN 边缘先热好
+        Task.detached(priority: .utility) {
+            var req = URLRequest(url: url)
+            req.setValue(ua, forHTTPHeaderField: "User-Agent")
+            req.setValue("bytes=0-262143", forHTTPHeaderField: "Range")
+            req.timeoutInterval = 6
+            _ = try? await URLSession.shared.data(for: req)
+        }
+    }
+
+    /// 挂歌时拿预备好的播放项（用一次就撤，下次重新备）
+    static func takePreparedItem(song: Song, url: URL) -> AVPlayerItem? {
+        urlLock.lock(); defer { urlLock.unlock() }
+        guard let hit = prepared[song.key], hit.url == url else { return nil }
+        prepared[song.key] = nil
+        return hit.item
     }
 
     static func forgetPlayURL(key: String) {
@@ -956,36 +1208,6 @@ enum API {
         return true
     }
 
-    private static func sameSongFallback(song: Song) async -> URL? {
-        let title = cleanTitle(song.title)
-        let artist = song.artist.split(separator: "/").first
-            .map { String($0).trimmingCharacters(in: .whitespaces) } ?? song.artist
-        func tryHits(_ hits: [Song]) async -> URL? {
-            for hit in hits.filter({ sameSong($0, as: song) }).prefix(3) {
-                if Task.isCancelled { return nil }
-                if let u = await playURL(song: hit) { return u }
-            }
-            return nil
-        }
-        if song.source != "kuwo" {
-            // 酷我优先：无空格写法先（她实测原唱在这），再有空格，再只歌名
-            for q in [title + artist, "\(title) \(artist)", title] {
-                if Task.isCancelled { return nil }
-                if let u = await tryHits(await search(q, source: "kuwo")) { return u }
-            }
-        }
-        if song.source != "netease" {
-            for q in ["\(title) \(artist)", title + artist] {
-                if Task.isCancelled { return nil }
-                if let u = await tryHits(await search(q, source: "netease")) { return u }
-            }
-        }
-        if song.source != "qq" {
-            if let u = await tryHits(await search("\(title) \(artist)", source: "qq")) { return u }
-        }
-        return nil
-    }
-
     static func cleanTitlePublic(_ t: String) -> String { cleanTitle(t) }
     private static func cleanTitle(_ t: String) -> String {
         var s = t
@@ -1007,8 +1229,8 @@ enum API {
     private static func rawPlayURL(song: Song) async -> URL? {
         switch song.source {
         case "qq":
-            let d = await get("/api/qq-detail?mid=\(enc(song.remoteId))")
-            if let u = d?["audioUrl"] as? String, !u.isEmpty { return webURL(u) }
+            let d = await get("/api/qq-detail?mid=\(enc(song.remoteId))", timeout: 3.5)
+            if let u = d?["audioUrl"] as? String, usableAudioURL(u) { return webURL(u) }
             return nil
         case "kuwo":
             let rid = song.remoteId.replacingOccurrences(of: "MUSIC_", with: "")
@@ -1016,7 +1238,7 @@ enum API {
             guard let url = URL(string: u) else { return nil }
             var req = URLRequest(url: url)
             req.setValue(ua, forHTTPHeaderField: "User-Agent")
-            req.timeoutInterval = 8
+            req.timeoutInterval = 4
             guard let (data, _) = try? await URLSession.shared.data(for: req),
                   let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                   let dd = obj["data"] as? [String: Any],
@@ -1024,8 +1246,8 @@ enum API {
                   !s.lowercased().contains(".flac") else { return nil }
             return webURL(s)
         default:
-            let d = await get("/api/url?id=\(song.remoteId)")
-            if let u = d?["url"] as? String, !u.isEmpty { return webURL(u) }
+            let d = await get("/api/url?id=\(song.remoteId)", timeout: 3.5)
+            if let u = d?["url"] as? String, usableAudioURL(u) { return webURL(u) }
             return nil
         }
     }
@@ -1552,6 +1774,7 @@ final class Player: ObservableObject {
     private var playToken = 0
     private var cacheTask: Task<Void, Never>?
     private var watchdogTask: Task<Void, Never>?
+    private var loadingTask: Task<Void, Never>?
     private var retriedKeys: Set<String> = []
     var onSongPlayed: ((Song) -> Void)?
     var cacheLimitBytes: () -> Int64 = { 2_000_000_000 }
@@ -1626,79 +1849,135 @@ final class Player: ObservableObject {
         return "mp3"
     }
 
-    private func startCurrent() {
+    private func startCurrent(retrying: Bool = false) {
         guard let song = current else { return }
         playToken += 1
         let token = playToken
-        loading = true
+        // 加载中 5 秒后才出（照网页）：点歌切歌先不出声也不弹，
+        // 5 秒还不出声才显示。loading 只管这行字。
+        loading = false
         message = ""
         currentTime = 0
         duration = Double(song.durationMs) / 1000
+        isPlaying = true
         // 本地歌词同步摆上，不先空着等网络
         lyrics = API.cachedLyrics(song: song) ?? []
-        onSongPlayed?(song)
+        // 切歌同步灵动岛歌词和图标长按菜单标题
+        LyricLiveActivity.shared.sync(player: self)
+        QuickAction.refresh(isPlaying: true, hasCurrent: true)
+        if !retrying {
+            onSongPlayed?(song)
+            loadingTask?.cancel()
+            loadingTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard let self, !Task.isCancelled,
+                      self.current?.key == song.key,
+                      self.currentTime < 0.5,
+                      (self.avPlayer?.rate ?? 0) == 0 else { return }
+                self.loading = true
+            }
+        }
+        scheduleWatchdog(song: song, token: token)
         // 本地缓存优先、同步起播：点开立刻挂本地文件，
         // 不绕异步、不拿网络地址，断网也秒播
         if let local = localAudioURL(song: song) {
             mount(url: local, song: song, token: token)
             loadLyrics(song: song, token: token)
-            prefetchNext()
+            warmAhead()
             // 音频在本地但歌词/封面还没存的，顺手补齐，下次断网全有
             cacheCompanions(song: song)
             return
         }
         Task {
-            // 原源和严格同歌兜底两路一起拿，提前拿过的直接命中缓存
-            let url = await API.resolveURL(song: song)
+            // 酷我/其他源竞速拿地址，提前备过的直接命中
+            let url = await API.resolveURL(song: song, force: retrying)
             guard token == playToken else { return }
             guard let finalURL = url else {
-                loading = false
-                message = "加载中"
-                // 拿不到就自动下一首，不卡住
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                if token == playToken { next(auto: true) }
-                return
-            }
-            if finalURL.isFileURL {
-                mount(url: finalURL, song: song, token: token)
-                loadLyrics(song: song, token: token)
-                prefetchNext()
-                cacheCompanions(song: song)
+                // 拿不到先换路再竞速一次，还拿不到才下一首，不干等
+                if !retriedKeys.contains(song.key) {
+                    retriedKeys.insert(song.key)
+                    API.forgetPlayURL(key: song.key)
+                    startCurrent(retrying: true)
+                } else {
+                    next(auto: true)
+                }
                 return
             }
             mount(url: finalURL, song: song, token: token)
             loadLyrics(song: song, token: token)
-            prefetchNext()
-            scheduleCacheDownload(song: song, url: finalURL, token: token)
+            warmAhead()
+            if !finalURL.isFileURL {
+                scheduleCacheDownload(song: song, url: finalURL, token: token)
+            } else {
+                cacheCompanions(song: song)
+            }
         }
     }
 
-    /// 提前拿下一首的播放地址，切歌不用再等拿地址；
-    /// 下一首已缓存就不用拿，本地直接播
-    private func prefetchNext() {
-        let nextIndex: Int?
+    /// 看门狗从点歌算（照网页）：3 秒还没出声就换路重新竞速，
+    /// 再 3 秒还不出声才下一首。以前只在挂上后等 5 秒，
+    /// 地址拿不到时根本没人管，切歌就卡死在那。
+    private func scheduleWatchdog(song: Song, token: Int) {
+        watchdogTask?.cancel()
+        watchdogTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard let self, !Task.isCancelled, token == self.playToken,
+                  self.current?.key == song.key else { return }
+            let heard = self.currentTime >= 0.5
+                || (self.avPlayer?.rate ?? 0) > 0
+            guard !heard else { return }
+            if !self.retriedKeys.contains(song.key) {
+                self.retriedKeys.insert(song.key)
+                if let asset = self.avPlayer?.currentItem?.asset as? AVURLAsset,
+                   asset.url.isFileURL {
+                    self.songCache.remove(song.key)
+                }
+                API.forgetPlayURL(key: song.key)
+                self.startCurrent(retrying: true)
+            } else {
+                self.next(auto: true)
+            }
+        }
+    }
+
+    /// 上一首、下一首、下下首、下下下首的地址和开头都备上
+    /// （照网页 warmAhead），切哪首都不用现等。
+    private func warmAhead() {
+        var idxs: [Int] = []
         if mode == .shuffle {
-            if let pos = shuffleOrder.firstIndex(of: index), pos + 1 < shuffleOrder.count {
-                nextIndex = shuffleOrder[pos + 1]
-            } else { nextIndex = nil }
-        } else if mode == .sequence, index + 1 < queue.count {
-            nextIndex = index + 1
-        } else { nextIndex = nil }
-        guard let nextIndex, queue.indices.contains(nextIndex) else { return }
-        let song = queue[nextIndex]
-        guard songCache.peekURL(for: song.key) == nil else { return }
-        Task { await API.prefetchPlayURLs([song]) }
+            if let pos = shuffleOrder.firstIndex(of: index) {
+                for d in [1, 2, 3, -1] {
+                    let p = pos + d
+                    if shuffleOrder.indices.contains(p) { idxs.append(shuffleOrder[p]) }
+                }
+            }
+        } else {
+            for d in [1, 2, 3, -1] {
+                let p = index + d
+                if queue.indices.contains(p) { idxs.append(p) }
+            }
+        }
+        let songs = idxs.map { queue[$0] }
+            .filter { songCache.peekURL(for: $0.key) == nil }
+        guard !songs.isEmpty else { return }
+        Task { await API.prefetchPlayURLs(songs) }
     }
 
     private func loadLyrics(song: Song, token: Int) {
         // 本地有就用本地，不发网络请求
         if let local = API.cachedLyrics(song: song) {
-            if token == playToken { lyrics = local }
+            if token == playToken {
+                lyrics = local
+                LyricLiveActivity.shared.sync(player: self)
+            }
             return
         }
         Task {
             let lines = await API.lyrics(song: song)
-            if token == playToken { lyrics = lines }
+            if token == playToken {
+                lyrics = lines
+                LyricLiveActivity.shared.sync(player: self)
+            }
         }
     }
 
@@ -1768,44 +2047,22 @@ final class Player: ObservableObject {
     }
 
     private func mount(url: URL, song: Song, token: Int) {
-        watchdogTask?.cancel()
-        // 地址拿到了不等于能播：挂上 5 秒还没真正出声（进度没走），
-        // 就忘掉这个地址、重新拿一次（换路），还不行才下一首。
-        // 以前挂个坏地址就一直卡着，看着像很多歌放不了。
-        watchdogTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 5_000_000_000)
-            guard let self, !Task.isCancelled, token == self.playToken,
-                  self.current?.key == song.key else { return }
-            let item = self.avPlayer?.currentItem
-            let failed = item?.status == .failed
-            let stuck = self.currentTime < 0.5 && (self.avPlayer?.rate ?? 0) == 0
-            guard failed || stuck else { return }
-            if !self.retriedKeys.contains(song.key) {
-                self.retriedKeys.insert(song.key)
-                // 本地文件挂了就删掉坏缓存、走网络重拿，
-                // 不然每次点开都挂同一份坏文件、卡 5 秒
-                if url.isFileURL { self.songCache.remove(song.key) }
-                API.forgetPlayURL(key: song.key)
-                self.message = "加载中"
-                self.startCurrent()
-            } else {
-                self.loading = false
-                self.message = "加载中"
-                self.next(auto: true)
-            }
-        }
-        let item = AVPlayerItem(url: url)
+        guard token == playToken else { return }
+        // 预备好的播放项直接挂（开头已备），没备的现建；
+        // 不等缓冲攒够才出声，有多少先播多少，照网页点下去就响
+        let item = API.takePreparedItem(song: song, url: url)
+            ?? AVPlayerItem(url: url)
+        item.preferredForwardBufferDuration = 4
         if let p = avPlayer {
             p.replaceCurrentItem(with: item)
         } else {
             avPlayer = AVPlayer(playerItem: item)
-            avPlayer?.automaticallyWaitsToMinimizeStalling = true
             addObservers()
         }
+        avPlayer?.automaticallyWaitsToMinimizeStalling = false
         try? AVAudioSession.sharedInstance().setActive(true)
-        avPlayer?.play()
+        avPlayer?.playImmediately(atRate: 1)
         isPlaying = true
-        loading = false
         updateNowPlaying(song: song)
     }
 
@@ -1818,8 +2075,12 @@ final class Player: ObservableObject {
                 if let d = self.avPlayer?.currentItem?.duration.seconds, d.isFinite, d > 0 {
                     self.duration = d
                 }
-                let playing = (self.avPlayer?.rate ?? 0) > 0
-                if self.isPlaying != playing { self.isPlaying = playing }
+                if t.seconds > 0.3 { self.loading = false }
+                // 时间走过一句就更新灵动岛（没换句时 sync 自己会拦）
+                LyricLiveActivity.shared.sync(player: self)
+                // 加载中 rate 本来就是 0，不许把播放意图翻成暂停；
+                // 真暂停走 toggle，播完走 handleEnded
+                if (self.avPlayer?.rate ?? 0) > 0 { self.isPlaying = true }
             }
         }
         endObserver = NotificationCenter.default.addObserver(
@@ -1841,12 +2102,8 @@ final class Player: ObservableObject {
                         self.songCache.remove(song.key)
                     }
                     API.forgetPlayURL(key: song.key)
-                    self.message = "加载中"
-                    self.startCurrent()
+                    self.startCurrent(retrying: true)
                 } else {
-                    self.loading = false
-                    self.isPlaying = false
-                    self.message = "加载中"
                     self.next(auto: true)
                 }
             }
@@ -1864,7 +2121,13 @@ final class Player: ObservableObject {
     }
 
     func toggle() {
-        guard current != nil else { return }
+        guard let song = current else { return }
+        if isPlaying, avPlayer?.currentItem == nil
+            || avPlayer?.currentItem?.status == .failed {
+            retriedKeys.remove(song.key)
+            startCurrent()
+            return
+        }
         if isPlaying {
             avPlayer?.pause()
             isPlaying = false
@@ -1882,15 +2145,26 @@ final class Player: ObservableObject {
             guard let pos = shuffleOrder.firstIndex(of: index) else { return }
             let np = pos + 1
             if np >= shuffleOrder.count {
-                if auto { isPlaying = false; return }
+                if auto {
+                    isPlaying = false
+                    LyricLiveActivity.shared.end()
+                    QuickAction.refresh(isPlaying: false, hasCurrent: true)
+                    return
+                }
                 index = shuffleOrder[0]
             } else { index = shuffleOrder[np] }
         } else {
             if index + 1 >= queue.count {
-                if auto { isPlaying = false; return }
+                if auto {
+                    isPlaying = false
+                    LyricLiveActivity.shared.end()
+                    QuickAction.refresh(isPlaying: false, hasCurrent: true)
+                    return
+                }
                 index = 0
             } else { index += 1 }
         }
+        if let song = current { retriedKeys.remove(song.key) }
         startCurrent()
     }
 
@@ -1908,6 +2182,7 @@ final class Player: ObservableObject {
         } else {
             index = max(0, index - 1)
         }
+        if let song = current { retriedKeys.remove(song.key) }
         startCurrent()
     }
 
@@ -1921,6 +2196,7 @@ final class Player: ObservableObject {
     func jump(to i: Int) {
         guard i >= 0 && i < queue.count else { return }
         index = i
+        if let song = current { retriedKeys.remove(song.key) }
         startCurrent()
     }
 
@@ -1963,6 +2239,8 @@ final class Player: ObservableObject {
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
         ]
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        LyricLiveActivity.shared.sync(player: self)
+        QuickAction.refresh(isPlaying: isPlaying, hasCurrent: true)
         if !song.cover.isEmpty,
            let url = API.webURL(CoverMemory.largeURL(song.cover,
                                                      pixels: 900)) {
@@ -1999,6 +2277,9 @@ final class Player: ObservableObject {
         info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
         info[MPMediaItemPropertyPlaybackDuration] = duration
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        // 暂停/继续/拖进度同步灵动岛和长按菜单标题
+        LyricLiveActivity.shared.sync(player: self)
+        QuickAction.refresh(isPlaying: isPlaying, hasCurrent: current != nil)
     }
 }
 
@@ -2029,9 +2310,12 @@ final class AppState: ObservableObject {
     @Published var homeStyle: String = "默认"    // 主页样式默认「默认」
     @Published var playerStyle: String = "经典"  // 播放器样式默认经典
     @Published var landStyle: String = "跟随"    // 横屏播放样式默认跟随
+    @Published var forceFullscreen: Bool = false  // 强制全屏隐藏状态栏，默认关
     @Published var lyricLeft: Bool = true       // 歌词居左默认开；封面页歌词常开、无开关
     @Published var autoDownload: Bool = true    // 音频下载：播过的歌自动下载到本地，默认开
     @Published var toast: String = ""
+    // 图标长按「搜索」等快捷菜单要切的页，ContentView 收到就切
+    @Published var pendingTab: Int? = nil
     // 自定义歌单封面换了就 +1，列表/详情的封面图跟着重读本机文件，
     // 不然编辑保存后还摆旧图（歌单 id 没变，task 不会自己重跑）
     @Published var playlistCoverVersion: Int = 0
@@ -2253,6 +2537,7 @@ final class AppState: ObservableObject {
         let songCoverOn = songCoverOn, favTarget = favTarget
         let homeMode = homeMode, homeStyle = homeStyle
         let playerStyle = playerStyle, landStyle = landStyle
+        let forceFullscreen = forceFullscreen
         let lyricLeft = lyricLeft, autoDownload = autoDownload
         let searchHistory = searchHistory
         let syncedPlaylists = syncedPlaylists, syncEnabled = syncEnabled
@@ -2270,6 +2555,7 @@ final class AppState: ObservableObject {
             d.set(homeStyle, forKey: "homeStyle")
             d.set(playerStyle, forKey: "playerStyle")
             d.set(landStyle, forKey: "landStyle")
+            d.set(forceFullscreen, forKey: "forceFullscreen")
             d.set(lyricLeft, forKey: "lyricLeft")
             d.set(autoDownload, forKey: "autoDownload")
             d.set(searchHistory, forKey: "searchHistory")
@@ -2327,6 +2613,7 @@ final class AppState: ObservableObject {
         homeStyle = d.string(forKey: "homeStyle") ?? "默认"
         playerStyle = d.string(forKey: "playerStyle") ?? "经典"
         landStyle = d.string(forKey: "landStyle") ?? "跟随"
+        forceFullscreen = d.object(forKey: "forceFullscreen") as? Bool ?? false
         lyricLeft = d.object(forKey: "lyricLeft") as? Bool ?? true
         autoDownload = d.object(forKey: "autoDownload") as? Bool ?? true
         searchHistory = d.stringArray(forKey: "searchHistory") ?? []

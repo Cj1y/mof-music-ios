@@ -53,6 +53,59 @@
 		<key>NSAllowsArbitraryLoadsInMedia</key>
 		<true/>
 	</dict>
+	<!-- 灵动岛 / 锁屏歌词（Live Activity） -->
+	<key>NSSupportsLiveActivities</key>
+	<true/>
+	<key>NSSupportsLiveActivitiesFrequentUpdates</key>
+	<true/>
+	<!-- 点灵动岛歌词打开播放页 -->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.mofmusic.app</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>mofmusic</string>
+			</array>
+		</dict>
+	</array>
+	<!-- 桌面图标长按快捷菜单（静态四项，之后按播放状态动态换标题） -->
+	<key>UIApplicationShortcutItems</key>
+	<array>
+		<dict>
+			<key>UIApplicationShortcutItemType</key>
+			<string>com.mofmusic.shortcut.playPause</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>播放</string>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>play.fill</string>
+		</dict>
+		<dict>
+			<key>UIApplicationShortcutItemType</key>
+			<string>com.mofmusic.shortcut.next</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>下一首</string>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>forward.fill</string>
+		</dict>
+		<dict>
+			<key>UIApplicationShortcutItemType</key>
+			<string>com.mofmusic.shortcut.liked</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>我喜欢的音乐</string>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>heart.fill</string>
+		</dict>
+		<dict>
+			<key>UIApplicationShortcutItemType</key>
+			<string>com.mofmusic.shortcut.search</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>搜索</string>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>magnifyingglass</string>
+		</dict>
+	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
 </dict>

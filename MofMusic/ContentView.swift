@@ -434,14 +434,29 @@ struct ContentView: View {
         .environmentObject(state.player)
         .environmentObject(state.player.clock)
         // 播放页全屏盖在上面，不用系统 fullScreenCover 自带动画：
-        // 打开/关闭照 Apple Music，封面从迷你封面位飞入、飞回，
-        // 页面淡入淡出，动画全自己管，干净不拖。
+        // 打开/关闭动画全自己管：有封面才从迷你封面位飞入、
+        // 飞回；没封面、横屏空间/蒙太奇整页底部滑入滑出。
         if showPlayer {
             PlayerView(onDismiss: { showPlayer = false })
                 .environmentObject(state).environmentObject(state.player)
                 .environmentObject(state.player.clock)
                 .zIndex(10)
         }
+        }
+        .statusBarHidden(state.forceFullscreen)
+        // 图标长按「搜索」切页；点灵动岛歌词进播放页
+        .onChange(of: state.pendingTab) { target in
+            if let target { tab = target; state.pendingTab = nil }
+        }
+        .onAppear {
+            if let target = state.pendingTab {
+                tab = target; state.pendingTab = nil
+            }
+        }
+        .onOpenURL { url in
+            if url.scheme == "mofmusic", state.player.current != nil {
+                showPlayer = true
+            }
         }
         .overlay(alignment: .top) {
             if !state.toast.isEmpty {
@@ -814,7 +829,11 @@ struct SongCardList: View {
                         if let onTapIndex { onTapIndex(i) }
                         else { player.play(songs: songs, startAt: i); showPlayer = true }
                     }
-                    .onAppear { if i == songs.count - 1 { onLastAppear?() } }
+                    .onAppear {
+                        // 滑到哪备到哪：这行地址和开头先备好
+                        API.warmVisible(song)
+                        if i == songs.count - 1 { onLastAppear?() }
+                    }
                     .contextMenu {
                         Button(state.isFavorite(song) ? "取消收藏" : "收藏") {
                             state.toggleFavorite(song)
@@ -2065,6 +2084,11 @@ struct SettingsView: View {
                         .font(.system(size: 17))
                         .onChange(of: state.lyricLeft) { _ in state.persist() }
                         .settingsRow()
+                    rowDivider
+                    Toggle("强制全屏", isOn: $state.forceFullscreen)
+                        .font(.system(size: 17))
+                        .onChange(of: state.forceFullscreen) { _ in state.persist() }
+                        .settingsRow()
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
@@ -2495,6 +2519,7 @@ struct PlayerView: View {
     @State private var screenHeight: CGFloat = 0
     @State private var screenWidth: CGFloat = 0
     @State private var safeTop: CGFloat = 0
+    @State private var safeBottom: CGFloat = 0
     @State private var closing = false
     // 双击封面收藏照网页：单击先等 260ms 双击窗口，
     // 近处第二下收藏/取消不切歌词，远处第二下立刻切歌词，
@@ -2506,132 +2531,411 @@ struct PlayerView: View {
     @State private var favPopScale: CGFloat = 0.35
     @State private var favPopOpacity: Double = 0
     @State private var favPopTask: Task<Void, Never>? = nil
-    // 打开/关闭封面飞入回落（照 Apple Music）：飞的封面是
-    // 独立一层，起点/终点一头是迷你封面真位置、一头是播放页
-    // 封面位；飞的时候真封面藏起来，不出现两张。
+    // 打开/关闭封面飞入回落照网页版 coverMorph 一套参数：
+    // 进度 p 一套画法，p=0 播放页大图、p=1 迷你小图，克隆层
+    // 按 p 在两个真位置之间插值（左/上/宽/高/圆角/阴影/渐隐
+    // mask 全随 p），整页同时跟着 p 走。打开先把第一帧摆在
+    // 迷你小图上（paintCoverMorph(1)），再 580ms
+    // cubic-bezier(.22,1,.36,1) 飞回大图，打开那一拍不闪大图；
+    // 收起时长按剩下距离/速度算，夹在 260~540ms。落稳那一帧
+    // 撤克隆层、真图露出来，位置严丝合缝，不闪不跳。
+    // 以前用 .position(center) 在 overlay 里定位，坐标系不是
+    // 整屏左上原点，封面飞到左下角；而且第一帧还没摆稳就
+    // 开动画，打开闪一下。现在克隆层钉整屏左上、offset 定位。
     @State private var pageOpacity: Double = 0
     @State private var flyVisible = false
-    @State private var flyAtPlayer = false
-    @State private var flyStartOffsetY: CGFloat = 0
-    private var coverHiddenForFly: Bool { flyVisible }
-    /// 背景遮罩透明度：下拉跟手同步淡，底下页面整个关闭
-    /// 过程都露得出来，不等退完才消失、没有黑屏挡。
-    /// 松手取消时 dragDown 回 0，遮罩同步恢复。
+    @State private var morphP: Double = 0
+    @State private var flySeq = 0
+    @State private var flyClosing = false
+    @State private var flyCloseDur: Double = 0.34
+    @State private var flySettling = false
+    /// 有封面才需要封面飞入回落。没封面、横屏「空间」/
+    /// 「蒙太奇」、经典歌词页（没有大封面可飞，照网页）
+    /// 整页从底部滑入滑出，不走封面飞。
+    private var hasCover: Bool {
+        !(player.current?.cover
+            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+    private var landscapeSpecial: Bool {
+        landscapeNow && (state.landStyle == "空间" || state.landStyle == "蒙太奇")
+    }
+    private var bottomSlide: Bool {
+        landscapeSpecial || !hasCover || (showLyrics && !minimal)
+    }
+    private var coverHiddenForFly: Bool { flyVisible && !bottomSlide }
+    /// 背景遮罩透明度：飞的时候整页透明度由 morphP 算（见
+    /// morphPageOpacity），遮罩本身保持实底，不叠两层淡；
+    /// 没飞时下拉跟手同步淡，底下页面整个关闭过程都露得
+    /// 出来，不等退完才消失、没有黑屏挡。
     private var backdropOpacity: Double {
-        max(0, 1 - Double(dragDown) / 200 * 0.95)
+        if flyVisible || bottomSlide { return 1 }
+        return max(0, 1 - Double(dragDown) / 200 * 0.95)
+    }
+    /// 下滑跟手时封面要走的纵向距离（照网页 travel）：
+    /// 极简按封面顶边到迷你顶边的实际距离（至少 240），
+    /// 手指走多少封面走多少；经典按屏高 0.58。
+    private var morphTravel: CGFloat {
+        if minimal {
+            return max(240, miniCoverFrame.minY - playerCoverFrame.minY)
+        }
+        return max(screenHeight, 1) * 0.58
+    }
+    private func morphClamp(_ v: Double) -> Double { min(max(v, 0), 1) }
+    private func smoothstep(_ v: Double) -> Double {
+        let t = morphClamp(v)
+        return t * t * (3 - 2 * t)
+    }
+    /// 整页跟着 p 走（照网页 paintCoverMorph）：经典下移
+    /// p*屏高*0.58、微微缩小 1-0.03p、前半程不透明后半程
+    /// 淡出；极简整页不滑不缩，背景随 p 交叉淡化到列表。
+    private var morphPageOffsetY: CGFloat {
+        guard flyVisible, !bottomSlide else { return dragDown }
+        return minimal ? 0 : CGFloat(morphP) * max(screenHeight, 1) * 0.58
+    }
+    private var morphPageOpacity: Double {
+        guard flyVisible, !bottomSlide else { return pageOpacity }
+        if minimal { return 1 - smoothstep(morphP) }
+        return 1 - smoothstep((morphP - 0.5) / 0.5)
+    }
+    private var morphPageScale: CGFloat {
+        guard flyVisible, !bottomSlide, !minimal else { return 1 }
+        return 1 - 0.03 * CGFloat(morphP)
     }
 
-    /// 播放页封面位（飞入终点/回落起点），按样式算死。
+    /// 播放页封面位（飞入终点/回落起点），按真布局算死，
+    /// 和真封面一像素不差，落稳换手才不跳。
     private var playerCoverFrame: CGRect {
         let w = max(screenWidth, 1), h = max(screenHeight, 1)
         if landscapeNow {
             if minimal {
                 return CGRect(x: 0, y: 0, width: h, height: h)
             }
-            let insetL = max(56, 22 + safeTop)
+            // 经典横屏布局里 geo 安全区是 0，左右留边恒 56；
+            // 封面中心在左列正中、上下正中（行高 h-58、顶 6、
+            // 封面再下移 23，中心正好 h/2）
+            let insetL: CGFloat = 56
             let leftW = max((w - insetL * 2 - 22) * 0.46, 0)
             let side = min(300, w * 0.44, max(h - 132, 120))
             return CGRect(x: insetL + leftW / 2 - side / 2,
-                          y: h / 2 + 23 - side / 2,
+                          y: h / 2 - side / 2,
                           width: side, height: side)
         }
         if minimal {
-            let top = safeTop + min(max(h * 0.065, 26), 60)
+            // 极简清晰封面 offset 的是 geo 安全区（整页全屏时
+            // 是 0）+ clamp(26, 屏高6.5%, 60)，不加窗口安全区
+            let top = min(max(h * 0.065, 26), 60)
             return CGRect(x: 0, y: top, width: w, height: w)
         }
         let baseSide = min(272, w * 0.72)
         let immSide = min(228, w * 0.60)
         let side = immersive ? immSide : baseSide
-        let areaH = max(h - 216, 1)
+        // 封面区高照布局：屏高 - 安全区 - 顶行(10+44)
+        // - 控件组 134 - 底距 28
+        let areaH = max(h - safeTop - safeBottom - 216, 1)
         let centerY = immersive ? 14 + immSide / 2 : (areaH - 64) / 2
         return CGRect(x: w / 2 - side / 2,
                       y: safeTop + 10 + 44 + centerY - side / 2,
                       width: side, height: side)
     }
-    /// 迷你封面位：量到的真位置；没量到才按胶囊位置估。
+    /// 迷你封面位：量到的真位置（全局坐标，整屏左上原点）；
+    /// 没量到才按胶囊位置估。
     private var miniCoverFrame: CGRect {
         let f = state.miniCoverFrame
-        if f.width > 0, f.minX >= 0, f.maxX <= max(screenWidth, f.maxX),
-           f.minY > 0, f.maxY <= max(screenHeight, f.maxY) + 1 {
+        if f.width > 0, f.height > 0, f.minX >= -1, f.minY > 0,
+           screenHeight <= 0 || f.maxY <= screenHeight + 1,
+           screenWidth <= 0 || f.maxX <= screenWidth + 1 {
             return f
         }
         return CGRect(x: 28, y: max(screenHeight - 134, 0),
                       width: 32, height: 32)
     }
-    /// 打开：页面淡入，封面从迷你位放大飞到播放页封面位，
-    /// 到了才换真封面。干净一气呵成，不拖。
-    private func openAnimation() {
-        guard !reduceMotion, player.current != nil else {
+    /// 飞的动画曲线照网页 animateCoverMorph：
+    /// cubic-bezier(.22,1,.36,1)，快起步长尾落稳，不弹不顿。
+    private func morphAnimation(_ dur: Double) -> Animation {
+        .timingCurve(0.22, 1, 0.36, 1, duration: dur)
+    }
+    /// 打开：先把第一帧摆在迷你小图上（morphP=1、克隆层
+    /// 出现、真封面藏起），克隆层真上了屏（onAppear）才开
+    /// 飞 580ms 回大图，打开那一拍不闪大图。没封面、横屏
+    /// 空间/蒙太奇不飞封面，整页照网页升上来（经典 440ms
+    /// 整页滑入，极简 460ms 淡入轻升 28）。
+    private func openAnimation(landscape: Bool, height: CGFloat) {
+        let special = !hasCover || (landscape
+            && (state.landStyle == "空间" || state.landStyle == "蒙太奇"))
+        flySeq += 1
+        let seq = flySeq
+        guard !reduceMotion else {
+            flyVisible = false
+            morphP = 0
             pageOpacity = 1
+            dragDown = 0
             return
         }
-        flyStartOffsetY = 0
-        flyAtPlayer = false
-        flyVisible = true
-        pageOpacity = 0
-        dragDown = 24
-        DispatchQueue.main.async {
-            withAnimation(.timingCurve(0.32, 0.72, 0.24, 1, duration: 0.34)) {
+        if special {
+            flyVisible = false
+            morphP = 0
+            if minimal {
+                pageOpacity = 0
+                dragDown = 28
+                DispatchQueue.main.async {
+                    guard seq == flySeq else { return }
+                    withAnimation(.timingCurve(0.32, 0.72, 0.24, 1,
+                                               duration: 0.46)) {
+                        pageOpacity = 1
+                        dragDown = 0
+                    }
+                }
+            } else {
                 pageOpacity = 1
-                dragDown = 0
-                flyAtPlayer = true
+                dragDown = max(height, 1)
+                DispatchQueue.main.async {
+                    guard seq == flySeq else { return }
+                    withAnimation(.timingCurve(0.32, 0.72, 0.24, 1,
+                                               duration: 0.44)) {
+                        dragDown = 0
+                    }
+                }
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.36) {
-                flyVisible = false
-            }
+            return
+        }
+        flyClosing = false
+        flySettling = false
+        morphP = 1
+        dragDown = 0
+        pageOpacity = 1
+        flyVisible = true
+        // 开飞在克隆层 onAppear 里（第一帧已摆在迷你位）；
+        // 这里只兜底：万一 onAppear 没来，也别停在迷你位
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            guard seq == flySeq, flyVisible, !flyClosing,
+                  morphP >= 0.999 else { return }
+            startOpenFly(seq: seq)
         }
     }
-    /// 关闭：封面缩小飞回迷你封面位，页面和遮罩同时淡出
-    /// 下退，底下页面同步露出来、迷你封面接上，不整页
-    /// 拖出屏底、没有黑遮罩拖尾。放完立刻撤页，
-    /// 底下迷你封面正好接上。经典/极简、封面/歌词、
-    /// 空间/蒙太奇共用。
+    private func startOpenFly(seq: Int) {
+        guard seq == flySeq, flyVisible, !flyClosing else { return }
+        withAnimation(morphAnimation(0.58)) { morphP = 0 }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.58) {
+            guard seq == flySeq, !flyClosing else { return }
+            // 落稳同一帧撤克隆层、真封面露出来，位置一模一样
+            flyVisible = false
+            morphP = 0
+            pageOpacity = 1
+            dragDown = 0
+        }
+    }
+    /// 关闭：封面从当前进度接着飞，正好落到迷你小图上；
+    /// 时长照网页按剩下距离/速度算（速度至少 1150），
+    /// 夹在 260~540ms。落稳那一帧才撤页，克隆层和迷你
+    /// 小图同位置换手，不闪。没封面、横屏空间/蒙太奇、
+    /// 经典歌词页不飞封面，整页照网页滑出/淡出。
     private func closePlayer() {
         guard !closing else { return }
         cancelCoverTapPending()
         closing = true
         immersiveTask?.cancel()
         immersiveTask = nil
-        if reduceMotion || player.current == nil {
+        flySeq += 1
+        let seq = flySeq
+        if reduceMotion {
+            flyVisible = false
             withAnimation(.easeOut(duration: 0.18)) { pageOpacity = 0 }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.19) {
                 onDismiss()
             }
             return
         }
-        flyStartOffsetY = dragDown
-        flyAtPlayer = true
-        flyVisible = true
-        DispatchQueue.main.async {
-            withAnimation(.timingCurve(0.32, 0.72, 0.24, 1, duration: 0.30)) {
-                pageOpacity = 0
-                dragDown += 72
-                coverDragX = 0
-                flyAtPlayer = false
+        if bottomSlide {
+            flyVisible = false
+            let h = max(screenHeight, 1)
+            let remain = max(0, h - dragDown)
+            let dur = min(0.52, max(0.24, Double(remain) / 1050))
+            if minimal {
+                withAnimation(.timingCurve(0.32, 0.72, 0.24, 1,
+                                           duration: dur)) {
+                    dragDown = 36
+                    pageOpacity = 0
+                    coverDragX = 0
+                }
+            } else {
+                withAnimation(.timingCurve(0.32, 0.72, 0.24, 1,
+                                           duration: dur)) {
+                    dragDown = h
+                    coverDragX = 0
+                }
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.31) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + dur + 0.04) {
+                guard seq == flySeq else { return }
                 onDismiss()
+            }
+            return
+        }
+        // 下滑跟手时 morphP 已经走了一截，从那儿接着飞；
+        // 没拖直接关时 morphP=0，从大图起飞
+        if !flyVisible { morphP = 0 }
+        let remainPx = (1 - morphP) * Double(morphTravel)
+        flyCloseDur = min(0.54, max(0.26, remainPx / 1150))
+        flyClosing = true
+        flySettling = false
+        dragDown = 0
+        pageOpacity = 1
+        coverDragX = 0
+        if flyVisible {
+            // 克隆层已在屏上（跟手拖出来的），直接接着飞
+            startCloseFly(seq: seq)
+        } else {
+            // 先摆第一帧在大图位，上了屏（onAppear）再飞，
+            // 不然插入和动画同一帧，封面会跳/闪
+            flyVisible = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                guard seq == flySeq, flyVisible, flyClosing,
+                      morphP <= 0.001 else { return }
+                startCloseFly(seq: seq)
             }
         }
     }
-    /// 飞的封面层：固定按播放页封面尺寸画，靠缩放+位置飞，
-    /// 不改尺寸重解码。圆角随缩放一起变小。
+    private func startCloseFly(seq: Int) {
+        guard seq == flySeq, flyVisible, flyClosing else { return }
+        withAnimation(morphAnimation(flyCloseDur)) { morphP = 1 }
+        DispatchQueue.main.asyncAfter(deadline: .now() + flyCloseDur) {
+            guard seq == flySeq else { return }
+            onDismiss()
+        }
+    }
+    /// 下滑跟手：手指走多少，封面往迷你控件走多少（照网页
+    /// paintDrag），整页位置也由同一进度算，严丝合缝。
+    private func morphDrag(dy: CGFloat) {
+        guard !bottomSlide, !reduceMotion else {
+            dragDown = max(dy, 0)
+            return
+        }
+        flySeq += 1
+        flyClosing = false
+        flySettling = false
+        flyVisible = true
+        dragDown = 0
+        pageOpacity = 1
+        morphP = morphClamp(Double(max(dy, 0) / morphTravel))
+    }
+    /// 拖了没够收起：从当前进度顺滑飞回大图，时长照网页
+    /// 按已拉距离算（240~500ms），落稳撤克隆层。
+    private func morphSettleBack() {
+        guard flyVisible, !bottomSlide else {
+            withAnimation(.easeOut(duration: 0.18)) {
+                dragDown = 0
+                coverDragX = 0
+            }
+            return
+        }
+        guard !flySettling else { return }
+        flySettling = true
+        flySeq += 1
+        let seq = flySeq
+        flyClosing = false
+        let follow = CGFloat(morphP) * morphTravel
+        let dur = min(0.5, max(0.24,
+                      0.20 + Double(follow / max(screenHeight, 1)) * 0.35))
+        withAnimation(morphAnimation(dur)) {
+            morphP = 0
+            coverDragX = 0
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + dur) {
+            guard seq == flySeq, !flyClosing else { return }
+            flyVisible = false
+            flySettling = false
+            morphP = 0
+            pageOpacity = 1
+            dragDown = 0
+        }
+    }
+    /// 飞的封面层（克隆层）：按播放页封面尺寸画，靠缩放+
+    /// 左上 offset 飞，不改尺寸重解码。位置/大小/圆角/阴影/
+    /// 渐隐 mask 全按 morphP 在大图和迷你图之间插值，照
+    /// 网页 paintCoverMorph。整层钉整屏左上，坐标就是屏幕
+    /// 坐标，不再用 .position（坐标系不对，飞去左下角）。
     @ViewBuilder
     private var flyingCover: some View {
-        if flyVisible, let song = player.current {
-            let target = playerCoverFrame
+        if flyVisible, !bottomSlide, let song = player.current {
+            let big = playerCoverFrame
             let mini = miniCoverFrame
-            let scale = flyAtPlayer
-                ? 1 : max(mini.width / max(target.width, 1), 0.01)
-            let center = flyAtPlayer
-                ? CGPoint(x: target.midX, y: target.midY + flyStartOffsetY)
-                : CGPoint(x: mini.midX, y: mini.midY)
-            CoverImage(url: song.cover, size: target.width,
-                       cornerRadius: minimal && !landscapeNow ? 0 : 20,
-                       onDark: true)
-                .scaleEffect(scale)
-                .position(center)
+            let p = CGFloat(morphClamp(morphP))
+            let x = big.minX + (mini.minX - big.minX) * p
+            let y = big.minY + (mini.minY - big.minY) * p
+            let w = big.width + (mini.width - big.width) * p
+            let h = big.height + (mini.height - big.height) * p
+            let sx = w / max(big.width, 1)
+            let sy = h / max(big.height, 1)
+            let bigRadius: CGFloat = minimal ? 0 : 20
+            // 迷你封面真圆角：CoverImage 默认 size*0.16，32 的图是 5.12
+            let miniRadius = mini.width * 0.16
+            let radius = (bigRadius + (miniRadius - bigRadius) * p)
+                / max(sx, 0.01)
+            CoverImage(url: song.cover, size: big.width,
+                       cornerRadius: radius, onDark: true)
+                .frame(width: big.width, height: big.height)
+                .mask { morphMask(p: p) }
+                .shadow(color: minimal ? .clear
+                        : .black.opacity(Double(0.20 * (1 - p) + 0.03)),
+                        radius: minimal ? 0
+                            : (34 * (1 - p) + 6) / max(sx, 0.01),
+                        y: minimal ? 0
+                            : (14 * (1 - p) + 2) / max(sx, 0.01))
+                .scaleEffect(x: sx, y: sy, anchor: .topLeading)
+                .offset(x: x, y: y)
+                // 极简歌词页下滑：克隆封面边缩边淡入（照网页）
+                .opacity(showLyrics && minimal
+                         ? morphClamp(morphP * 2.4) : 1)
+                .frame(width: max(screenWidth, 1),
+                       height: max(screenHeight, 1),
+                       alignment: .topLeading)
                 .allowsHitTesting(false)
+                .onAppear {
+                    // 第一帧已摆稳（打开在迷你位、关闭在大图位）
+                    // 才开飞，打开不闪、落点对准
+                    if flyClosing {
+                        startCloseFly(seq: flySeq)
+                    } else if morphP >= 0.999 {
+                        startOpenFly(seq: flySeq)
+                    }
+                }
+        }
+    }
+    /// 极简克隆层渐隐 mask 随进度收掉（照网页 --morph-p）：
+    /// p=0 和真清晰封面一模一样，p=1 收成完整小图，
+    /// 落到迷你图上不跳。经典不带 mask。
+    @ViewBuilder
+    private func morphMask(p: CGFloat) -> some View {
+        if minimal, landscapeNow {
+            let stops: [(Double, CGFloat)] = [
+                (1, 0.52), (0.90, 0.63), (0.70, 0.73), (0.44, 0.82),
+                (0.20, 0.90), (0.06, 0.96), (0, 1),
+            ]
+            LinearGradient(
+                stops: stops.map {
+                    .init(color: .black.opacity($0.0),
+                          location: 1 - (1 - $0.1) * (1 - p))
+                },
+                startPoint: .leading, endPoint: .trailing)
+        } else if minimal {
+            let top: [(Double, CGFloat)] = [
+                (0, 0), (0.10, 0.04), (0.32, 0.09), (0.62, 0.15),
+                (0.86, 0.20), (1, 0.26),
+            ]
+            let bottom: [(Double, CGFloat)] = [
+                (1, 0.58), (0.88, 0.70), (0.62, 0.80),
+                (0.34, 0.89), (0.12, 0.96), (0, 1),
+            ]
+            LinearGradient(
+                stops: top.map {
+                    .init(color: .black.opacity($0.0),
+                          location: $0.1 * (1 - p))
+                } + bottom.map {
+                    .init(color: .black.opacity($0.0),
+                          location: 1 - (1 - $0.1) * (1 - p))
+                },
+                startPoint: .top, endPoint: .bottom)
+        } else {
+            Color.black
         }
     }
 
@@ -3126,7 +3430,8 @@ struct PlayerView: View {
                 screenHeight = geo.size.height
                 screenWidth = geo.size.width
                 safeTop = safeInsets(geo).top
-                openAnimation()
+                safeBottom = safeInsets(geo).bottom
+                openAnimation(landscape: landscape, height: geo.size.height)
             }
             .onChange(of: geo.size.height) { screenHeight = $0 }
             .onChange(of: geo.size.width) { screenWidth = $0 }
@@ -3149,6 +3454,8 @@ struct PlayerView: View {
             coverDragX = 0
             closing = false
             flyVisible = false
+            flyClosing = false
+            morphP = 0
             pageOpacity = 0
         }
         .onChange(of: showQueue) { open in
@@ -3165,9 +3472,10 @@ struct PlayerView: View {
         // 最多 ±48 封面不出屏，松手过 46 切歌弹回；上滑过 56 呼出播放列表，页面不动。
         // 歌词页不挂这个手势，免得和歌词滚动打架；点空白回封面页再滑。
         // 沉浸时第一次滑只唤醒，这一下不切歌、不开列表、不关页（照网页）。
-        .offset(y: dragDown)
-        .opacity(pageOpacity)
-        .overlay { flyingCover }
+        .scaleEffect(morphPageScale, anchor: .bottom)
+        .offset(y: morphPageOffsetY)
+        .opacity(morphPageOpacity)
+        .overlay(alignment: .topLeading) { flyingCover }
         .overlay { favPopOverlay }
         .gesture(
             DragGesture(minimumDistance: 24)
@@ -3189,11 +3497,23 @@ struct PlayerView: View {
                         if abs(dx) > abs(dy) * 1.15 {
                             // 横向：只动封面，整页不动
                             coverDragX = min(max(dx * 0.6, -48), 48)
-                            dragDown = 0
+                            if flyVisible, !bottomSlide {
+                                morphSettleBack()
+                            } else {
+                                dragDown = 0
+                            }
                         } else {
                             coverDragX = 0
-                            // 纵向：下滑跟手收起；上滑页面不动，松手开列表
-                            dragDown = dy > 0 ? dy : 0
+                            // 纵向下滑：封面跟手往迷你控件飞（照
+                            // 网页 paintDrag），整页由同一进度算；
+                            // 上滑页面不动，松手开列表
+                            if dy > 0 {
+                                morphDrag(dy: dy)
+                            } else if flyVisible, !bottomSlide {
+                                morphSettleBack()
+                            } else {
+                                dragDown = 0
+                            }
                         }
                     }
                 }
@@ -3204,6 +3524,7 @@ struct PlayerView: View {
                         wakeSwallowDrag = false
                         dragDown = 0
                         coverDragX = 0
+                        if flyVisible, !bottomSlide { morphSettleBack() }
                     } else if abs(dx) >= 46, abs(dx) > abs(dy) {
                         // 左滑下一首、右滑上一首（上一首不看播了几秒）
                         pokeImmersive()
@@ -3221,10 +3542,8 @@ struct PlayerView: View {
                               abs(dy) > abs(dx) {
                         closePlayer()
                     } else {
-                        withAnimation(.easeOut(duration: 0.18)) {
-                            dragDown = 0
-                            coverDragX = 0
-                        }
+                        // 没拖够：封面从当前进度顺滑飞回大图
+                        morphSettleBack()
                     }
                 },
             including: (closing || showLyrics || (landscapeNow && state.landStyle != "跟随")) ? .none : .all
@@ -3358,7 +3677,7 @@ struct PlayerView: View {
     /// 也贴到右下角；歌词整列滚动锚点在横屏矮屏上又容易把
     /// 当前句滚出可视区，只剩上一句虚化在顶上。
     /// 现在每块位置按屏宽高算死：封面贴左方形渐隐，右列
-    /// 歌词（当前+下一句完整显示）/歌名/进度，播放键盒
+    /// 歌词（和经典一样多行整列、当前句居中）/歌名/进度，播放键盒
     /// 56、离右 16、盒底离屏底 34，进度只在右半屏、
     /// 左端屏幕中间、右端离屏右 20、线离屏底底距+2。
     @ViewBuilder
@@ -3379,14 +3698,13 @@ struct PlayerView: View {
         let leftW = innerW * 0.46
         let rightX = insetL + leftW + 22
         let rightW = max(w - insetR - rightX, 0)
-        let lyricsX = rightX + 14
-        let lyricsW = max(min(rightW - 26, w - insetR - 12 - lyricsX), 0)
         let progressTop = h - bottomPad - 40
         let titleTop = progressTop - 6 - 38
         let lyricsTop = 6 + safe.top
-        // 下一句底边离歌名行留 26，和竖屏一样略上移 12，
-        // 不贴着歌名
-        let lyricsBottom = titleTop - 26
+        // 歌词区底边延到进度条顶，和经典横屏一样高、一样多行，
+        // 下方几行在歌名行后面渐隐（LyricsView 上下渐隐带）；
+        // 当前句锚在屏高正中
+        let lyricsBottom = progressTop
         ZStack(alignment: .topLeading) {
             if let song = player.current {
                 CoverImage(url: song.cover, size: h, cornerRadius: 0, onDark: true)
@@ -3413,20 +3731,29 @@ struct PlayerView: View {
                 .onTapGesture {
                     if immersive { wakeImmersive() } else { pokeImmersive() }
                 }
-            // 歌词：右列左距 14、右距 12，整块贴歌词区底边，
-            // 当前句+下一句完整显示，长句换行不截断
-            MinimalLandscapeLyrics(width: lyricsW,
-                                   height: max(lyricsBottom - lyricsTop, 0),
-                                   immersive: immersive,
-                                   onBlankTap: {
-                                       if immersive { wakeImmersive() }
-                                       else { pokeImmersive() }
-                                   })
-                .frame(width: lyricsW,
-                       height: max(lyricsBottom - lyricsTop, 0),
-                       alignment: .bottomLeading)
+            // 歌词：和经典横屏一样多行整列滚动，当前句居中，
+            // 不再只显示两句（竖屏极简两句规矩不动）。
+            // LyricsView 自带左距 14、右距 12，所以这里给整列宽，
+            // 左缘对齐右列左缘，文字位置和以前一致、不出屏。
+            // 当前句锚在屏高正中：anchorY 换算成区内比例，
+            // 淡出锚点同步取屏高一半离区顶的距离；
+            // 沉浸时区高不变，当前句原地不动。
+            LyricsView(minimal: true, landscape: true,
+                       screenHeight: h,
+                       anchorY: min(max((h / 2 - lyricsTop)
+                                        / max(lyricsBottom - lyricsTop, 1),
+                                        0.1), 0.9),
+                       anchorOffset: max(h / 2 - lyricsTop, 0),
+                       immersive: immersive,
+                       onInteract: { pokeImmersive() },
+                       onBlankTap: {
+                           if immersive { wakeImmersive() }
+                           else { pokeImmersive() }
+                       })
+                .frame(width: rightW,
+                       height: max(lyricsBottom - lyricsTop, 0))
                 .clipped()
-                .offset(x: lyricsX, y: lyricsTop)
+                .offset(x: rightX, y: lyricsTop)
             // 歌名行：左距 18、给右下播放键留 88，行高 38，
             // 歌名 18/行高20、歌手 13/行高16
             HStack(alignment: .center, spacing: 6) {
@@ -3783,129 +4110,10 @@ struct WrapWidthLayout: Layout {
     }
 }
 
-/// 极简横屏歌词：当前句 26 粗体白、下一句 19 白 .52，
-/// 整块贴歌词区底边（歌名行上方）。和竖屏同一规矩：
-/// 按 26 号在右列宽度里量当前句换行行数，超过 2 行只显示
-/// 当前一句，不超过 2 行显示当前+下一句两句。长句换行不截断，
-/// 放不下才逐档缩字号（26→23→20→18），
-/// 不靠整列滚动锚点，当前句不会被滚出屏只剩虚化一行。
-/// 译文 .60em 跟在每句下面。点字跳转，点空白唤醒/计时。
-struct MinimalLandscapeLyrics: View {
-    @EnvironmentObject var player: Player
-    @EnvironmentObject var clock: PlaybackClock
-    var width: CGFloat
-    var height: CGFloat
-    var immersive: Bool = false
-    var onBlankTap: () -> Void = {}
-    /// 用真字体量换行行数，不按字数估：英文词、标点宽度
-    /// 和中文不一样，估算会把 2 行误判成 3 行（或反过来）。
-    private func estLines(_ text: String, size: CGFloat) -> Int {
-        let font = UIFont.systemFont(ofSize: size, weight: .heavy)
-        let rect = (text as NSString).boundingRect(
-            with: CGSize(width: max(width, 1),
-                         height: .greatestFiniteMagnitude),
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: [.font: font], context: nil)
-        return max(Int(ceil(rect.height / font.lineHeight - 0.01)), 1)
-    }
-    /// 当前句字号：26 起，整块（当前+下一句+译文）超高就缩
-    private func currentSize(cur: LyricLine, next: LyricLine?) -> CGFloat {
-        for size: CGFloat in [26, 23, 20, 18] {
-            var total = CGFloat(estLines(cur.text, size: size)) * size * 1.35
-            if player.showTranslation, !cur.translation.isEmpty {
-                total += 3 + CGFloat(estLines(cur.translation,
-                                              size: size * 0.60))
-                    * size * 0.60 * 1.35
-            }
-            if let next {
-                total += 16 + CGFloat(estLines(next.text, size: 19)) * 19 * 1.35
-                if player.showTranslation, !next.translation.isEmpty {
-                    total += 3 + CGFloat(estLines(next.translation,
-                                                  size: 19 * 0.60))
-                        * 19 * 0.60 * 1.35
-                }
-            }
-            if total <= height { return size }
-        }
-        return 18
-    }
-    var body: some View {
-        let idx = player.lyrics.lastIndex { $0.time <= clock.time }
-        ZStack(alignment: .bottomLeading) {
-            Color.clear
-                .contentShape(Rectangle())
-                .onTapGesture { onBlankTap() }
-            if player.lyrics.isEmpty {
-                Text("暂无歌词")
-                    .font(.system(size: 19, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.62))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity,
-                           alignment: .center)
-                    .allowsHitTesting(false)
-            } else {
-                // 前奏还没到第一句：第一句当当前句淡着显示，
-                // 第二句是下一句，不空着
-                let curIdx = idx ?? 0
-                let cur = player.lyrics[curIdx]
-                let next = curIdx + 1 < player.lyrics.count
-                    ? player.lyrics[curIdx + 1] : nil
-                // 和竖屏一致：当前句在 26 号下超过 2 行只显示一句，
-                // 不超过 2 行显示当前+下一句。只量当前句原文，
-                // 译文不算进这 2 行。
-                let hideNext = estLines(cur.text, size: 26) > 2
-                let size = currentSize(cur: cur, next: hideNext ? nil : next)
-                VStack(alignment: .leading, spacing: 16) {
-                    lineView(cur, size: size,
-                             opacity: idx == nil ? 0.52 : 1, active: idx != nil)
-                    if !hideNext, let next {
-                        lineView(next, size: 19, opacity: 0.52, active: false)
-                    }
-                }
-                .frame(width: width, alignment: .bottomLeading)
-                .animation(.easeInOut(duration: 0.4), value: curIdx)
-            }
-        }
-        .frame(width: width, height: height)
-        .clipped()
-    }
-    @ViewBuilder
-    private func lineView(_ line: LyricLine, size: CGFloat,
-                          opacity: Double, active: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            if active, line.words.count > 1 {
-                // 每行宽度写死等于右列宽，长句只能列内换行，
-                // 不靠父级提议宽度，逐字/普通/译文都一样
-                WordLyricText(line: line, size: size, weight: .heavy,
-                              alignment: .leading)
-                    .frame(width: width, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else {
-                Text(line.text)
-                    .font(.system(size: size, weight: .heavy))
-                    .foregroundStyle(.white.opacity(opacity))
-                    .multilineTextAlignment(.leading)
-                    .frame(width: width, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if player.showTranslation, !line.translation.isEmpty {
-                Text(line.translation)
-                    .font(.system(size: size * 0.60, weight: .semibold))
-                    .foregroundStyle(.white.opacity(active ? opacity * 0.88 : opacity * 0.55))
-                    .multilineTextAlignment(.leading)
-                    .frame(width: width, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .frame(width: width, alignment: .leading)
-        .contentShape(Rectangle())
-        .onTapGesture { player.seek(to: line.time) }
-    }
-}
-
 /// 极简封面页歌词：平时就显示当前句 + 下一句（经典封面页平时
 /// 没有歌词，沉浸后才出，见 ImmersiveLyrics）。
 /// 字号 clamp(22, 屏高3.2%, 28)，长句小一号、再长再小一号；
-/// 和横屏同一规矩：量当前句在实际字号下的换行行数，
+/// 竖屏规矩（横屏已改多行列，不受影响）：量当前句在实际字号下的换行行数，
 /// 超过 2 行只展示这一句、换行完整显示不截断，
 /// 不超过 2 行就展示当前+下一句两句。
 /// 句距 clamp(14, 屏高2.2%, 22)，下一句同大白 .48，
@@ -3951,7 +4159,7 @@ struct CoverLyrics: View {
             if let idx {
                 let cur = player.lyrics[idx]
                 // 当前句超过 2 行只展示这一句，完整显示；
-                // 不超过 2 行展示当前+下一句（和横屏一致）
+                // 不超过 2 行展示当前+下一句（竖屏规矩）
                 let hideNext = measuredLines(cur) > 2
                 lineView(cur, active: true)
                 if !hideNext, idx + 1 < player.lyrics.count {
@@ -3995,31 +4203,46 @@ struct CoverLyrics: View {
 
 /// 经典沉浸歌词：封面下方九行，当前句在第二行，已播只留上面
 /// 一行，后面七行越远越淡（照网页）。平时不显示，沉浸才出。
-/// 行高至少 44、上下内距 7、左右 8，整块最宽 340 居中；
-/// 当前句 27 粗体白，邻句 21，远句 15，译文 .62em。
-/// 点字跳转不唤醒，点空白由外层唤醒。
+/// 行高至少 56、上下内距 7、左右 8，整块最宽 340 居中；
+/// 长句完整换行，行高按实际折行自适应，不截断、不出省略号，
+/// 后面的行顺着往下排。当前句 27 粗体白，邻句 21，远句 15，
+/// 译文 .62em。点字跳转不唤醒，点空白由外层唤醒。
 struct ImmersiveLyrics: View {
     @EnvironmentObject var player: Player
     @EnvironmentObject var clock: PlaybackClock
     var onInteract: () -> Void = {}
-    /// 每行占位高：换句时整列按这个高平滑上滚一行，
-    /// 和歌词页 scrollTo 0.4 秒 easeInOut 同一个手感，
-    /// 不是九个格子瞬间换字（之前生硬就是这个）。
+    /// 短句的最小占位高；长句按量出来的折行高长高。
     private let rowH: CGFloat = 56
     var body: some View {
-        let idx = player.lyrics.lastIndex { $0.time <= clock.time } ?? 0
-        // 身份按歌词行号定：换句时每行还是它自己，
-        // 位置/大小/淡度一起动画上滚，顶行淡出、底行淡入
-        ZStack(alignment: .top) {
-            ForEach(Array((idx - 2)...(idx + 8)), id: \.self) { k in
-                if k >= 0, k < player.lyrics.count {
-                    lineView(player.lyrics[k], offset: k - idx)
-                        .offset(y: CGFloat(k - idx + 1) * rowH)
+        GeometryReader { geo in
+            let idx = player.lyrics.lastIndex { $0.time <= clock.time } ?? 0
+            // 文字可用宽：整块最宽 340，再扣左右内距 8；
+            // 窄屏按实际宽度量，量宽了会少算一行又截断
+            let textW = max(min(geo.size.width, 340) - 16, 1)
+            // 先量每行自适应高，再累加排位置：长句占几行，
+            // 下一行就从它下面开始，不重叠、不压字
+            let heights: [Int: CGFloat] = Dictionary(
+                uniqueKeysWithValues: ((idx - 2)...(idx + 8)).compactMap { k in
+                    guard k >= 0, k < player.lyrics.count else { return nil }
+                    return (k, rowHeight(player.lyrics[k],
+                                          offset: k - idx, width: textW))
+                })
+            // 身份按歌词行号定：换句时每行还是它自己，
+            // 位置/大小/淡度一起动画上滚，顶行淡出、底行淡入
+            ZStack(alignment: .top) {
+                ForEach(Array((idx - 2)...(idx + 8)), id: \.self) { k in
+                    if k >= 0, k < player.lyrics.count {
+                        lineView(player.lyrics[k], offset: k - idx,
+                                 height: heights[k] ?? rowH)
+                            .offset(y: topY(k, idx: idx, heights: heights))
+                    }
                 }
             }
+            .animation(.easeInOut(duration: 0.45), value: idx)
+            .frame(maxWidth: 340)
+            .frame(maxWidth: .infinity, maxHeight: .infinity,
+                   alignment: .top)
         }
-        .animation(.easeInOut(duration: 0.45), value: idx)
-        .frame(maxWidth: 340)
         // 填满外层给的高度并贴上，渐隐带按可见高度算，
         // 不按九行总高算，底边才慢慢淡没不被切断
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -4033,13 +4256,50 @@ struct ImmersiveLyrics: View {
             ], startPoint: .top, endPoint: .bottom)
         }
     }
+    /// 上一句贴顶（没有上一句时当前句仍在第二行位置），
+    /// 再往上的行排在顶外淡出，往下的行按自适应高依次累加。
+    private func topY(_ k: Int, idx: Int,
+                      heights: [Int: CGFloat]) -> CGFloat {
+        if k == idx - 2 { return -(heights[k] ?? rowH) }
+        if k < idx { return 0 }
+        var y: CGFloat = heights[idx - 1] ?? rowH
+        for j in idx..<k { y += heights[j] ?? rowH }
+        return y
+    }
+    private func scale(for offset: Int) -> CGFloat {
+        offset == 0 ? 1 : abs(offset) == 1 ? 21.0 / 27.0 : 15.0 / 27.0
+    }
+    /// 用真字体量这一句折几行：原文 27、译文 .62em，
+    /// 加句距 1 和上下内距 14，再乘缩放（邻句字小占高也小）。
+    /// 量出来比最小行高大就用量的，长句完整显示。
+    private func rowHeight(_ line: LyricLine, offset: Int,
+                           width: CGFloat) -> CGFloat {
+        func textHeight(_ text: String, size: CGFloat,
+                        weight: UIFont.Weight) -> CGFloat {
+            guard !text.isEmpty else { return 0 }
+            let font = UIFont.systemFont(ofSize: size, weight: weight)
+            let rect = (text as NSString).boundingRect(
+                with: CGSize(width: width,
+                             height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: [.font: font], context: nil)
+            return ceil(rect.height)
+        }
+        var content = textHeight(line.text, size: 27,
+                                 weight: offset == 0 ? .bold : .semibold)
+        if player.showTranslation && !line.translation.isEmpty {
+            content += 1 + textHeight(line.translation, size: 27 * 0.62,
+                                       weight: .semibold)
+        }
+        return max(rowH, (content + 14) * scale(for: offset))
+    }
     @ViewBuilder
-    private func lineView(_ line: LyricLine, offset: Int) -> some View {
+    private func lineView(_ line: LyricLine, offset: Int,
+                          height: CGFloat) -> some View {
         let dist = abs(offset)
         // 字号用缩放动画：当前 27、邻句 21、远句 15，
         // 换句时大小慢慢变，不跳字号
-        let scale: CGFloat = offset == 0 ? 1
-            : dist == 1 ? 21.0 / 27.0 : 15.0 / 27.0
+        let scale = scale(for: offset)
         let opacity: Double = offset == 0 ? 1
             : offset < -1 || offset > 7 ? 0
             : dist == 1 ? 0.30
@@ -4055,11 +4315,17 @@ struct ImmersiveLyrics: View {
                                   weight: offset == 0 ? .bold : .semibold))
                     .foregroundStyle(.white)
                     .multilineTextAlignment(.center)
+                    // 长句完整换行：不限行数、高度按折行长，
+                    // 不许压成一行出省略号
+                    .lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
                 if player.showTranslation && !line.translation.isEmpty {
                     Text(line.translation)
                         .font(.system(size: 27 * 0.62, weight: .semibold))
                         .foregroundStyle(.white.opacity(offset == 0 ? 0.88 : 0.55))
                         .multilineTextAlignment(.center)
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .contentShape(Rectangle())
@@ -4068,7 +4334,9 @@ struct ImmersiveLyrics: View {
         .padding(.vertical, 7)
         .padding(.horizontal, 8)
         .frame(maxWidth: .infinity, alignment: .center)
-        .frame(height: rowH, alignment: .center)
+        // 行高自适应：短句 56，长句按量出的折行高，
+        // 内容居中缩放后正好填满这一行，不截断
+        .frame(height: height, alignment: .center)
         .scaleEffect(scale)
         .opacity(opacity)
         // 虚化照歌词页：离当前句越远越糊，换句时跟着慢慢变
@@ -4124,12 +4392,16 @@ struct LyricsView: View {
                                             .font(.system(size: size,
                                                           weight: minimal ? .heavy : .bold))
                                             .multilineTextAlignment(state.lyricLeft ? .leading : .center)
+                                            .lineLimit(nil)
+                                            .fixedSize(horizontal: false, vertical: true)
                                     }
                                     if player.showTranslation && !line.translation.isEmpty {
                                         Text(line.translation)
                                             .font(.system(size: size * 0.60, weight: .semibold))
                                             .foregroundStyle(.white.opacity(active ? 0.88 : 0.30))
                                             .multilineTextAlignment(state.lyricLeft ? .leading : .center)
+                                            .lineLimit(nil)
+                                            .fixedSize(horizontal: false, vertical: true)
                                     }
                                 }
                                 .foregroundStyle(active ? .white : .white.opacity(0.52))

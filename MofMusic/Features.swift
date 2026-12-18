@@ -1037,15 +1037,18 @@ private struct WaterfallCell: View, Equatable {
     }
 }
 
-// MARK: - 横屏「空间」（照网页）
+// MARK: - 横屏「空间」（照网页真 3D）
 //
 // 纯色背景，中间只一句当前歌词（前奏/没歌词显示歌名），整句
 // 实心 900 粗体、不逐字、后面无遮罩。浅色苹果白 #F5F5F7 字
 // 苹果黑 #1D1D1F，深色反转。单击暂停/播放（不出现图标），
-// 纯色时左右滑切歌；双击浮现 60 张封面 360° 围绕歌词、
-// 乱序散布有纵深、封面避让歌词；滑动封面跟手指走、歌词倾斜；
-// 双指缩放歌词封面一起等比；点封面切到那首；再双击退。
-// 不自动归位、没有体感。
+// 纯色时左右滑切歌、下滑收起、上滑队列；双击浮现 60 张封面：
+// 封面贴在以歌词为中心的圆柱内壁上 360° 围绕（半径 560、
+// 透视 700，照网页），每张按所在角度真转身（侧面透视收窄、
+// 背面整张藏起），乱序散布不重叠；上下左右滑整座空间绕歌词
+// 旋转、封面跟手指走、歌词跟着倾斜，松手惯性+慢慢漂移；
+// 双指缩放歌词封面一起等比；封面一直避让歌词、压字的推开淡出；
+// 点封面切到那首；再双击退。不自动归位、没有体感。
 
 struct SpacePlayerView: View {
     @EnvironmentObject var player: Player
@@ -1054,18 +1057,32 @@ struct SpacePlayerView: View {
     var onQueue: () -> Void = {}
     var onClose: () -> Void = {}
 
+    struct Slot {
+        var lon: Double      // 圆柱上的经度
+        var y: Double        // 纵向位置
+        var idx: Int         // 队列下标
+    }
+
     @State private var coversShown = false
-    @State private var angle: Double = 0        // 封面球转角
-    @State private var tiltX: Double = 0
+    @State private var show: CGFloat = 0        // 浮现进度 0~1
+    @State private var angle: Double = 0        // 空间转角
+    @State private var vel: Double = 0          // 度/秒
+    @State private var driftDir: Double = 1
+    @State private var sceneTiltX: Double = -3
+    @State private var sceneTiltTo: Double = -3
     @State private var tiltY: Double = 0
+    @State private var tiltX: Double = 0
+    @State private var tiltZ: Double = 0
     @State private var zoom: CGFloat = 1
     @State private var zoomStart: CGFloat = 1
-    @State private var order: [Int] = []
+    @State private var slots: [Slot] = []
     @State private var lastTapAt = Date.distantPast
+    @State private var lastCoverTapAt = Date.distantPast
     @State private var singleTapTask: Task<Void, Never>?
-    @State private var inertiaTask: Task<Void, Never>?
-    @State private var angleStart: Double = 0
+    @State private var loopTask: Task<Void, Never>?
     @State private var dragging = false
+    @State private var lastDrag = CGSize.zero
+    @State private var lastDragAt = Date()
 
     private var dark: Bool { scheme == .dark }
     private var bg: Color {
@@ -1077,7 +1094,8 @@ struct SpacePlayerView: View {
              : Color(red: 0.11, green: 0.11, blue: 0.12)
     }
     private var currentText: String {
-        if let line = player.lyrics.last(where: { $0.time <= clock.time }) {
+        if let line = player.lyrics.last(where: { $0.time <= clock.time }),
+           !line.text.isEmpty {
             return line.text
         }
         return player.current?.title ?? ""
@@ -1094,8 +1112,8 @@ struct SpacePlayerView: View {
         GeometryReader { geo in
             ZStack {
                 bg.ignoresSafeArea()
-                if coversShown {
-                    coverSphere(geo)
+                if show > 0.01 {
+                    coverCylinder(geo)
                 }
                 // 中间一句歌词，歌词后面始终无封面（封面避让）
                 Text(currentText)
@@ -1103,31 +1121,50 @@ struct SpacePlayerView: View {
                     .foregroundStyle(ink)
                     .multilineTextAlignment(.center)
                     .lineLimit(3)
-                    .frame(maxWidth: geo.size.width * 0.72)
+                    .frame(maxWidth: min(geo.size.width * 0.72, 740))
                     .scaleEffect((coversShown ? 0.94 : 1) * zoom)
                     .rotation3DEffect(.degrees(tiltY), axis: (x: 0, y: 1, z: 0),
-                                      perspective: 0.6)
+                                      perspective: 0.55)
                     .rotation3DEffect(.degrees(tiltX), axis: (x: 1, y: 0, z: 0),
-                                      perspective: 0.6)
+                                      perspective: 0.55)
+                    .rotationEffect(.degrees(tiltZ))
                     .allowsHitTesting(false)
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .contentShape(Rectangle())
             .onTapGesture { handleTap() }
             .gesture(
-                DragGesture(minimumDistance: 18)
+                DragGesture(minimumDistance: 10)
                     .onChanged { v in
                         guard coversShown else { return }
-                        inertiaTask?.cancel()
-                        if !dragging { dragging = true; angleStart = angle }
-                        // 滑动方向反向、封面跟手指走，歌词倾斜一起
-                        angle = angleStart - (Double(v.translation.width) * 0.22
-                                  + Double(v.translation.height) * 0.13)
-                        tiltY = min(max(-Double(v.translation.width) / 9, -38), 38)
-                        tiltX = min(max(Double(v.translation.height) / 11, -28), 28)
+                        if !dragging {
+                            dragging = true
+                            lastDrag = .zero
+                            lastDragAt = Date()
+                            vel = 0
+                        }
+                        // 增量跟手：滑动方向反向、封面跟着手指走
+                        let dx = v.translation.width - lastDrag.width
+                        let dy = v.translation.height - lastDrag.height
+                        lastDrag = v.translation
+                        let dAng = -(Double(dx) * 0.22 + Double(dy) * 0.13)
+                        angle += dAng
+                        let now = Date()
+                        let dt = now.timeIntervalSince(lastDragAt)
+                        if dt > 0.001 {
+                            let inst = max(-150, min(150, dAng / dt))
+                            vel = vel * 0.65 + inst * 0.35
+                        }
+                        lastDragAt = now
+                        if abs(vel) > 4 { driftDir = vel > 0 ? 1 : -1 }
+                        tiltY = min(max(-Double(v.translation.width) * 0.18, -38), 38)
+                        tiltX = min(max(Double(v.translation.height) * 0.14, -28), 28)
+                        tiltZ = min(max(-Double(v.translation.width
+                            + v.translation.height) * 0.016, -8), 8)
+                        sceneTiltTo = -3 + min(max(-Double(v.translation.height)
+                            * 0.055, -16), 16)
                     }
                     .onEnded { v in
-                        dragging = false
                         let dx = v.translation.width
                         let dy = v.translation.height
                         if !coversShown {
@@ -1135,28 +1172,21 @@ struct SpacePlayerView: View {
                                 if dx < 0 { player.next() } else { player.previous(force: true) }
                             } else if dy >= 70 { onClose() }
                             else if dy <= -70 { onQueue() }
-                        } else {
-                            // 松手惯性，慢慢停；倾斜回正
-                            // 没有公开 velocity，用预测终点差近似松手速度
-                            var vel = -Double(v.predictedEndTranslation.width
-                                              - v.translation.width) * 0.02
-                            inertiaTask?.cancel()
-                            inertiaTask = Task { @MainActor in
-                                while !Task.isCancelled, abs(vel) > 0.02 {
-                                    angle += vel
-                                    vel *= 0.94
-                                    try? await Task.sleep(nanoseconds: 16_000_000)
-                                }
-                            }
-                            withAnimation(.easeOut(duration: 0.5)) {
-                                tiltX = 0; tiltY = 0
-                            }
+                        }
+                        dragging = false
+                        lastDrag = .zero
+                        // 松手惯性交给循环慢慢停、再漂移；倾斜回正
+                        vel = max(-150, min(150, vel))
+                        sceneTiltTo = -3
+                        withAnimation(.easeOut(duration: 0.5)) {
+                            tiltX = 0; tiltY = 0; tiltZ = 0
                         }
                     }
             )
             .simultaneousGesture(
                 MagnificationGesture()
                     .onChanged { value in
+                        guard coversShown else { return }
                         // 双指缩放：歌词和封面一起等比，距离关系绑定
                         zoom = min(max(zoomStart * value, 0.72), 1.4)
                     }
@@ -1164,75 +1194,208 @@ struct SpacePlayerView: View {
             )
         }
         .ignoresSafeArea()
+        .onDisappear { loopTask?.cancel() }
     }
 
     private func handleTap() {
+        // 点封面切歌那一下不许再触发单击暂停/双击
+        if Date().timeIntervalSince(lastCoverTapAt) < 0.45 { return }
         let now = Date()
         if now.timeIntervalSince(lastTapAt) < 0.32 {
             // 双击进、再双击退，不自动归位
             singleTapTask?.cancel()
             lastTapAt = .distantPast
-            if !coversShown { reshuffle() }
-            withAnimation(.easeInOut(duration: 0.45)) { coversShown.toggle() }
+            if coversShown {
+                coversShown = false
+                withAnimation(.easeInOut(duration: 0.55)) { show = 0; zoom = 1 }
+                zoomStart = 1
+                loopTask?.cancel()
+            } else {
+                buildSlots()
+                coversShown = true
+                withAnimation(.easeOut(duration: 0.7)) { show = 1 }
+                startLoop()
+            }
             return
         }
         lastTapAt = now
         singleTapTask?.cancel()
         singleTapTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            try? await Task.sleep(nanoseconds: 280_000_000)
             guard !Task.isCancelled else { return }
             player.toggle()   // 单击暂停/播放，不出现图标
         }
     }
 
-    private func reshuffle() {
-        // 每次进入重新洗牌；队列不够循环补满 60
-        let n = max(player.queue.count, 1)
-        order = (0..<60).map { $0 % n }.shuffled()
+    /// 惯性 + 漂移 + 场景倾斜回正，逐帧走（照网页 wallLoop）
+    private func startLoop() {
+        loopTask?.cancel()
+        loopTask = Task { @MainActor in
+            var last = Date()
+            while !Task.isCancelled, coversShown {
+                try? await Task.sleep(nanoseconds: 16_000_000)
+                let now = Date()
+                let dt = min(0.05, now.timeIntervalSince(last))
+                last = now
+                if !dragging {
+                    vel *= exp(-dt * 2.3)
+                    let drift = 6 * driftDir
+                    vel += (drift - vel) * min(1, dt * 0.7)
+                    angle += vel * dt
+                    // 歌词轻轻晃出 3D 角度，不僵着
+                    let t = now.timeIntervalSince1970
+                    tiltY = sin(t / 0.95) * 7
+                    tiltX = cos(t / 1.15) * 4
+                    tiltZ = sin(t / 1.3) * 2.2
+                    sceneTiltTo = -3 + sin(t / 1.4) * 2.6
+                }
+                sceneTiltX += (sceneTiltTo - sceneTiltX) * min(1, dt * 7)
+            }
+        }
+    }
+
+    /// 周围的歌随机排序摆满一圈；位置乱序散布、逐张验不重叠
+    /// （照网页 wallScatterSlots：12 列 5 行分格打散再抖动）
+    private func buildSlots() {
+        let queue = player.queue
+        guard !queue.isEmpty else { slots = []; return }
+        var pool: [Int] = []
+        var seen: Set<Int> = [player.index]
+        var d = 1
+        while pool.count < 60, d <= queue.count {
+            for off in [d, -d] {
+                if pool.count >= 60 { break }
+                let qi = ((player.index + off) % queue.count + queue.count) % queue.count
+                if !seen.contains(qi) { seen.insert(qi); pool.append(qi) }
+            }
+            d += 1
+        }
+        if pool.isEmpty { pool = [max(0, player.index)] }
+        pool.shuffle()
+
+        var cells: [(r: Int, c: Int)] = []
+        for r in 0..<5 { for c in 0..<12 { cells.append((r, c)) } }
+        cells.shuffle()
+        let arcPerDeg = 560.0 * Double.pi / 180
+        var placed: [(lon: Double, y: Double)] = []
+        for cell in cells {
+            var best = (lon: 0.0, y: 0.0)
+            var bestD = -1.0
+            for _ in 0..<200 {
+                let lon = (Double(cell.c) + 0.5) * 30
+                    + Double.random(in: -9...9)
+                let y = -256 + Double(cell.r) * 128
+                    + Double.random(in: -26...26)
+                var minD = Double.infinity
+                for o in placed {
+                    var dl = abs(lon - o.lon).truncatingRemainder(dividingBy: 360)
+                    if dl > 180 { dl = 360 - dl }
+                    let dx = dl * arcPerDeg, dy = y - o.y
+                    minD = min(minD, (dx * dx + dy * dy).squareRoot())
+                }
+                if minD > bestD { bestD = minD; best = (lon, y) }
+                if minD >= 126 { break }
+            }
+            placed.append(best)
+        }
+        slots = placed.enumerated().map { i, s in
+            Slot(lon: s.lon, y: s.y, idx: pool[i % pool.count])
+        }
         angle = 0
+        vel = 0
     }
 
     @ViewBuilder
-    private func coverSphere(_ geo: GeometryProxy) -> some View {
+    private func coverCylinder(_ geo: GeometryProxy) -> some View {
         let cx = geo.size.width / 2
         let cy = geo.size.height / 2
-        // 歌词占的范围：封面避让，压到字的淡出推开
-        let lyricHalfW = geo.size.width * 0.36
-        let lyricHalfH: CGFloat = 90
+        let k = show
+        let kE = 1 - pow(1 - k, 3)
+        let sceneScale = (0.9 + 0.1 * kE) * zoom
+        let sceneAngle = angle - 26 * Double(1 - kE)
+        // 歌词范围（照网页：字宽一半 + 26、字高一半 + 22）
+        let fs = fontSize(currentText)
+        let textW = min(currentText.reduce(0.0) {
+            $0 + ($1.isASCII ? 0.55 : 1)
+        } * Double(fs), Double(geo.size.width * 0.72))
+        let lyricHalfW = (textW / 2 * 0.94 * Double(zoom)) + 26
+        let lyricHalfH = (Double(fs) * 0.61 * 0.94 * Double(zoom)) + 22
         ZStack {
-            ForEach(0..<60, id: \.self) { i in
-                let idx = order.indices.contains(i) ? order[i] : i % max(player.queue.count, 1)
-                if player.queue.indices.contains(idx) {
-                    let song = player.queue[idx]
-                    // 12 列 × 5 行打散抖动，乱序散布不一行一行
-                    let col = i % 12
-                    let row = i / 12
-                    let jitterA = Double((i * 37) % 19) - 9
-                    let baseAngle = Double(col) * 30 + jitterA
-                    let a = (baseAngle + angle) * .pi / 180
-                    let radius: CGFloat = 560 * zoom
-                    let x = cx + CGFloat(sin(a)) * radius * 0.92
-                    let yBase = cy + CGFloat(row - 2) * 128 * zoom
-                        + CGFloat((i * 53) % 53 - 26)
-                    let depth = cos(a)               // 1 前、-1 后
-                    let scale = (0.55 + 0.45 * CGFloat((depth + 1) / 2)) * zoom
-                    let inLyric = abs(x - cx) < lyricHalfW + 56
-                        && abs(yBase - cy) < lyricHalfH + 56 && depth > 0.2
-                    CoverImage(url: song.cover, size: 112, cornerRadius: 14, onDark: true)
-                        .scaleEffect(scale)
-                        .opacity(inLyric ? 0 : (depth < -0.55 ? 0.25 : 1))
-                        .position(x: x, y: yBase)
-                        .zIndex(depth)
-                        .onTapGesture {
-                            if !inLyric, depth > -0.2 {
-                                player.jump(to: idx)
-                            }
+            ForEach(Array(slots.enumerated()), id: \.offset) { i, slot in
+                if player.queue.indices.contains(slot.idx) {
+                    let song = player.queue[slot.idx]
+                    let ti = max(0, min(1, k * 1.45
+                        - (slots.count > 1
+                           ? CGFloat(i) / CGFloat(slots.count - 1) : 0) * 0.45))
+                    let tiE = 1 - pow(1 - ti, 3)
+                    let radius = 560.0 + Double(1 - tiE) * 300
+                    let ang = (slot.lon + sceneAngle) * Double.pi / 180
+                    let facing = cos(ang)          // 1 正面远处、-1 背后
+                    // 透视 700：正面封面在圆柱远端小，侧面近、大
+                    let persp = 700.0 / (700.0 + radius * max(0, facing))
+                    var px = -radius * sin(ang) * persp * Double(sceneScale)
+                    var py = slot.y * persp * Double(sceneScale)
+                    py *= cos(sceneTiltX * Double.pi / 180)
+                    // 避让歌词：压到字的沿离开中心方向推开并淡出
+                    var fade = 1.0
+                    if facing > -0.02 {
+                        let tileHalf = 56 * persp * Double(sceneScale)
+                        let overX = lyricHalfW + tileHalf - abs(px)
+                        let overY = lyricHalfH + tileHalf - abs(py)
+                        if overX > 0, overY > 0 {
+                            var dirX = px, dirY = py * 1.6
+                            let len = (dirX * dirX + dirY * dirY).squareRoot()
+                            if len < 8 {
+                                dirX = sin(ang) > 0 ? -1 : 1
+                                dirY = slot.y >= 0 ? 0.45 : -0.45
+                            } else { dirX /= len; dirY /= len }
+                            let exitX = abs(dirX) > 0.02
+                                ? ((dirX > 0 ? lyricHalfW + tileHalf
+                                    : -(lyricHalfW + tileHalf)) - px) / dirX
+                                : Double.infinity
+                            let exitY = abs(dirY) > 0.02
+                                ? ((dirY > 0 ? lyricHalfH + tileHalf
+                                    : -(lyricHalfH + tileHalf)) - py) / dirY
+                                : Double.infinity
+                            let push = max(0, min(exitX, exitY))
+                            px += dirX * push
+                            py += dirY * push
+                            fade = max(0, min(1, 1 - min(overX, overY) / 52))
                         }
+                    }
+                    if facing > -0.02, fade > 0.01 {
+                        CoverImage(url: song.cover, size: 112,
+                                   cornerRadius: 14, onDark: true,
+                                   minPixel: 336)
+                            .shadow(color: .black.opacity(0.22),
+                                    radius: 17, y: 8)
+                            // 真转身：按所在经度绕 Y 轴转，侧面收窄
+                            .rotation3DEffect(
+                                .degrees(-(slot.lon + sceneAngle)),
+                                axis: (x: 0, y: 1, z: 0), perspective: 0.35)
+                            .rotation3DEffect(
+                                .degrees(slot.y > 0 ? 9 : -9),
+                                axis: (x: 1, y: 0, z: 0), perspective: 0.35)
+                            .scaleEffect(CGFloat(persp) * sceneScale)
+                            .opacity(Double(tiE) * fade)
+                            .position(x: cx + CGFloat(px),
+                                      y: cy + CGFloat(py))
+                            .zIndex(facing)
+                            .onTapGesture {
+                                if facing > 0.25, fade > 0.5,
+                                   slot.idx != player.index {
+                                    lastCoverTapAt = Date()
+                                    singleTapTask?.cancel()
+                                    player.jump(to: slot.idx)
+                                }
+                            }
+                    }
                 }
             }
         }
         .frame(width: geo.size.width, height: geo.size.height)
         .clipped()
+        .opacity(Double(kE))
     }
 }
 
@@ -2075,34 +2238,193 @@ struct PlayLikedIntent: AppIntent {
     static var openAppWhenRun = true
     @MainActor func perform() async throws -> some IntentResult {
         let state = AppState.shared
-        if let pl = state.likedPlaylist,
-           let cached = PlaylistCache.cached("pl-\(pl.id)"), !cached.songs.isEmpty {
-            state.player.play(songs: cached.songs, startAt: 0)
-        } else if let songs = state.localPlaylists.first?.songs, !songs.isEmpty {
-            state.player.play(songs: songs, startAt: 0)
-        } else {
-            let songs = await API.recommendSongs()
-            if !songs.isEmpty { state.player.play(songs: songs, startAt: 0) }
+        // 同步过的我喜欢优先：先摆本机缓存，没缓存就现拉整单，
+        // 冷启动从 Siri / 长按菜单进来也能真播，不拿推荐冒充
+        if let pl = state.likedPlaylist {
+            if let cached = PlaylistCache.cached("pl-\(pl.id)"),
+               !cached.songs.isEmpty {
+                state.player.play(songs: cached.songs, startAt: 0)
+                return .result(dialog: "正在播放我喜欢的音乐")
+            }
+            let fetched = await API.playlistSongs(id: pl.id)
+            if !fetched.songs.isEmpty {
+                PlaylistCache.save(key: "pl-\(pl.id)", name: fetched.name,
+                                   cover: fetched.cover, songs: fetched.songs)
+                state.player.play(songs: fetched.songs, startAt: 0)
+                return .result(dialog: "正在播放我喜欢的音乐")
+            }
         }
-        return .result()
+        if let songs = state.localPlaylists.first?.songs, !songs.isEmpty {
+            state.player.play(songs: songs, startAt: 0)
+            return .result(dialog: "正在播放 Mof 歌单")
+        }
+        let songs = await API.recommendSongs()
+        if !songs.isEmpty {
+            state.player.play(songs: songs, startAt: 0)
+            return .result(dialog: "正在播放推荐歌曲")
+        }
+        return .result(dialog: "暂时没有可播放的歌曲")
     }
 }
 
 struct SearchPlayIntent: AppIntent {
     static var title: LocalizedStringResource = "搜歌播放"
+    static var description = IntentDescription(
+        "搜一首歌并播放。说歌名，或者歌名加歌手。")
     static var openAppWhenRun = true
     @Parameter(title: "歌曲", requestValueDialog: IntentDialog("想听什么歌？"))
     var query: String?
+
     @MainActor func perform() async throws -> some IntentResult {
         let q = (query ?? "").trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty else { return .result() }
-        var songs = await API.search(q, source: "netease")
-        if songs.isEmpty { songs = await API.search(q, source: "kuwo") }
-        if let first = songs.first {
-            AppState.shared.player.play(songs: songs, startAt: 0)
-            _ = first
+        guard !q.isEmpty else {
+            return .result(dialog: "想听什么歌？")
         }
-        return .result()
+        // 三个源一起搜，不排队；以前只搜网易云、空了才搜酷我，
+        // 慢不说，第一首还常常是翻唱版
+        async let netease = API.search(q, source: "netease", timeout: 8)
+        async let kuwo = API.search(q, source: "kuwo", timeout: 8)
+        async let qq = API.search(q, source: "qq", timeout: 8)
+        let buckets = await [netease, kuwo, qq]
+        var seen = Set<String>()
+        var merged: [Song] = []
+        for bucket in buckets {
+            for song in bucket where seen.insert(song.key).inserted {
+                merged.append(song)
+            }
+        }
+        guard !merged.isEmpty else {
+            return .result(dialog: "没找到《\(q)》")
+        }
+        // 最像的那首排第一：歌名/歌手对得上优先，
+        // Live/DJ/Remix/翻唱/伴奏没点名要就不先播
+        let ranked = merged.enumerated().sorted { a, b in
+            let sa = Self.score(song: a.element, query: q)
+            let sb = Self.score(song: b.element, query: q)
+            return sa != sb ? sa > sb : a.offset < b.offset
+        }.map(\.element)
+        AppState.shared.player.play(songs: ranked, startAt: 0)
+        let first = ranked[0]
+        return .result(dialog: "正在播放 \(first.artist) 的《\(first.title)》")
+    }
+
+    static func score(song: Song, query: String) -> Int {
+        let q = query.lowercased().replacingOccurrences(of: " ", with: "")
+        let title = song.title.lowercased().replacingOccurrences(of: " ", with: "")
+        let artist = song.artist.lowercased().replacingOccurrences(of: " ", with: "")
+        var score = 0
+        if title == q { score += 100 }
+        else if title.contains(q) || q.contains(title) { score += 60 }
+        if artist.contains(q) || q.contains(artist) { score += 40 }
+        // 查询里同时有歌名和歌手时，两边都对上再加分
+        if q.contains(title), q.contains(artist) { score += 50 }
+        for marker in ["live", "dj", "remix", "翻唱", "伴奏", "cover"] {
+            if title.contains(marker), !q.contains(marker) { score -= 30 }
+        }
+        // 酷我优先的规矩照旧：同分时酷我排前面（体验最快）
+        if song.source == "kuwo" { score += 2 }
+        return score
+    }
+}
+
+/// Siri 一句点歌：「用 Mof Music 播放可爱女人」直接说歌名，
+/// 不用先唤起再答第二句。Siri 拿说出的名字来这里搜，
+/// 搜到的歌存一份，选中哪首就播哪首。
+struct SongEntity: AppEntity {
+    var id: String          // Song.key
+    var title: String
+    var artist: String
+    static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "歌曲")
+    static var defaultQuery = SongEntityQuery()
+    var displayRepresentation: DisplayRepresentation {
+        DisplayRepresentation(title: "\(title)", subtitle: "\(artist)")
+    }
+}
+
+struct SongEntityQuery: EntityStringQuery {
+    func entities(for identifiers: [String]) async throws -> [SongEntity] {
+        let stored = Self.storedSongs()
+        return identifiers.compactMap { id in
+            stored[id].map { SongEntity(id: $0.key, title: $0.title,
+                                         artist: $0.artist) }
+        }
+    }
+
+    func entities(matching string: String) async throws -> [SongEntity] {
+        let q = string.trimmingCharacters(in: .whitespaces)
+        guard !q.isEmpty else { return [] }
+        async let netease = API.search(q, source: "netease", timeout: 8)
+        async let kuwo = API.search(q, source: "kuwo", timeout: 8)
+        async let qq = API.search(q, source: "qq", timeout: 8)
+        let buckets = await [netease, kuwo, qq]
+        var seen = Set<String>()
+        var merged: [Song] = []
+        for bucket in buckets {
+            for song in bucket where seen.insert(song.key).inserted {
+                merged.append(song)
+            }
+        }
+        let ranked = merged.enumerated().sorted { a, b in
+            let sa = SearchPlayIntent.score(song: a.element, query: q)
+            let sb = SearchPlayIntent.score(song: b.element, query: q)
+            return sa != sb ? sa > sb : a.offset < b.offset
+        }.map(\.element)
+        Self.storeSongs(ranked)
+        return ranked.prefix(10).map {
+            SongEntity(id: $0.key, title: $0.title, artist: $0.artist)
+        }
+    }
+
+    func suggestedEntities() async throws -> [SongEntity] {
+        let songs = await API.recommendSongs()
+        Self.storeSongs(songs)
+        return songs.prefix(10).map {
+            SongEntity(id: $0.key, title: $0.title, artist: $0.artist)
+        }
+    }
+
+    private static let storeKey = "siriSongEntitiesV1"
+    static func storedSongs() -> [String: Song] {
+        guard let data = UserDefaults.standard.data(forKey: storeKey),
+              let dict = try? JSONDecoder().decode([String: Song].self,
+                                                   from: data)
+        else { return [:] }
+        return dict
+    }
+    static func storeSongs(_ songs: [Song]) {
+        var dict = storedSongs()
+        for song in songs { dict[song.key] = song }
+        if dict.count > 200 {
+            dict = Dictionary(uniqueKeysWithValues:
+                songs.map { ($0.key, $0) })
+        }
+        if let data = try? JSONEncoder().encode(dict) {
+            UserDefaults.standard.set(data, forKey: storeKey)
+        }
+    }
+}
+
+struct PlaySongIntent: AppIntent {
+    static var title: LocalizedStringResource = "播放歌曲"
+    static var description = IntentDescription("播放指定歌曲。")
+    static var openAppWhenRun = true
+    @Parameter(title: "歌曲")
+    var song: SongEntity
+
+    @MainActor func perform() async throws -> some IntentResult {
+        if let stored = SongEntityQuery.storedSongs()[song.id] {
+            AppState.shared.player.play(songs: [stored], startAt: 0)
+            return .result(dialog: "正在播放 \(stored.artist) 的《\(stored.title)》")
+        }
+        // 存的那份没了就按歌名歌手再搜一次，认准同一首
+        let q = "\(song.title) \(song.artist)"
+        let results = try await SongEntityQuery().entities(matching: q)
+        if let first = results.first,
+           let stored = SongEntityQuery.storedSongs()[first.id] {
+            AppState.shared.player.play(songs: [stored], startAt: 0)
+            return .result(dialog: "正在播放 \(stored.artist) 的《\(stored.title)》")
+        }
+        return .result(dialog: "没找到《\(song.title)》")
     }
 }
 
@@ -2110,20 +2432,30 @@ struct MofShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(intent: PlayPauseIntent(),
                     phrases: ["用 \(.applicationName) 播放或暂停",
-                              "在 \(.applicationName) 播放"],
+                              "在 \(.applicationName) 播放",
+                              "用 \(.applicationName) 暂停"],
                     shortTitle: "播放或暂停", systemImageName: "playpause.fill")
         AppShortcut(intent: NextSongIntent(),
-                    phrases: ["用 \(.applicationName) 下一首"],
+                    phrases: ["用 \(.applicationName) 下一首",
+                              "在 \(.applicationName) 切歌"],
                     shortTitle: "下一首", systemImageName: "forward.fill")
         AppShortcut(intent: PreviousSongIntent(),
                     phrases: ["用 \(.applicationName) 上一首"],
                     shortTitle: "上一首", systemImageName: "backward.fill")
         AppShortcut(intent: PlayLikedIntent(),
-                    phrases: ["用 \(.applicationName) 播放我喜欢的音乐"],
+                    phrases: ["用 \(.applicationName) 播放我喜欢的音乐",
+                              "在 \(.applicationName) 播我喜欢的"],
                     shortTitle: "播放我喜欢的音乐", systemImageName: "heart.fill")
         AppShortcut(intent: SearchPlayIntent(),
-                    phrases: ["用 \(.applicationName) 搜歌播放"],
+                    phrases: ["用 \(.applicationName) 搜歌播放",
+                              "在 \(.applicationName) 点歌",
+                              "用 \(.applicationName) 放一首歌"],
                     shortTitle: "搜歌播放", systemImageName: "magnifyingglass")
+        AppShortcut(intent: PlaySongIntent(),
+                    phrases: ["用 \(.applicationName) 播放 \(\.$song)",
+                              "在 \(.applicationName) 放 \(\.$song)",
+                              "用 \(.applicationName) 听 \(\.$song)"],
+                    shortTitle: "播放歌曲", systemImageName: "music.note")
     }
 }
 
@@ -2341,6 +2673,8 @@ struct WordLyricText: View {
             Text(attributed(now: now))
                 .font(.system(size: size, weight: weight))
                 .multilineTextAlignment(alignment)
+                .lineLimit(nil)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
     private func attributed(now: Double) -> AttributedString {
