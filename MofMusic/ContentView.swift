@@ -813,8 +813,12 @@ struct SongListView: View {
     let title: String
     let cover: String
     var localCoverId: String? = nil
-    @State var songs: [Song]
+    // 不能用 @State：缓存先摆、后台刷新到新歌单时，@State 不跟着换，
+    // 列表和点歌队列会一直停在旧缓存那版
+    let songs: [Song]
     var numbered = false
+    var loading = false
+    var onRetry: (() -> Void)? = nil
     @Binding var showPlayer: Bool
     var body: some View {
         ScrollView {
@@ -847,6 +851,37 @@ struct SongListView: View {
                 .padding(.top, 58).padding(.bottom, 14)
                 if !songs.isEmpty {
                     SongCardList(songs: songs, numbered: numbered, showPlayer: $showPlayer)
+                } else if loading {
+                    // 还没拿到歌先摆骨架行，页头头像名字已经在，不整页空转圈
+                    VStack(spacing: 0) {
+                        ForEach(0..<6, id: \.self) { i in
+                            HStack(spacing: 12) {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(G.cardSoft).frame(width: 52, height: 52)
+                                VStack(alignment: .leading, spacing: 8) {
+                                    RoundedRectangle(cornerRadius: 4).fill(G.cardSoft)
+                                        .frame(width: 150, height: 14)
+                                    RoundedRectangle(cornerRadius: 4).fill(G.cardSoft)
+                                        .frame(width: 90, height: 12)
+                                }
+                                Spacer()
+                            }
+                            .padding(.vertical, 8).padding(.horizontal, 12)
+                            if i < 5 { Divider().overlay(G.line).padding(.leading, 76) }
+                        }
+                    }
+                    .padding(.vertical, 6).padding(.horizontal, 4)
+                    .background(G.card)
+                    .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                } else if let onRetry {
+                    Button("重新加载") { onRetry() }
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(G.ink)
+                        .padding(.horizontal, 20).frame(height: 42)
+                        .glassCapsule()
+                        .buttonStyle(.plain)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 24)
                 }
                 Color.clear.frame(height: 136)
             }
@@ -871,6 +906,11 @@ struct SongListView: View {
                     .contentShape(Circle())
             }
             .accessibilityLabel("更多")
+        }
+        // 打开列表就提前拿前 12 首的播放地址，点下去不用等拿地址；
+        // 缓存版先摆、刷新版换上时再补拿，拿过的命中缓存不重复发
+        .task(id: "\(title)|\(songs.count)|\(songs.first?.key ?? "")") {
+            await API.prefetchPlayURLs(Array(songs.prefix(12)))
         }
     }
 }
@@ -1156,24 +1196,18 @@ struct RemotePlaylistView: View {
         self.playlist = playlist
         self._showPlayer = showPlayer
         // 打开过就直接摆缓存整单，不转圈、不重新拉
-        let cached = PlaylistCache.memory("pl-\(playlist.id)")
+        let cached = PlaylistCache.cached("pl-\(playlist.id)")
         self._songs = State(initialValue: cached?.songs ?? [])
         self._cover = State(initialValue: playlist.cover.isEmpty ? (cached?.cover ?? "") : playlist.cover)
         self._loaded = State(initialValue: cached != nil)
     }
 
     var body: some View {
-        Group {
-            if loaded {
-                SongListView(title: playlist.liked ? "我喜欢的音乐" : playlist.name,
-                             cover: cover, songs: songs, showPlayer: $showPlayer)
-            } else {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(G.bg)
-                    .navigationTitle("").navigationBarTitleDisplayMode(.inline)
-                    .iosGlassBack()
-            }
-        }
+        // 有缓存第一帧就摆歌；没缓存先摆封面名字 + 骨架，不整页转圈
+        SongListView(title: playlist.liked ? "我喜欢的音乐" : playlist.name,
+                     cover: cover, songs: songs, loading: !loaded,
+                     onRetry: { loaded = false; Task { await load() } },
+                     showPlayer: $showPlayer)
         .task { await load() }
     }
 
@@ -1212,23 +1246,18 @@ struct ArtistView: View {
     init(artist: ArtistInfo, showPlayer: Binding<Bool>) {
         self.artist = artist
         self._showPlayer = showPlayer
-        let cached = PlaylistCache.memory("artist-\(artist.id)")
+        let cached = PlaylistCache.cached("artist-\(artist.id)")
         self._songs = State(initialValue: cached?.songs ?? [])
         self._cover = State(initialValue: artist.cover.isEmpty ? (cached?.cover ?? "") : artist.cover)
         self._loaded = State(initialValue: cached != nil)
     }
 
     var body: some View {
-        Group {
-            if loaded {
-                SongListView(title: artist.name, cover: cover, songs: songs, showPlayer: $showPlayer)
-            } else {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(G.bg)
-                    .navigationTitle("").navigationBarTitleDisplayMode(.inline)
-                    .iosGlassBack()
-            }
-        }
+        // 有缓存第一帧就摆歌；没缓存先摆头像名字 + 骨架，不整页转圈
+        SongListView(title: artist.name, cover: cover, songs: songs,
+                     loading: !loaded,
+                     onRetry: { loaded = false; Task { await load() } },
+                     showPlayer: $showPlayer)
         .task { await load() }
     }
 

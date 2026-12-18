@@ -98,6 +98,17 @@ enum PlaylistCache {
         return memoryStore[key]
     }
 
+    /// 冷启动点进艺人页/歌单页时同步读磁盘缓存，第一帧就摆歌，
+    /// 不先转圈再冒出来。缓存文件不大（近千首约 200KB），解码很快。
+    static func cached(_ key: String) -> CachedPlaylist? {
+        if let hit = memory(key) { return hit }
+        guard let data = try? Data(contentsOf: file(key)),
+              let c = try? JSONDecoder().decode(CachedPlaylist.self, from: data),
+              !c.songs.isEmpty else { return nil }
+        lock.lock(); memoryStore[key] = c; lock.unlock()
+        return c
+    }
+
     /// 内存没有就读磁盘（后台读，不堵主线程），读到放进内存
     static func load(_ key: String) async -> CachedPlaylist? {
         if let hit = memory(key) { return hit }
@@ -400,9 +411,125 @@ enum API {
         return (d["nickname"] as? String ?? "", d["avatar"] as? String ?? "", pls)
     }
 
+    // 播放地址缓存：拿一次地址要几秒（网易云独家歌还会拿不到），
+    // 拿到的先存 5 分钟，点歌/切歌直接用；提前拿的也存这里。
+    private static var urlCache: [String: (url: URL, at: Date)] = [:]
+    private static var urlInflight: [String: Task<URL?, Never>] = [:]
+    private static let urlLock = NSLock()
+
+    static func cachedPlayURL(key: String) -> URL? {
+        urlLock.lock(); defer { urlLock.unlock() }
+        guard let hit = urlCache[key], Date().timeIntervalSince(hit.at) < 300 else { return nil }
+        return hit.url
+    }
+
+    private static func storePlayURL(_ url: URL, key: String) {
+        urlLock.lock(); urlCache[key] = (url, Date()); urlLock.unlock()
+    }
+
+    /// 拿能播的地址：原源和严格同歌兜底两路一起拿，谁先拿到用谁，
+    /// 不再等原源几秒拿不到才去兜底。同一首同时只拿一次，
+    /// 提前拿还没完时点歌就等那一次，不重复发。
+    static func resolveURL(song: Song) async -> URL? {
+        if let hit = cachedPlayURL(key: song.key) { return hit }
+        urlLock.lock()
+        if let task = urlInflight[song.key] {
+            urlLock.unlock()
+            return await task.value
+        }
+        let task = Task<URL?, Never> {
+            let url = await racePlayURL(song: song)
+            if let url { storePlayURL(url, key: song.key) }
+            urlLock.lock(); urlInflight[song.key] = nil; urlLock.unlock()
+            return url
+        }
+        urlInflight[song.key] = task
+        urlLock.unlock()
+        return await task.value
+    }
+
+    private static func racePlayURL(song: Song) async -> URL? {
+        await withTaskGroup(of: URL?.self, returning: URL?.self) { group in
+            group.addTask { await playURL(song: song) }
+            group.addTask { await sameSongFallback(song: song) }
+            for await url in group {
+                if let url {
+                    group.cancelAll()
+                    return url
+                }
+            }
+            return nil
+        }
+    }
+
+    /// 提前拿前几首的播放地址（列表打开时、播着时拿下一首），
+    /// 点下去不用再等拿地址。一次最多 4 首一起拿，不刷爆接口。
+    static func prefetchPlayURLs(_ songs: [Song]) async {
+        var i = 0
+        while i < songs.count {
+            let chunk = Array(songs[i..<min(i + 4, songs.count)])
+            await withTaskGroup(of: Void.self) { group in
+                for song in chunk {
+                    group.addTask { _ = await resolveURL(song: song) }
+                }
+            }
+            i += 4
+        }
+    }
+
+    /// 严格同歌兜底：歌名本体 + 歌手对上、时长差 ≤6 秒（短歌名 ≤4 秒），
+    /// 不换翻唱/DJ/Live。酷我优先，其次网易云。
+    private static func sameSongFallback(song: Song) async -> URL? {
+        let title = cleanTitle(song.title)
+        let artist = song.artist.split(separator: "/").first.map { String($0).trimmingCharacters(in: .whitespaces) } ?? song.artist
+        func ok(_ c: Song) -> Bool {
+            guard cleanTitle(c.title) == title else { return false }
+            let ca = c.artist.lowercased(), sa = artist.lowercased()
+            guard ca.contains(sa) || sa.contains(ca.split(separator: "/").first.map { String($0).trimmingCharacters(in: .whitespaces) } ?? ca) else { return false }
+            let bad = ["dj", "live", "翻唱", "cover", "伴奏", "remix", "盗版", "pirated", "bootleg", "unofficial"]
+            let ct = c.title.lowercased(), st = song.title.lowercased()
+            for b in bad where ct.contains(b) != st.contains(b) { return false }
+            if song.durationMs > 0 && c.durationMs > 0 {
+                let limit = title.count <= 2 ? 4000 : 6000
+                if abs(song.durationMs - c.durationMs) > limit { return false }
+            } else { return false }
+            return true
+        }
+        if song.source != "kuwo" {
+            let hits = await search(title + artist, source: "kuwo").filter(ok)
+            for hit in hits.prefix(3) {
+                if Task.isCancelled { return nil }
+                if let u = await playURL(song: hit) { return u }
+            }
+        }
+        if song.source != "netease" {
+            let hits = await search("\(title) \(artist)", source: "netease").filter(ok)
+            for hit in hits.prefix(3) {
+                if Task.isCancelled { return nil }
+                if let u = await playURL(song: hit) { return u }
+            }
+        }
+        return nil
+    }
+
+    private static func cleanTitle(_ t: String) -> String {
+        var s = t
+        for sep in ["(", "（", "[", "【"] {
+            if let r = s.range(of: sep) { s = String(s[..<r.lowerBound]) }
+        }
+        return s.trimmingCharacters(in: .whitespaces).lowercased()
+    }
+
     /// 拿播放地址。网易云走本站 /api/url（128K 小文件）；QQ 走 qq-detail；
     /// 酷我走 mobi 128kmp3。拿不到返回 nil，上层再严格同歌兜底。
     static func playURL(song: Song) async -> URL? {
+        if let hit = cachedPlayURL(key: song.key) { return hit }
+        let url = await rawPlayURL(song: song)
+        if let url { storePlayURL(url, key: song.key) }
+        return url
+    }
+
+    private static func rawPlayURL(song: Song) async -> URL? {
         switch song.source {
         case "qq":
             let d = await get("/api/qq-detail?mid=\(enc(song.remoteId))")
@@ -747,12 +874,11 @@ final class Player: ObservableObject {
                 guard token == playToken else { return }
                 mount(url: local, song: song, token: token)
                 loadLyrics(song: song, token: token)
+                prefetchNext()
                 return
             }
-            var url = await API.playURL(song: song)
-            if url == nil {
-                url = await sameSongFallback(song: song)
-            }
+            // 原源和严格同歌兜底两路一起拿，提前拿过的直接命中缓存
+            let url = await API.resolveURL(song: song)
             guard token == playToken else { return }
             guard let finalURL = url else {
                 loading = false
@@ -764,49 +890,24 @@ final class Player: ObservableObject {
             }
             mount(url: finalURL, song: song, token: token)
             loadLyrics(song: song, token: token)
+            prefetchNext()
             scheduleCacheDownload(song: song, url: finalURL, token: token)
         }
     }
 
-    /// 严格同歌兜底：歌名本体 + 歌手对上、时长差 ≤6 秒（短歌名 ≤4 秒），
-    /// 不换翻唱/DJ/Live。酷我优先，其次网易云。
-    private func sameSongFallback(song: Song) async -> URL? {
-        let title = cleanTitle(song.title)
-        let artist = song.artist.split(separator: "/").first.map { String($0).trimmingCharacters(in: .whitespaces) } ?? song.artist
-        func ok(_ c: Song) -> Bool {
-            guard cleanTitle(c.title) == title else { return false }
-            let ca = c.artist.lowercased(), sa = artist.lowercased()
-            guard ca.contains(sa) || sa.contains(ca.split(separator: "/").first.map { String($0).trimmingCharacters(in: .whitespaces) } ?? ca) else { return false }
-            let bad = ["dj", "live", "翻唱", "cover", "伴奏", "remix"]
-            let ct = c.title.lowercased(), st = song.title.lowercased()
-            for b in bad where ct.contains(b) != st.contains(b) { return false }
-            if song.durationMs > 0 && c.durationMs > 0 {
-                let limit = title.count <= 2 ? 4000 : 6000
-                if abs(song.durationMs - c.durationMs) > limit { return false }
-            } else { return false }
-            return true
-        }
-        if song.source != "kuwo" {
-            let hits = await API.search(title + artist, source: "kuwo").filter(ok)
-            for hit in hits.prefix(3) {
-                if let u = await API.playURL(song: hit) { return u }
-            }
-        }
-        if song.source != "netease" {
-            let hits = await API.search("\(title) \(artist)", source: "netease").filter(ok)
-            for hit in hits.prefix(3) {
-                if let u = await API.playURL(song: hit) { return u }
-            }
-        }
-        return nil
-    }
-
-    private func cleanTitle(_ t: String) -> String {
-        var s = t
-        for sep in ["(", "（", "[", "【"] {
-            if let r = s.range(of: sep) { s = String(s[..<r.lowerBound]) }
-        }
-        return s.trimmingCharacters(in: .whitespaces).lowercased()
+    /// 提前拿下一首的播放地址，切歌不用再等拿地址
+    private func prefetchNext() {
+        let nextIndex: Int?
+        if mode == .shuffle {
+            if let pos = shuffleOrder.firstIndex(of: index), pos + 1 < shuffleOrder.count {
+                nextIndex = shuffleOrder[pos + 1]
+            } else { nextIndex = nil }
+        } else if mode == .sequence, index + 1 < queue.count {
+            nextIndex = index + 1
+        } else { nextIndex = nil }
+        guard let nextIndex, queue.indices.contains(nextIndex) else { return }
+        let song = queue[nextIndex]
+        Task { await API.prefetchPlayURLs([song]) }
     }
 
     private func loadLyrics(song: Song, token: Int) {
