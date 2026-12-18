@@ -1,4 +1,6 @@
 import SwiftUI
+import PhotosUI
+import UIKit
 
 // MARK: - 网页液态玻璃配色（照真站 theme-glass 变量）
 enum G {
@@ -26,9 +28,124 @@ enum G {
     static let blue = Color(red: 0.04, green: 0.52, blue: 1.0)    // #0A84FF
 }
 
-/// 悬浮玻璃胶囊：系统毛玻璃材质 + 斜向高光 + 亮边（照网页底栏/迷你播放器）
+/// 真玻璃：系统 Liquid Glass，真折射，不是自己画的毛玻璃。
+/// 新 SDK 直接用 SwiftUI glassEffect；旧 SDK 编译时没有这个符号，
+/// 就在运行时找系统公开的 UIGlassEffect（iOS 26+ 才有这个类），
+/// 这样旧打包工具打出的包，装到 iOS 27 上登出、设置、底栏、
+/// 返回、更多也都是系统真玻璃。只有系统太旧、没有这个类时，
+/// 才退回毛玻璃。
+private enum RuntimeGlass {
+    static let isAvailable: Bool = {
+        guard let cls = NSClassFromString("UIGlassEffect") as? NSObject.Type else {
+            return false
+        }
+        return cls.responds(to: Selector(("effectWithStyle:")))
+    }()
+}
+
+/// 旧 SDK 下的系统真玻璃底：UIVisualEffectView + UIGlassEffect。
+/// 形状交给系统 cornerConfiguration 的胶囊，不自己描边、不加渐变，
+/// 边和高光都由系统玻璃自己画。
+private final class RuntimeGlassView: UIVisualEffectView {
+    private var installed = false
+
+    override init(frame: CGRect) {
+        super.init(effect: nil)
+        backgroundColor = .clear
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowOpacity = 0.10
+        layer.shadowRadius = 12
+        layer.shadowOffset = CGSize(width: 0, height: 5)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        layer.shadowPath = UIBezierPath(
+            roundedRect: bounds,
+            cornerRadius: bounds.height / 2
+        ).cgPath
+        // 玻璃要在有尺寸、已上屏后装，太早装系统会跳过不渲染
+        guard !installed, bounds.width > 0, bounds.height > 0 else { return }
+        installed = true
+        installGlass()
+    }
+
+    private func installGlass() {
+        guard let cls = NSClassFromString("UIGlassEffect") as? NSObject.Type else { return }
+        let makeSel = Selector(("effectWithStyle:"))
+        guard cls.responds(to: makeSel) else { return }
+        // UIGlassEffectStyleRegular = 0；+effectWithStyle: 返回的不是自有引用
+        typealias MakeGlass = @convention(c) (AnyClass, Selector, Int) -> Unmanaged<AnyObject>?
+        let make = unsafeBitCast(cls.method(for: makeSel), to: MakeGlass.self)
+        guard let effect = make(cls, makeSel, 0)?.takeUnretainedValue() as? UIVisualEffect else {
+            return
+        }
+        // 按下去有系统玻璃的缩放和高光反应
+        let interactiveSel = Selector(("setInteractive:"))
+        if effect.responds(to: interactiveSel) {
+            typealias SetInteractive = @convention(c) (AnyObject, Selector, Bool) -> Void
+            let setInteractive = unsafeBitCast(effect.method(for: interactiveSel),
+                                               to: SetInteractive.self)
+            setInteractive(effect, interactiveSel, true)
+        }
+        self.effect = effect
+        applyCapsuleCorners()
+    }
+
+    private func applyCapsuleCorners() {
+        // 玻璃的形状认 cornerConfiguration，不认 layer.cornerRadius
+        guard let cfgCls = NSClassFromString("UICornerConfiguration") as? NSObject.Type,
+              cfgCls.responds(to: Selector(("capsuleConfiguration"))),
+              responds(to: Selector(("setCornerConfiguration:"))),
+              let config = cfgCls.perform(Selector(("capsuleConfiguration")))?
+                  .takeUnretainedValue() else {
+            layer.cornerRadius = bounds.height / 2
+            layer.cornerCurve = .continuous
+            clipsToBounds = true
+            return
+        }
+        typealias SetCorners = @convention(c) (AnyObject, Selector, AnyObject) -> Void
+        let setCorners = unsafeBitCast(method(for: Selector(("setCornerConfiguration:"))),
+                                       to: SetCorners.self)
+        setCorners(self, Selector(("setCornerConfiguration:")), config)
+        clipsToBounds = false
+    }
+}
+
+private struct RuntimeGlassCapsule: UIViewRepresentable {
+    func makeUIView(context: Context) -> RuntimeGlassView {
+        RuntimeGlassView(frame: .zero)
+    }
+    func updateUIView(_ uiView: RuntimeGlassView, context: Context) {}
+}
+
 struct GlassCapsule: ViewModifier {
+    @ViewBuilder
     func body(content: Content) -> some View {
+#if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular.interactive(), in: .capsule)
+        } else {
+            fallback(content)
+        }
+#else
+        fallback(content)
+#endif
+    }
+    @ViewBuilder
+    private func fallback(_ content: Content) -> some View {
+        if RuntimeGlass.isAvailable {
+            // 旧 SDK + 新系统：运行时系统真玻璃，没有假边、假渐变
+            content.background { RuntimeGlassCapsule() }
+        } else {
+            materialFallback(content)
+        }
+    }
+    private func materialFallback(_ content: Content) -> some View {
         content
             .background {
                 Capsule(style: .continuous).fill(.ultraThinMaterial)
@@ -46,6 +163,19 @@ struct GlassCapsule: ViewModifier {
 }
 extension View {
     func glassCapsule() -> some View { modifier(GlassCapsule()) }
+    /// 底栏两条玻璃放一个 GlassEffectContainer，系统一起渲染、能融合
+    @ViewBuilder
+    func glassContainer() -> some View {
+#if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: 7) { self }
+        } else {
+            self
+        }
+#else
+        self
+#endif
+    }
 }
 
 /// 页面大标题（内容里左对齐大字，没有标题顶栏），双击到顶
@@ -66,14 +196,21 @@ struct PageTitleRow<MenuContent: View>: View {
     }
 }
 
-/// iOS 圆玻璃返回：左上一个玻璃圆、里面黑色 <，没有蓝色字（照系统音乐）
-struct GlassBackModifier: ViewModifier {
+/// iOS 圆玻璃返回 + 更多：和底栏一样真悬浮（照系统音乐图二）。
+/// 不能放 toolbar：那样顶上有一条栏、一条分割线，内容被切在栏下面，
+/// 玻璃看着是假的。改成 overlay 盖在内容上、藏掉导航栏，
+/// 内容从返回圆和更多圆下面滚过去，玻璃透出下面的封面。
+/// 页面内容顶部要自己留 58，免得第一行被圆盖住。
+struct GlassBackModifier<Trailing: View>: ViewModifier {
     @Environment(\.dismiss) private var dismiss
+    let trailing: Trailing
+    init(@ViewBuilder trailing: () -> Trailing) { self.trailing = trailing() }
     func body(content: Content) -> some View {
         content
             .navigationBarBackButtonHidden(true)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+            .toolbar(.hidden, for: .navigationBar)
+            .overlay(alignment: .top) {
+                HStack {
                     Button { dismiss() } label: {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 17, weight: .semibold))
@@ -84,12 +221,22 @@ struct GlassBackModifier: ViewModifier {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("返回")
+                    Spacer()
+                    trailing
                 }
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+                .glassContainer()
             }
     }
 }
 extension View {
-    func iosGlassBack() -> some View { modifier(GlassBackModifier()) }
+    func iosGlassBack() -> some View {
+        modifier(GlassBackModifier { EmptyView() })
+    }
+    func iosGlassBack<Trailing: View>(@ViewBuilder trailing: () -> Trailing) -> some View {
+        modifier(GlassBackModifier(trailing: trailing))
+    }
 }
 
 struct GlassCircleMenu<Content: View>: View {
@@ -119,17 +266,27 @@ struct ContentView: View {
             SearchView(showPlayer: $showPlayer).tag(3)
         }
         .toolbar(.hidden, for: .tabBar)
-        .safeAreaInset(edge: .bottom) {
-            // safeAreaInset 的内容是兄弟视图，拿不到加在 TabView 上的
-            // environmentObject，必须在这里显式传，否则一启动就闪退
+        // 底栏真悬浮：用 overlay 盖在内容上，内容从迷你播放器和底栏
+        // 下面滚过去，玻璃透出下面的封面。不能用 safeAreaInset，
+        // 那样内容被切在底栏上方，底栏看着贴地、有一条分割线。
+        // 各页滚动内容底部留了 136，最后一行能滚到悬浮栏上方。
+        // overlay 内容同样拿不到 TabView 上的 environmentObject，
+        // 必须显式传，否则一启动就闪退。
+        .overlay(alignment: .bottom) {
             DockView(tab: $tab, showPlayer: $showPlayer)
                 .environmentObject(state)
                 .environmentObject(state.player)
+                // 键盘弹起时底栏和迷你播放器不跟着抬，留在原地被键盘盖住。
+                // 新建歌单弹窗、搜索输入都一样。
+                .ignoresSafeArea(.keyboard, edges: .bottom)
         }
         .environmentObject(state)
         .environmentObject(state.player)
-        .sheet(isPresented: $showPlayer) {
+        .environmentObject(state.player.clock)
+        // 播放页全屏显示，不用 sheet（sheet 顶部会露出一条后面的页面、带圆角卡片感）
+        .fullScreenCover(isPresented: $showPlayer) {
             PlayerView().environmentObject(state).environmentObject(state.player)
+                .environmentObject(state.player.clock)
         }
         .overlay(alignment: .top) {
             if !state.toast.isEmpty {
@@ -183,7 +340,8 @@ struct DockView: View {
             .glassCapsule()
         }
         .padding(.horizontal, 21)
-        .padding(.bottom, 4)
+        .padding(.bottom, 6)
+        .glassContainer()
     }
 }
 
@@ -202,14 +360,14 @@ struct MiniPlayer: View {
                 }
                 Spacer()
                 Button { player.toggle() } label: {
-                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 20)).foregroundStyle(G.ink)
+                    PlayPauseIcon(isPlaying: player.isPlaying, size: 20)
+                        .foregroundStyle(G.ink)
                         .frame(width: 40, height: 40).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 Button { player.next() } label: {
-                    Image(systemName: "forward.fill")
-                        .font(.system(size: 18)).foregroundStyle(G.ink)
+                    PrevNextIcon(next: true, size: 21)
+                        .foregroundStyle(G.ink)
                         .frame(width: 40, height: 40).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -223,45 +381,71 @@ struct MiniPlayer: View {
     }
 }
 
+/// 解码好的封面内存缓存：滑回去不用再读盘解码，列表不闪不卡
+enum CoverMemory {
+    static let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 400
+        c.totalCostLimit = 64 * 1024 * 1024
+        return c
+    }()
+}
+
 struct CoverImage: View {
     @EnvironmentObject var state: AppState
     let url: String
     var size: CGFloat = 52
     var cornerRadius: CGFloat? = nil
+    var onDark: Bool = false
     @State private var image: UIImage?
+    private var memoryKey: String { url + "|" + String(Int(size)) }
     var body: some View {
         Group {
-            if let image {
-                Image(uiImage: image).resizable().scaledToFill()
+            if let shown = image ?? CoverMemory.cache.object(forKey: memoryKey as NSString) {
+                Image(uiImage: shown).resizable().scaledToFill()
             } else {
                 ZStack {
-                    G.cardSoft
-                    Image(systemName: "music.note").foregroundStyle(G.inkFaint)
+                    if onDark { Color.white.opacity(0.12) } else { G.cardSoft }
+                    Image(systemName: "music.note")
+                        .foregroundStyle(onDark ? Color.white.opacity(0.5) : G.inkFaint)
                 }
             }
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius ?? size * 0.16, style: .continuous))
-        .task(id: url + "|\(Int(size))") { await load() }
+        .task(id: memoryKey) { await load() }
     }
     private func load() async {
         guard !url.isEmpty, let u = API.webURL(url) else { image = nil; return }
-        let key = "cover:" + url
-        let maxPixel = min(size * 3, 900)
-        if let data = state.coverCache.data(for: key) {
-            image = downsampledImage(data: data, maxPixel: maxPixel)
+        if let hit = CoverMemory.cache.object(forKey: memoryKey as NSString) {
+            image = hit
             return
         }
-        var req = URLRequest(url: u)
-        req.setValue(API.ua, forHTTPHeaderField: "User-Agent")
-        guard let (data, _) = try? await URLSession.shared.data(for: req),
-              !Task.isCancelled,
-              let img = downsampledImage(data: data, maxPixel: maxPixel) else { return }
+        let key = "cover:" + url
+        let maxPixel = min(size * 3, 900)
+        let disk = state.coverCache
+        let memKey = memoryKey
+        // 读盘、下载、解码、存盘全在后台，主线程只收图：
+        // 以前在主线程逐行解码，滑列表一顿一顿。
+        let img = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+            var data = disk.data(for: key)
+            if data == nil {
+                var req = URLRequest(url: u)
+                req.setValue(API.ua, forHTTPHeaderField: "User-Agent")
+                data = try? await URLSession.shared.data(for: req).0
+                if let data, data.count <= 1_500_000 {
+                    disk.store(data: data, for: key)
+                    disk.prune(limitBytes: 256_000_000)
+                }
+            }
+            guard let data, let decoded = downsampledImage(data: data, maxPixel: maxPixel)
+            else { return nil }
+            let cost = Int(decoded.size.width * decoded.size.height * 4)
+            CoverMemory.cache.setObject(decoded, forKey: memKey as NSString, cost: cost)
+            return decoded
+        }.value
+        guard !Task.isCancelled else { return }
         image = img
-        if data.count <= 1_500_000 {
-            state.coverCache.store(data: data, for: key)
-            state.coverCache.prune(limitBytes: 256_000_000)
-        }
     }
 }
 
@@ -315,7 +499,8 @@ struct SongCardList: View {
     var onTapIndex: ((Int) -> Void)? = nil
     var onLastAppear: (() -> Void)? = nil
     var body: some View {
-        VStack(spacing: 0) {
+        // 懒加载：近千首只画屏幕上那几行，以前整单一次全画、封面全加载
+        LazyVStack(spacing: 0) {
             ForEach(Array(songs.enumerated()), id: \.offset) { i, song in
                 SongRow(song: song, number: numbered ? i + 1 : nil)
                     .onTapGesture {
@@ -367,9 +552,11 @@ struct HomeView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
     @Binding var showPlayer: Bool
-    @State private var recommend: [Song] = []
-    @State private var playlists: [PlaylistInfo] = []
+    // 打开先摆上次缓存的那版，后台刷新好了再换，不先空着
+    @State private var recommend: [Song] = HomeCache.recommend
+    @State private var playlists: [PlaylistInfo] = HomeCache.playlists
     @State private var likedSongs: [Song] = []
+    @State private var loading = false
     var body: some View {
         NavigationStack {
             ScrollViewReader { proxy in
@@ -386,7 +573,7 @@ struct HomeView: View {
                                 SectionHead(title: "推荐歌单")
                                 // 大图横滑（照 Apple Music 主页推荐大卡）
                                 ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(alignment: .top, spacing: 16) {
+                                    LazyHStack(alignment: .top, spacing: 16) {
                                         ForEach(playlists) { pl in
                                             NavigationLink {
                                                 RemotePlaylistView(playlist: pl, showPlayer: $showPlayer)
@@ -411,12 +598,13 @@ struct HomeView: View {
                                                         .padding(18)
                                                 }
                                                 .frame(width: 280, height: 280, alignment: .bottomLeading)
-                                                .shadow(color: .black.opacity(0.14), radius: 14, y: 6)
+                                                .shadow(color: .black.opacity(0.08), radius: 12, y: 6)
                                             }
                                             .buttonStyle(.plain)
                                         }
                                     }
-                                    .padding(.horizontal, 16).padding(.bottom, 6)
+                                    // 底部留足 24 让阴影自然散完，不被横滑区切出硬线
+                                    .padding(.horizontal, 16).padding(.bottom, 24)
                                 }
                                 .padding(.horizontal, -16)
                             }
@@ -426,7 +614,10 @@ struct HomeView: View {
                                     Button {
                                         player.play(songs: recommend, startAt: 0); showPlayer = true
                                     } label: {
-                                        Label("播放推荐", systemImage: "play.fill")
+                                        HStack(spacing: 4) {
+                                            PlayPauseIcon(isPlaying: false, size: 14)
+                                            Text("播放推荐")
+                                        }
                                             .font(.system(size: 12, weight: .semibold))
                                             .foregroundStyle(G.bg)
                                             .padding(.horizontal, 12).frame(height: 32)
@@ -436,36 +627,48 @@ struct HomeView: View {
                                     .padding(.top, 12).padding(.bottom, 10).padding(.leading, 10)
                                 }
                             }
+                            .padding(.top, playlists.isEmpty ? 0 : -12)
                             if !recommend.isEmpty {
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(alignment: .top, spacing: 14) {
-                                        ForEach(Array(recommend.prefix(12).enumerated()),
-                                                id: \.offset) { i, song in
-                                            VStack(alignment: .leading, spacing: 0) {
-                                                CoverImage(url: song.cover, size: 168, cornerRadius: 16)
-                                                    .shadow(color: .black.opacity(0.12), radius: 12, y: 5)
-                                                Text(song.title)
-                                                    .font(.system(size: 15, weight: .semibold))
-                                                    .foregroundStyle(G.ink).lineLimit(1)
-                                                    .padding(.top, 10)
-                                                Text(song.artist)
-                                                    .font(.system(size: 13))
-                                                    .foregroundStyle(G.inkSoft).lineLimit(1)
-                                                    .padding(.top, 2)
-                                            }
-                                            .frame(width: 168, alignment: .leading)
-                                            .contentShape(Rectangle())
-                                            .onTapGesture {
-                                                player.play(songs: recommend, startAt: i)
-                                                showPlayer = true
-                                            }
-                                        }
-                                    }
-                                    .padding(.horizontal, 16).padding(.bottom, 6)
-                                }
-                                .padding(.horizontal, -16)
-                                .padding(.bottom, 14)
                                 SongCardList(songs: recommend, showPlayer: $showPlayer)
+                            } else if loading {
+                                // 还没拿到先摆骨架行，主页不空着、不消失
+                                VStack(spacing: 0) {
+                                    ForEach(0..<6, id: \.self) { _ in
+                                        HStack(spacing: 12) {
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .fill(G.cardSoft).frame(width: 52, height: 52)
+                                            VStack(alignment: .leading, spacing: 8) {
+                                                RoundedRectangle(cornerRadius: 4).fill(G.cardSoft)
+                                                    .frame(width: 150, height: 14)
+                                                RoundedRectangle(cornerRadius: 4).fill(G.cardSoft)
+                                                    .frame(width: 90, height: 12)
+                                            }
+                                            Spacer()
+                                        }
+                                        .padding(.horizontal, 14).padding(.vertical, 9)
+                                    }
+                                }
+                                .background(G.card)
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                        .strokeBorder(G.line, lineWidth: 1)
+                                }
+                                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                            } else {
+                                Button {
+                                    Task { await load() }
+                                } label: {
+                                    Text("重新加载").font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(G.ink)
+                                        .frame(maxWidth: .infinity).padding(.vertical, 22)
+                                        .background(G.card)
+                                        .overlay {
+                                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                                .strokeBorder(G.line, lineWidth: 1)
+                                        }
+                                        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
                             }
                         } else if state.homeMode == "我喜欢的音乐" {
                             SectionHead(title: "我喜欢的音乐", count: "\(likedSongs.count) 首")
@@ -489,7 +692,7 @@ struct HomeView: View {
                                 SongCardList(songs: songs, showPlayer: $showPlayer)
                             }
                         }
-                        Color.clear.frame(height: 16)
+                        Color.clear.frame(height: 136)
                     }
                     .padding(.horizontal, 16)
                 }
@@ -502,25 +705,90 @@ struct HomeView: View {
         }
     }
     private func load() async {
-        if let liked = state.likedPlaylist {
-            likedSongs = await API.playlistSongs(id: liked.id).songs
+        // 主页模式存了旧值/怪值就回到推荐，不让主页整页消失
+        if !["推荐", "我喜欢的音乐", "Mof歌单"].contains(state.homeMode) {
+            state.homeMode = "推荐"
         }
-        if state.isSynced && !likedSongs.isEmpty {
-            recommend = await API.styleRecommend(liked: likedSongs)
-        } else {
-            recommend = await API.recommendSongs()
+        loading = true
+        defer { loading = false }
+        // 冷启动先摆缓存的我喜欢整单，后台刷新好了再换
+        if likedSongs.isEmpty, let pl = state.likedPlaylist,
+           let cached = await PlaylistCache.load("pl-\(pl.id)") {
+            likedSongs = cached.songs
         }
-        playlists = await API.recommendPlaylists()
+        // 三路并行拿，不排队：以前先等我喜欢整单（近千首）再拿推荐，
+        // 一个慢主页就空半天看着像消失。画面先摆缓存，新的到了再换，
+        // 拿到空的留缓存；全空就隔一秒再试一次。
+        for attempt in 0..<2 {
+            async let freshPlaylists = API.recommendPlaylists()
+            async let freshRecommend = API.recommendSongs()
+            async let freshLiked: [Song] = {
+                guard let liked = state.likedPlaylist else { return [] }
+                return await API.playlistSongs(id: liked.id).songs
+            }()
+            // 先摆推荐歌单和今日推荐，不等我喜欢整单拿完才显示
+            let pls = await freshPlaylists
+            if !pls.isEmpty {
+                playlists = pls
+                HomeCache.savePlaylists(pls)
+            }
+            var fresh = await freshRecommend
+            if !fresh.isEmpty {
+                recommend = fresh
+                HomeCache.saveRecommend(fresh)
+            }
+            let liked = await freshLiked
+            if !liked.isEmpty {
+                likedSongs = liked
+                // 顺手存进歌单缓存：点进「我喜欢的音乐」直接摆，不再重新拉整单
+                if let pl = state.likedPlaylist {
+                    PlaylistCache.save(key: "pl-\(pl.id)", name: pl.name,
+                                       cover: pl.cover, songs: liked)
+                }
+            }
+            if state.isSynced && !liked.isEmpty {
+                let styled = await API.styleRecommend(liked: liked)
+                if !styled.isEmpty {
+                    fresh = styled
+                    recommend = styled
+                    HomeCache.saveRecommend(styled)
+                }
+            }
+            if !recommend.isEmpty || !playlists.isEmpty { break }
+            if attempt == 0 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
     }
 }
-
 // MARK: - 歌单页 / 详情
+
+/// 自建歌单封面：先看本机存的照片，没有再用第一首歌的封面
+struct LocalCoverImage: View {
+    let playlistId: String
+    let fallbackURL: String
+    var size: CGFloat = 52
+    @State private var image: UIImage?
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image).resizable().scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipShape(RoundedRectangle(cornerRadius: size * 0.16, style: .continuous))
+            } else {
+                CoverImage(url: fallbackURL, size: size)
+            }
+        }
+        .task(id: playlistId) { image = PlaylistCoverStore.image(for: playlistId) }
+    }
+}
 
 struct SongListView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
     let title: String
     let cover: String
+    var localCoverId: String? = nil
     @State var songs: [Song]
     var numbered = false
     @Binding var showPlayer: Bool
@@ -528,14 +796,21 @@ struct SongListView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 16) {
-                    CoverImage(url: cover, size: 92)
+                    if let localCoverId {
+                        LocalCoverImage(playlistId: localCoverId, fallbackURL: cover, size: 92)
+                    } else {
+                        CoverImage(url: cover, size: 92)
+                    }
                     VStack(alignment: .leading, spacing: 8) {
                         Text(title).font(.title3.bold()).foregroundStyle(G.ink).lineLimit(2)
                         Text("\(songs.count) 首").font(.caption).foregroundStyle(G.inkSoft)
                         Button {
                             player.play(songs: songs, startAt: 0); showPlayer = true
                         } label: {
-                            Label("播放全部", systemImage: "play.fill")
+                            HStack(spacing: 5) {
+                                PlayPauseIcon(isPlaying: false, size: 16)
+                                Text("播放全部")
+                            }
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(G.bg)
                                 .padding(.horizontal, 16).frame(height: 38)
@@ -545,39 +820,151 @@ struct SongListView: View {
                     }
                     Spacer()
                 }
-                .padding(.top, 8).padding(.bottom, 14)
+                .padding(.top, 58).padding(.bottom, 14)
                 if !songs.isEmpty {
                     SongCardList(songs: songs, numbered: numbered, showPlayer: $showPlayer)
                 }
-                Color.clear.frame(height: 16)
+                Color.clear.frame(height: 136)
             }
             .padding(.horizontal, 16)
         }
         .background(G.bg)
-        .navigationTitle("")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Button { player.play(songs: songs, startAt: 0); showPlayer = true } label: {
-                        Label("播放全部", systemImage: "play.fill")
-                    }
-                    Button {
-                        if player.mode != .shuffle { player.mode = .shuffle }
-                        player.play(songs: songs, startAt: 0); showPlayer = true
-                    } label: { Label("随机播放", systemImage: "shuffle") }
-                } label: {
-                    Image(systemName: "ellipsis")
+        .iosGlassBack {
+            Menu {
+                Button { player.play(songs: songs, startAt: 0); showPlayer = true } label: {
+                    Label("播放全部", systemImage: "play.fill")
+                }
+                Button {
+                    if player.mode != .shuffle { player.mode = .shuffle }
+                    player.play(songs: songs, startAt: 0); showPlayer = true
+                } label: { Label("随机播放", systemImage: "shuffle") }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(G.ink)
+                    .frame(width: 44, height: 44)
+                    .glassCapsule()
+                    .contentShape(Circle())
+            }
+            .accessibilityLabel("更多")
+        }
+    }
+}
+
+/// 新建歌单：照系统音乐「新建播放列表」整页样子——
+/// 左上叉圆、中间标题、右上对勾圆（没填名字是灰的，填了变蓝），
+/// 中间大封面方块点选照片，下面居中标题输入加一条细线。
+/// 整页 sheet 盖住底栏，键盘弹起底栏不跟着抬。
+struct NewPlaylistSheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var pickerItem: PhotosPickerItem?
+    @State private var coverData: Data?
+    @State private var coverImage: UIImage?
+    @FocusState private var nameFocused: Bool
+
+    private var trimmed: String { name.trimmingCharacters(in: .whitespaces) }
+    private var canCreate: Bool { !trimmed.isEmpty }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(G.ink)
                         .frame(width: 44, height: 44)
                         .glassCapsule()
                         .contentShape(Circle())
                 }
-                .accessibilityLabel("更多")
+                .buttonStyle(.plain)
+                .accessibilityLabel("取消")
+                Spacer()
+                Text("新建歌单")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(G.ink)
+                Spacer()
+                Button { create() } label: {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(canCreate ? Color.white : G.inkFaint)
+                        .frame(width: 44, height: 44)
+                        .background(canCreate ? G.blue : G.cardSoft, in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canCreate)
+                .accessibilityLabel("新建")
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 14)
+            .glassContainer()
+
+            PhotosPicker(selection: $pickerItem, matching: .images) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(G.cardSoft)
+                    if let coverImage {
+                        Image(uiImage: coverImage).resizable().scaledToFill()
+                    } else {
+                        Circle().fill(G.ink).frame(width: 72, height: 72)
+                        Image(systemName: "photo")
+                            .font(.system(size: 26, weight: .regular))
+                            .foregroundStyle(G.bg)
+                    }
+                }
+                .frame(width: 188, height: 188)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(G.line, lineWidth: 0.5)
+                }
+                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("选择封面")
+            .padding(.top, 44)
+
+            VStack(spacing: 10) {
+                TextField("歌单标题", text: $name)
+                    .font(.system(size: 21, weight: .semibold))
+                    .foregroundStyle(G.ink)
+                    .multilineTextAlignment(.center)
+                    .focused($nameFocused)
+                    .submitLabel(.done)
+                    .onSubmit { if canCreate { create() } }
+                Divider().overlay(G.line)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 64)
+
+            Spacer()
+        }
+        .background(G.bg)
+        .presentationDetents([.large])
+        .presentationDragIndicator(.hidden)
+        .onAppear {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { nameFocused = true }
+        }
+        .onChange(of: pickerItem) { item in
+            Task {
+                guard let item,
+                      let data = try? await item.loadTransferable(type: Data.self),
+                      let img = UIImage(data: data) else { return }
+                coverData = data
+                coverImage = img
             }
         }
-        .iosGlassBack()
+    }
+
+    private func create() {
+        guard canCreate else { return }
+        let id = UUID().uuidString
+        if let coverData { PlaylistCoverStore.save(coverData, for: id) }
+        state.localPlaylists.append(LocalPlaylist(id: id, name: trimmed, songs: []))
+        state.persist(); state.pushCloud()
+        dismiss()
     }
 }
 
@@ -585,117 +972,177 @@ struct PlaylistsView: View {
     @EnvironmentObject var state: AppState
     @Binding var showPlayer: Bool
     @State private var showNew = false
-    @State private var newName = ""
     var body: some View {
         NavigationStack {
             ScrollViewReader { proxy in
-                List {
-                    PageTitleRow(title: "歌单") {
-                        withAnimation { proxy.scrollTo("top", anchor: .top) }
-                    } menu: {
-                        GlassCircleMenu {
-                            Button { showNew = true } label: {
-                                Label("新建歌单", systemImage: "plus")
+                // 和主页/搜索/我的一样用 ScrollView，不用 List：
+                // List 自带顶部留白，会把大标题往下推，和其他页不在同一高度。
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        PageTitleRow(title: "歌单") {
+                            withAnimation { proxy.scrollTo("top", anchor: .top) }
+                        } menu: {
+                            GlassCircleMenu {
+                                Button { showNew = true } label: {
+                                    Label("新建歌单", systemImage: "plus")
+                                }
                             }
                         }
-                    }
-                    .listRowSeparator(.hidden).listRowBackground(Color.clear).id("top")
-                    if state.isSynced {
-                        Section("网易云同步") {
-                            ForEach(state.syncedPlaylists.filter { state.syncEnabled[String($0.id)] ?? true }) { pl in
+                        .id("top")
+                        if state.isSynced {
+                            groupHead("网易云同步")
+                            groupCard {
+                                let pls = state.syncedPlaylists.filter { state.syncEnabled[String($0.id)] ?? true }
+                                ForEach(Array(pls.enumerated()), id: \.element.id) { i, pl in
+                                    NavigationLink {
+                                        RemotePlaylistView(playlist: pl, showPlayer: $showPlayer)
+                                    } label: {
+                                        playlistRow(cover: pl.cover,
+                                                    name: pl.liked ? "我喜欢的音乐" : pl.name,
+                                                    sub: "网易云导入 · \(pl.count) 首")
+                                    }
+                                    .buttonStyle(.plain)
+                                    if i < pls.count - 1 { rowDivider }
+                                }
+                            }
+                        }
+                        groupHead("Mof歌单")
+                        groupCard {
+                            ForEach(Array(state.localPlaylists.enumerated()), id: \.element.id) { i, pl in
                                 NavigationLink {
-                                    RemotePlaylistView(playlist: pl, showPlayer: $showPlayer)
+                                    SongListView(title: pl.name, cover: pl.songs.first?.cover ?? "",
+                                                 localCoverId: pl.id,
+                                                 songs: pl.songs, showPlayer: $showPlayer)
                                 } label: {
-                                    HStack(spacing: 12) {
-                                        CoverImage(url: pl.cover, size: 52)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(pl.liked ? "我喜欢的音乐" : pl.name)
-                                                .font(.system(size: 15, weight: .medium))
-                                                .foregroundStyle(G.ink).lineLimit(1)
-                                            Text("网易云导入 · \(pl.count) 首")
-                                                .font(.system(size: 13)).foregroundStyle(G.inkSoft)
-                                        }
-                                    }
+                                    playlistRow(cover: pl.songs.first?.cover ?? "",
+                                                localCoverId: pl.id,
+                                                name: pl.name,
+                                                sub: "\(state.isSynced ? "已同步" : "未同步") · \(pl.songs.count) 首")
                                 }
-                                .listRowBackground(G.card)
+                                .buttonStyle(.plain)
+                                .contextMenu {
+                                    Button("删除歌单", role: .destructive) { deleteLocal(pl) }
+                                }
+                                if i < state.localPlaylists.count - 1 { rowDivider }
                             }
                         }
-                    }
-                    Section("Mof歌单") {
-                        ForEach(state.localPlaylists) { pl in
-                            NavigationLink {
-                                SongListView(title: pl.name, cover: pl.songs.first?.cover ?? "",
-                                             songs: pl.songs, showPlayer: $showPlayer)
-                            } label: {
-                                HStack(spacing: 12) {
-                                    CoverImage(url: pl.songs.first?.cover ?? "", size: 52)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(pl.name)
-                                            .font(.system(size: 15, weight: .medium))
-                                            .foregroundStyle(G.ink).lineLimit(1)
-                                        Text("\(state.isSynced ? "已同步" : "未同步") · \(pl.songs.count) 首")
-                                            .font(.system(size: 13)).foregroundStyle(G.inkSoft)
-                                    }
+                        if !state.favorites.isEmpty || !state.recent.isEmpty {
+                            groupCard {
+                                if !state.favorites.isEmpty {
+                                    NavigationLink {
+                                        SongListView(title: "我喜欢的音乐", cover: state.favorites.first?.cover ?? "",
+                                                     songs: state.favorites, showPlayer: $showPlayer)
+                                    } label: { iconRow("我喜欢的音乐 · \(state.favorites.count) 首", "heart") }
+                                    .buttonStyle(.plain)
+                                    if !state.recent.isEmpty { rowDivider }
+                                }
+                                if !state.recent.isEmpty {
+                                    NavigationLink {
+                                        SongListView(title: "最近播放", cover: state.recent.first?.cover ?? "",
+                                                     songs: state.recent, showPlayer: $showPlayer)
+                                    } label: { iconRow("最近播放 · \(state.recent.count) 首", "clock") }
+                                    .buttonStyle(.plain)
                                 }
                             }
-                            .listRowBackground(G.card)
+                            .padding(.top, 28)
                         }
-                        .onDelete { offsets in
-                            state.localPlaylists.remove(atOffsets: offsets)
-                            if state.localPlaylists.isEmpty {
-                                state.localPlaylists = [LocalPlaylist(id: "mof-default", name: "Mof歌单", songs: [])]
-                            }
-                            state.persist(); state.pushCloud()
-                        }
+                        Color.clear.frame(height: 136)
                     }
-                    if !state.favorites.isEmpty || !state.recent.isEmpty {
-                        Section {
-                            if !state.favorites.isEmpty {
-                                NavigationLink {
-                                    SongListView(title: "我喜欢的音乐", cover: state.favorites.first?.cover ?? "",
-                                                 songs: state.favorites, showPlayer: $showPlayer)
-                                } label: { Label("我喜欢的音乐 · \(state.favorites.count) 首", systemImage: "heart") }
-                                    .listRowBackground(G.card)
-                            }
-                            if !state.recent.isEmpty {
-                                NavigationLink {
-                                    SongListView(title: "最近播放", cover: state.recent.first?.cover ?? "",
-                                                 songs: state.recent, showPlayer: $showPlayer)
-                                } label: { Label("最近播放 · \(state.recent.count) 首", systemImage: "clock") }
-                                    .listRowBackground(G.card)
-                            }
-                        }
-                    }
+                    .padding(.horizontal, 16)
                 }
-                .listStyle(.insetGrouped)
-                .scrollContentBackground(.hidden)
                 .background(G.bg)
                 .toolbar(.hidden, for: .navigationBar)
-                .alert("新建歌单", isPresented: $showNew) {
-                    TextField("歌单名", text: $newName)
-                    Button("取消", role: .cancel) { newName = "" }
-                    Button("新建") {
-                        let name = newName.trimmingCharacters(in: .whitespaces)
-                        state.localPlaylists.append(LocalPlaylist(id: UUID().uuidString,
-                            name: name.isEmpty ? "Mof歌单" : name, songs: []))
-                        newName = ""; state.persist(); state.pushCloud()
-                    }
+                .sheet(isPresented: $showNew) {
+                    NewPlaylistSheet().environmentObject(state)
                 }
             }
         }
+    }
+    private func deleteLocal(_ pl: LocalPlaylist) {
+        PlaylistCoverStore.remove(for: pl.id)
+        state.localPlaylists.removeAll { $0.id == pl.id }
+        if state.localPlaylists.isEmpty {
+            state.localPlaylists = [LocalPlaylist(id: "mof-default", name: "Mof歌单", songs: [])]
+        }
+        state.persist(); state.pushCloud()
+    }
+    private func groupHead(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 13)).foregroundStyle(G.inkSoft)
+            .padding(.leading, 16).padding(.top, 22).padding(.bottom, 8)
+    }
+    private func groupCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(spacing: 0) { content() }
+            .padding(.vertical, 6).padding(.horizontal, 4)
+            .background(G.card)
+            .overlay {
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(G.line, lineWidth: 1)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+    private var rowDivider: some View {
+        Divider().overlay(G.line).padding(.leading, 76)
+    }
+    private func playlistRow(cover: String, localCoverId: String? = nil,
+                             name: String, sub: String) -> some View {
+        HStack(spacing: 12) {
+            if let localCoverId {
+                LocalCoverImage(playlistId: localCoverId, fallbackURL: cover, size: 52)
+            } else {
+                CoverImage(url: cover, size: 52)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(G.ink).lineLimit(1)
+                Text(sub)
+                    .font(.system(size: 13)).foregroundStyle(G.inkSoft)
+            }
+            Spacer()
+            Image(systemName: "chevron.right")
+                .font(.system(size: 13, weight: .semibold)).foregroundStyle(G.inkFaint)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 9)
+        .contentShape(Rectangle())
+    }
+    private func iconRow(_ title: String, _ icon: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 20)).foregroundStyle(G.blue)
+                .frame(width: 52)
+            Text(title).font(.system(size: 15, weight: .medium)).foregroundStyle(G.ink)
+            Spacer()
+            Image(systemName: "chevron.right")
+                .font(.system(size: 13, weight: .semibold)).foregroundStyle(G.inkFaint)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 14)
+        .contentShape(Rectangle())
     }
 }
 
 struct RemotePlaylistView: View {
     let playlist: PlaylistInfo
     @Binding var showPlayer: Bool
-    @State private var songs: [Song] = []
-    @State private var loaded = false
+    @State private var songs: [Song]
+    @State private var cover: String
+    @State private var loaded: Bool
+
+    init(playlist: PlaylistInfo, showPlayer: Binding<Bool>) {
+        self.playlist = playlist
+        self._showPlayer = showPlayer
+        // 打开过就直接摆缓存整单，不转圈、不重新拉
+        let cached = PlaylistCache.memory("pl-\(playlist.id)")
+        self._songs = State(initialValue: cached?.songs ?? [])
+        self._cover = State(initialValue: playlist.cover.isEmpty ? (cached?.cover ?? "") : playlist.cover)
+        self._loaded = State(initialValue: cached != nil)
+    }
+
     var body: some View {
         Group {
             if loaded {
                 SongListView(title: playlist.liked ? "我喜欢的音乐" : playlist.name,
-                             cover: playlist.cover, songs: songs, showPlayer: $showPlayer)
+                             cover: cover, songs: songs, showPlayer: $showPlayer)
             } else {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(G.bg)
@@ -703,19 +1150,54 @@ struct RemotePlaylistView: View {
                     .iosGlassBack()
             }
         }
-        .task { songs = await API.playlistSongs(id: playlist.id).songs; loaded = true }
+        .task { await load() }
+    }
+
+    private func load() async {
+        let key = "pl-\(playlist.id)"
+        var cached = PlaylistCache.memory(key)
+        if cached == nil {
+            cached = await PlaylistCache.load(key)
+            if let cached {
+                songs = cached.songs
+                if cover.isEmpty { cover = cached.cover }
+                loaded = true
+            }
+        }
+        // 缓存还新就不拉网络；旧了后台悄悄刷新，拿到新的才换、空的留旧版
+        if let cached, PlaylistCache.isFresh(cached) { return }
+        let fresh = await API.playlistSongs(id: playlist.id)
+        if !fresh.songs.isEmpty {
+            if fresh.songs != songs { songs = fresh.songs }
+            if cover.isEmpty { cover = fresh.cover }
+            PlaylistCache.save(key: key, name: fresh.name.isEmpty ? playlist.name : fresh.name,
+                               cover: fresh.cover.isEmpty ? cover : fresh.cover,
+                               songs: fresh.songs)
+        }
+        loaded = true
     }
 }
 
 struct ArtistView: View {
     let artist: ArtistInfo
     @Binding var showPlayer: Bool
-    @State private var songs: [Song] = []
-    @State private var loaded = false
+    @State private var songs: [Song]
+    @State private var cover: String
+    @State private var loaded: Bool
+
+    init(artist: ArtistInfo, showPlayer: Binding<Bool>) {
+        self.artist = artist
+        self._showPlayer = showPlayer
+        let cached = PlaylistCache.memory("artist-\(artist.id)")
+        self._songs = State(initialValue: cached?.songs ?? [])
+        self._cover = State(initialValue: artist.cover.isEmpty ? (cached?.cover ?? "") : artist.cover)
+        self._loaded = State(initialValue: cached != nil)
+    }
+
     var body: some View {
         Group {
             if loaded {
-                SongListView(title: artist.name, cover: artist.cover, songs: songs, showPlayer: $showPlayer)
+                SongListView(title: artist.name, cover: cover, songs: songs, showPlayer: $showPlayer)
             } else {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(G.bg)
@@ -723,7 +1205,30 @@ struct ArtistView: View {
                     .iosGlassBack()
             }
         }
-        .task { songs = await API.artistSongs(id: artist.id).songs; loaded = true }
+        .task { await load() }
+    }
+
+    private func load() async {
+        let key = "artist-\(artist.id)"
+        var cached = PlaylistCache.memory(key)
+        if cached == nil {
+            cached = await PlaylistCache.load(key)
+            if let cached {
+                songs = cached.songs
+                if cover.isEmpty { cover = cached.cover }
+                loaded = true
+            }
+        }
+        if let cached, PlaylistCache.isFresh(cached) { return }
+        let fresh = await API.artistSongs(id: artist.id)
+        if !fresh.songs.isEmpty {
+            if fresh.songs != songs { songs = fresh.songs }
+            if cover.isEmpty { cover = fresh.cover }
+            PlaylistCache.save(key: key, name: fresh.name.isEmpty ? artist.name : fresh.name,
+                               cover: fresh.cover.isEmpty ? cover : fresh.cover,
+                               songs: fresh.songs)
+        }
+        loaded = true
     }
 }
 
@@ -888,7 +1393,7 @@ struct SearchView: View {
                                 SongCardList(songs: chart, numbered: true, showPlayer: $showPlayer)
                             }
                         }
-                        Color.clear.frame(height: 16)
+                        Color.clear.frame(height: 136)
                     }
                     .padding(.horizontal, 16)
                 }
@@ -911,10 +1416,14 @@ struct SearchView: View {
             state.searchHistory.insert(q, at: 0)
             if state.searchHistory.count > 20 { state.searchHistory = Array(state.searchHistory.prefix(20)) }
             state.persist()
-            artists = source == "netease" ? await API.searchArtists(q) : []
         }
         searching = true
-        let page = await API.search(q, source: source, offset: offset)
+        async let foundArtists: [ArtistInfo] = {
+            source == "netease" ? await API.searchArtists(q) : []
+        }()
+        async let foundPage = API.search(q, source: source, offset: offset)
+        if reset { artists = await foundArtists }
+        let page = await foundPage
         searching = false
         if reset { results = page }
         else {
@@ -981,8 +1490,10 @@ struct MineView: View {
                                 Text(state.isSynced ? state.nickname : "未绑定")
                                     .font(.system(size: 17, weight: .semibold))
                                     .foregroundStyle(G.ink)
-                                Text(state.isSynced ? "UID \(state.uid)" : "同步公开歌单至 Mof 歌单。")
-                                    .font(.system(size: 13)).foregroundStyle(G.inkSoft)
+                                if !state.isSynced {
+                                    Text("同步公开歌单至 Mof 歌单。")
+                                        .font(.system(size: 13)).foregroundStyle(G.inkSoft)
+                                }
                             }
                             Spacer()
                             if state.isSynced {
@@ -1033,7 +1544,7 @@ struct MineView: View {
                         }
                         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                         .padding(.top, 16)
-                        Color.clear.frame(height: 16)
+                        Color.clear.frame(height: 136)
                     }
                     .padding(.horizontal, 16)
                 }
@@ -1074,7 +1585,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 26) {
                 Text("设置")
                     .font(.system(size: 34, weight: .heavy)).foregroundStyle(G.ink)
-                    .padding(.top, 6)
+                    .padding(.top, 58)
 
                 settingsGroup("常用") {
                     Toggle("歌单内歌曲封面", isOn: $state.songCoverOn)
@@ -1167,7 +1678,7 @@ struct SettingsView: View {
                 }.id(statsTick)
             }
             .padding(.horizontal, 16)
-            .padding(.bottom, 32)
+            .padding(.bottom, 136)
         }
         .background(groupedBG)
         .navigationTitle("")
@@ -1254,35 +1765,73 @@ struct SyncView: View {
     @State private var input = ""
     @State private var syncing = false
     @State private var error = ""
+
+    // 照 iOS 设置页：浅灰底、白卡片大圆角、组名在框外、行高舒展、分割线内缩
+    private var groupedBG: Color { Color(uiColor: .systemGroupedBackground) }
+    private var cardBG: Color { Color(uiColor: .secondarySystemGroupedBackground) }
+
     var body: some View {
         NavigationStack {
-            Form {
-                if !state.isSynced {
-                    Section {
-                        TextField("粘贴网易云主页链接或 UID", text: $input).autocorrectionDisabled()
-                        Text("获取方法：网易云 - 我的 - 右上角更多 - 分享 - 复制链接")
-                            .font(.caption).foregroundStyle(.secondary)
-                        if !error.isEmpty { Text(error).font(.caption).foregroundStyle(.red) }
-                    }
-                } else {
-                    Section {
-                        HStack(spacing: 12) {
-                            CoverImage(url: state.avatar, size: 48).clipShape(Circle())
-                            VStack(alignment: .leading) {
-                                Text(state.nickname).bold()
-                                Text("UID \(state.uid)").font(.caption).foregroundStyle(.secondary)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 26) {
+                    if !state.isSynced {
+                        VStack(alignment: .leading, spacing: 8) {
+                            TextField("粘贴网易云主页链接或 UID", text: $input)
+                                .autocorrectionDisabled()
+                                .font(.system(size: 17))
+                                .settingsRow()
+                                .background(cardBG)
+                                .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+                            Text("获取方法：网易云 - 我的 - 右上角更多 - 分享 - 复制链接")
+                                .font(.system(size: 13)).foregroundStyle(G.inkSoft)
+                                .padding(.horizontal, 20)
+                            if !error.isEmpty {
+                                Text(error).font(.system(size: 13)).foregroundStyle(.red)
+                                    .padding(.horizontal, 20)
                             }
                         }
-                    }
-                    Section("同步歌单") {
-                        ForEach(state.syncedPlaylists) { pl in
-                            Toggle(pl.liked ? "我喜欢的音乐" : pl.name, isOn: Binding(
-                                get: { state.syncEnabled[String(pl.id)] ?? true },
-                                set: { state.syncEnabled[String(pl.id)] = $0; state.persist() }))
+                    } else {
+                        HStack(spacing: 14) {
+                            CoverImage(url: state.avatar, size: 56).clipShape(Circle())
+                            Text(state.nickname)
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundStyle(G.ink)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(cardBG)
+                        .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("同步歌单")
+                                .font(.system(size: 13)).foregroundStyle(G.inkSoft)
+                                .padding(.horizontal, 20)
+                            VStack(spacing: 0) {
+                                ForEach(Array(state.syncedPlaylists.enumerated()),
+                                        id: \.element.id) { index, pl in
+                                    Toggle(pl.liked ? "我喜欢的音乐" : pl.name, isOn: Binding(
+                                        get: { state.syncEnabled[String(pl.id)] ?? true },
+                                        set: { state.syncEnabled[String(pl.id)] = $0; state.persist() }))
+                                        .font(.system(size: 17))
+                                        .lineLimit(1)
+                                        .settingsRow()
+                                    if index < state.syncedPlaylists.count - 1 {
+                                        Divider().overlay(G.line).padding(.leading, 20)
+                                    }
+                                }
+                            }
+                            .background(cardBG)
+                            .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
                         }
                     }
                 }
+                .padding(.horizontal, 16)
+                .padding(.top, 16)
+                .padding(.bottom, 32)
             }
+            .background(groupedBG)
             .navigationTitle("同步")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1305,18 +1854,199 @@ struct SyncView: View {
 
 // MARK: - 播放页（照网页液态玻璃：经典 / 极简）
 
+/// 播放/暂停图标照网页 SVG 原样画（24 坐标系）：三角是圆角的，
+/// 暂停两竖条圆角 1.6。不要用系统 play.fill/pause.fill，
+/// 那个三角尖、竖条方，和网页不是一个样子。
+struct PlayPauseIcon: View {
+    let isPlaying: Bool
+    var size: CGFloat
+    var body: some View {
+        Canvas { ctx, sz in
+            let s = sz.width / 24
+            if isPlaying {
+                for x in [6.0, 13.8] {
+                    let r = CGRect(x: x * s, y: 4.5 * s, width: 4.2 * s, height: 15 * s)
+                    ctx.fill(Path(roundedRect: r, cornerRadius: 1.6 * s), with: .foreground)
+                }
+            } else {
+                var p = Path()
+                p.move(to: CGPoint(x: 7 * s, y: 6.4 * s))
+                p.addQuadCurve(to: CGPoint(x: 9.2 * s, y: 5.1 * s),
+                               control: CGPoint(x: 7 * s, y: 3.9 * s))
+                p.addLine(to: CGPoint(x: 18.5 * s, y: 10.3 * s))
+                p.addQuadCurve(to: CGPoint(x: 18.5 * s, y: 13.7 * s),
+                               control: CGPoint(x: 20.5 * s, y: 12 * s))
+                p.addLine(to: CGPoint(x: 9.2 * s, y: 18.9 * s))
+                p.addQuadCurve(to: CGPoint(x: 7 * s, y: 17.6 * s),
+                               control: CGPoint(x: 7 * s, y: 20.1 * s))
+                p.closeSubpath()
+                ctx.fill(p, with: .foreground)
+            }
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+/// 上一首/下一首照网页 SVG：圆角三角 + 圆角竖条。
+struct PrevNextIcon: View {
+    let next: Bool
+    var size: CGFloat
+    var body: some View {
+        Canvas { ctx, sz in
+            let s = sz.width / 24
+            var p = Path()
+            if next {
+                p.move(to: CGPoint(x: 6 * s, y: 5.4 * s))
+                p.addLine(to: CGPoint(x: 6 * s, y: 18.6 * s))
+                p.addQuadCurve(to: CGPoint(x: 7.6 * s, y: 19.5 * s),
+                               control: CGPoint(x: 6 * s, y: 19.9 * s))
+                p.addLine(to: CGPoint(x: 15.6 * s, y: 12.9 * s))
+                p.addQuadCurve(to: CGPoint(x: 15.6 * s, y: 11.1 * s),
+                               control: CGPoint(x: 16.1 * s, y: 12 * s))
+                p.addLine(to: CGPoint(x: 7.6 * s, y: 4.5 * s))
+                p.addQuadCurve(to: CGPoint(x: 6 * s, y: 5.4 * s),
+                               control: CGPoint(x: 6 * s, y: 4.1 * s))
+                ctx.fill(Path(roundedRect: CGRect(x: 17 * s, y: 5 * s,
+                                                  width: 2.6 * s, height: 14 * s),
+                              cornerRadius: 1.3 * s), with: .foreground)
+            } else {
+                p.move(to: CGPoint(x: 18 * s, y: 5.4 * s))
+                p.addLine(to: CGPoint(x: 18 * s, y: 18.6 * s))
+                p.addQuadCurve(to: CGPoint(x: 16.4 * s, y: 19.5 * s),
+                               control: CGPoint(x: 18 * s, y: 19.9 * s))
+                p.addLine(to: CGPoint(x: 8.4 * s, y: 12.9 * s))
+                p.addQuadCurve(to: CGPoint(x: 8.4 * s, y: 11.1 * s),
+                               control: CGPoint(x: 7.9 * s, y: 12 * s))
+                p.addLine(to: CGPoint(x: 16.4 * s, y: 4.5 * s))
+                p.addQuadCurve(to: CGPoint(x: 18 * s, y: 5.4 * s),
+                               control: CGPoint(x: 18 * s, y: 4.1 * s))
+                ctx.fill(Path(roundedRect: CGRect(x: 4.4 * s, y: 5 * s,
+                                                  width: 2.6 * s, height: 14 * s),
+                              cornerRadius: 1.3 * s), with: .foreground)
+            }
+            p.closeSubpath()
+            ctx.fill(p, with: .foreground)
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+/// 红心照网页 fav-heart 的 SVG 原样画：30x30、线宽 1.9、圆头圆角，
+/// 没收藏镂空，收藏了用图标本身的颜色填满，不变红。
+struct WebHeartIcon: View {
+    let on: Bool
+    var size: CGFloat = 30
+    var body: some View {
+        Canvas { ctx, sz in
+            let s = sz.width / 24
+            var p = Path()
+            p.move(to: CGPoint(x: 12 * s, y: 20.7 * s))
+            p.addCurve(to: CGPoint(x: 3 * s, y: 9.9 * s),
+                       control1: CGPoint(x: 6.4 * s, y: 16.9 * s),
+                       control2: CGPoint(x: 3 * s, y: 13.6 * s))
+            p.addCurve(to: CGPoint(x: 7.6 * s, y: 5 * s),
+                       control1: CGPoint(x: 3 * s, y: 7.2 * s),
+                       control2: CGPoint(x: 5 * s, y: 5 * s))
+            p.addCurve(to: CGPoint(x: 12 * s, y: 7.4 * s),
+                       control1: CGPoint(x: 9.3 * s, y: 5 * s),
+                       control2: CGPoint(x: 10.9 * s, y: 5.9 * s))
+            p.addCurve(to: CGPoint(x: 16.4 * s, y: 5 * s),
+                       control1: CGPoint(x: 13.1 * s, y: 5.9 * s),
+                       control2: CGPoint(x: 14.7 * s, y: 5 * s))
+            p.addCurve(to: CGPoint(x: 21 * s, y: 9.9 * s),
+                       control1: CGPoint(x: 19 * s, y: 5 * s),
+                       control2: CGPoint(x: 21 * s, y: 7.2 * s))
+            p.addCurve(to: CGPoint(x: 12 * s, y: 20.7 * s),
+                       control1: CGPoint(x: 21 * s, y: 13.6 * s),
+                       control2: CGPoint(x: 17.6 * s, y: 16.9 * s))
+            p.closeSubpath()
+            if on { ctx.fill(p, with: .foreground) }
+            ctx.stroke(p, with: .foreground,
+                       style: StrokeStyle(lineWidth: 1.9 * s,
+                                          lineCap: .round, lineJoin: .round))
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+/// 播放列表图标照网页 SVG 原样画：26x26、线宽 2、圆头，
+/// 左边三个实心小圆点。不要用系统 list.bullet，样式和网页不一样。
+struct WebQueueIcon: View {
+    var size: CGFloat = 26
+    var body: some View {
+        Canvas { ctx, sz in
+            let s = sz.width / 24
+            var lines = Path()
+            for y in [6.0, 12.0, 18.0] {
+                lines.move(to: CGPoint(x: 9 * s, y: y * s))
+                lines.addLine(to: CGPoint(x: 20 * s, y: y * s))
+            }
+            ctx.stroke(lines, with: .foreground,
+                       style: StrokeStyle(lineWidth: 2 * s, lineCap: .round))
+            for y in [6.0, 12.0, 18.0] {
+                let r = CGRect(x: (4.5 - 1.1) * s, y: (y - 1.1) * s,
+                               width: 2.2 * s, height: 2.2 * s)
+                ctx.fill(Path(ellipseIn: r), with: .foreground)
+            }
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+/// 按下缩到 .9，照网页 fav-heart:active
+struct PressScaleStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.9 : 1)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
 struct PlayerView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
+    @Environment(\.dismiss) private var dismiss
     @State private var showLyrics = false
     @State private var showQueue = false
-    @State private var scrubbing: Double? = nil
+    @State private var dragDown: CGFloat = 0
+    @State private var immersive = false
+    @State private var immersiveTask: Task<Void, Never>? = nil
+    @State private var wakeSwallowDrag = false
 
     private var minimal: Bool { state.playerStyle == "极简" }
+    /// 沉浸照网页：播放页 6 秒没操作就藏控件。经典藏歌名/进度/控件/译，
+    /// 封面页这时才出沉浸歌词；极简只藏歌名/进度/译，播放键留着能按。
+    /// 播放列表开着不进沉浸。点空白唤醒，点歌词字跳转不唤醒。
+    private func scheduleImmersive() {
+        immersiveTask?.cancel()
+        immersiveTask = nil
+        guard !immersive, !showQueue else { return }
+        immersiveTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled, !showQueue else { return }
+            withAnimation(.timingCurve(0.32, 0.72, 0.24, 1, duration: 0.54)) {
+                immersive = true
+            }
+        }
+    }
+    private func wakeImmersive() {
+        guard immersive else { scheduleImmersive(); return }
+        withAnimation(.timingCurve(0.32, 0.72, 0.24, 1, duration: 0.54)) {
+            immersive = false
+        }
+        scheduleImmersive()
+    }
+    /// 有操作就重新计时；沉浸时普通操作先唤醒。
+    /// 极简沉浸的播放键例外：直接用，不唤醒（照网页）。
+    private func pokeImmersive() {
+        if immersive { wakeImmersive() } else { scheduleImmersive() }
+    }
+
     private var hasTranslation: Bool { player.lyrics.contains { !$0.translation.isEmpty } }
 
     var body: some View {
         GeometryReader { geo in
+            let landscape = geo.size.width > geo.size.height
             ZStack {
                 // 网页经典：专辑取色深色渐变底、白字；极简：深灰底 + 封面取色填充
                 (minimal ? Color(red: 0.08, green: 0.09, blue: 0.11)
@@ -1324,9 +2054,10 @@ struct PlayerView: View {
                     .ignoresSafeArea()
                 if let song = player.current, !song.cover.isEmpty {
                     // 背景只用小图虚化，不拿原图大图虚化（爆内存闪退）
-                    CoverImage(url: song.cover, size: 160, cornerRadius: 0)
+                    CoverImage(url: song.cover, size: 160, cornerRadius: 0, onDark: true)
                         .scaleEffect(3.4)
                         .blur(radius: 55)
+                        .drawingGroup()
                         .opacity(minimal ? 0.75 : 0.6)
                         .ignoresSafeArea()
                     LinearGradient(colors: [.black.opacity(0.12), .black.opacity(0.28),
@@ -1334,31 +2065,50 @@ struct PlayerView: View {
                                    startPoint: .top, endPoint: .bottom)
                         .ignoresSafeArea()
                 }
-                if minimal, !showLyrics, let song = player.current, !song.cover.isEmpty {
+                if minimal, !landscape, !showLyrics, let song = player.current, !song.cover.isEmpty {
                     // 极简清晰封面：贴边铺满宽，上下渐隐融进虚化背景，无硬边
-                    CoverImage(url: song.cover, size: geo.size.width, cornerRadius: 0)
+                    CoverImage(url: song.cover, size: geo.size.width, cornerRadius: 0, onDark: true)
                         .frame(width: geo.size.width, height: geo.size.width)
                         .mask {
+                            // 渐隐照网页多段曲线
                             LinearGradient(stops: [
                                 .init(color: .clear, location: 0),
-                                .init(color: .black.opacity(0.35), location: 0.10),
+                                .init(color: .black.opacity(0.10), location: 0.04),
+                                .init(color: .black.opacity(0.32), location: 0.09),
+                                .init(color: .black.opacity(0.62), location: 0.15),
+                                .init(color: .black.opacity(0.86), location: 0.20),
                                 .init(color: .black, location: 0.26),
                                 .init(color: .black, location: 0.58),
-                                .init(color: .black.opacity(0.55), location: 0.82),
+                                .init(color: .black.opacity(0.88), location: 0.70),
+                                .init(color: .black.opacity(0.62), location: 0.80),
+                                .init(color: .black.opacity(0.34), location: 0.89),
+                                .init(color: .black.opacity(0.12), location: 0.96),
                                 .init(color: .clear, location: 1),
                             ], startPoint: .top, endPoint: .bottom)
                         }
+                        // 封面顶照网页：安全区 + clamp(26, 屏高6.5%, 60)。
+                        // 全屏是整页全屏，封面不贴顶，上面留取色过渡区。
                         .position(x: geo.size.width / 2,
-                                  y: geo.safeAreaInsets.top + 56 + geo.size.width / 2)
+                                  y: geo.safeAreaInsets.top
+                                     + min(max(geo.size.height * 0.065, 26), 60)
+                                     + geo.size.width / 2)
                         .allowsHitTesting(false)
                 }
 
+                if landscape {
+                    landscapePlayer(geo)
+                } else {
                 VStack(spacing: 0) {
-                    // 顶栏只剩右上角“译”：无框、无底、无勾，关细开粗（照网页）
+                    // 顶行照网页恒高 44（上边距 10 + 安全区）：封面页不放
+                    // “译”，只留空高，封面位置才和网页对得上；歌词页右上角
+                    // 一个“译”字，无框，关细开粗。沉浸时整行淡出上退。
                     HStack {
                         Spacer()
-                        if hasTranslation {
-                            Button { player.showTranslation.toggle() } label: {
+                        if showLyrics, hasTranslation {
+                            Button {
+                                pokeImmersive()
+                                player.showTranslation.toggle()
+                            } label: {
                                 Text("译")
                                     .font(.system(size: 22,
                                                   weight: player.showTranslation ? .heavy : .light))
@@ -1373,104 +2123,249 @@ struct PlayerView: View {
                         }
                     }
                     .padding(.horizontal, 12)
+                    .frame(height: 44)
+                    .opacity(immersive ? 0 : 1)
+                    .offset(y: immersive ? -12 : 0)
+                    .allowsHitTesting(!immersive)
 
                     if showLyrics {
-                        LyricsView(minimal: minimal)
+                        LyricsView(minimal: minimal,
+                                   anchorY: lyricAnchorY(geo, landscape: false),
+                                   immersive: immersive,
+                                   onInteract: { pokeImmersive() },
+                                   onBlankTap: {
+                                       if immersive { wakeImmersive() }
+                                       else { pokeImmersive(); showLyrics = false }
+                                   })
                             .frame(maxHeight: .infinity)
-                            .contentShape(Rectangle())
-                            .onTapGesture { showLyrics = false }
+                            // 经典沉浸歌词往下延进藏起来的控件那截（照网页 -116）
+                            .padding(.bottom, immersive && !minimal ? -116 : 0)
                     } else if let song = player.current {
                         if minimal {
-                            // 给贴边封面留位，封面下当前句 + 下一句大字居左
+                            // 歌词位置照网页：封面顶 + 封面边长 + 14
+                            // + clamp(25, 屏高3.7%, 32)。VStack 顶已含
+                            // 安全区 + 10 + 44，封面顶是安全区 +
+                            // clamp(26, 屏高6.5%, 60)，这里补差。
                             Color.clear
-                                .frame(height: max(geo.size.width - 34, 220))
+                                .frame(height: min(max(geo.size.height * 0.065, 26), 60)
+                                       - 54 + geo.size.width + 14
+                                       + min(max(geo.size.height * 0.037, 25), 32))
                                 .contentShape(Rectangle())
-                                .onTapGesture { showLyrics = true }
-                            CoverLyrics(minimal: true)
+                                .onTapGesture {
+                                    if immersive { wakeImmersive() }
+                                    else { pokeImmersive(); showLyrics = true }
+                                }
+                            CoverLyrics(minimal: true, screenHeight: geo.size.height,
+                                        immersive: immersive,
+                                        onInteract: { pokeImmersive() },
+                                        onCoverTap: {
+                                            pokeImmersive(); showLyrics = true
+                                        })
+                            Color.clear
+                                .frame(maxHeight: .infinity)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    if immersive { wakeImmersive() }
+                                    else { pokeImmersive(); showLyrics = true }
+                                }
                         } else {
-                            Spacer(minLength: 8)
-                            let side = min(272, geo.size.width * 0.72)
-                            CoverImage(url: song.cover, size: side, cornerRadius: 20)
-                                .shadow(color: .black.opacity(0.35), radius: 22, y: 14)
-                                .onTapGesture { showLyrics = true }
-                            CoverLyrics(minimal: false)
-                                .padding(.top, 20)
-                            Spacer(minLength: 8)
+                            // 经典封面页平时只有封面，没有歌词。封面在
+                            // 封面区里居中、区底留 64（照网页）；沉浸后
+                            // 控件藏起来，封面缩到 min(228, 60vw) 贴上，
+                            // 下面才出沉浸歌词：当前句第二行、已播只留
+                            // 一行、后面七行越远越淡。封面后面不加遮罩。
+                            let side = immersive
+                                ? min(228, geo.size.width * 0.60)
+                                : min(272, geo.size.width * 0.72)
+                            VStack(spacing: 0) {
+                                CoverImage(url: song.cover, size: side,
+                                           cornerRadius: 20, onDark: true)
+                                if immersive {
+                                    ImmersiveLyrics(onInteract: { pokeImmersive() })
+                                        .padding(.top, 16)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity,
+                                   alignment: immersive ? .top : .center)
+                            .padding(.top, immersive ? 14 : 0)
+                            .padding(.bottom, immersive ? -116 : 64)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if immersive { wakeImmersive() }
+                                else { pokeImmersive(); showLyrics = true }
+                            }
                         }
                     } else {
                         Spacer()
                     }
 
                     if minimal {
-                        // 极简：歌名歌手左下，右下只有一个大播放键，进度条贴底
-                        HStack(alignment: .bottom, spacing: 12) {
-                            titleBlock(size: 19, sub: 15)
-                            Spacer()
-                            Button { player.toggle() } label: {
-                                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                                    .font(.system(size: 52, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 64, height: 64)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .padding(.leading, 22).padding(.trailing, 12)
-                        progressBar(height: 40, line: 4)
-                            .padding(.horizontal, 20)
-                    } else {
-                        // 经典：歌名歌手左下、进度条上方，控件无圆底白图标
-                        HStack(alignment: .bottom) {
-                            titleBlock(size: 17, sub: 13)
-                            Spacer()
-                            if player.loading {
-                                Text("加载中").font(.system(size: 13))
-                                    .foregroundStyle(.white.opacity(0.72))
-                            }
-                        }
-                        .padding(.horizontal, 22)
-                        progressBar(height: 50, line: 6)
-                            .padding(.horizontal, 20)
-                        HStack(spacing: 10) {
-                            if let song = player.current {
-                                Button { state.toggleFavorite(song) } label: {
-                                    Image(systemName: state.isFavorite(song) ? "heart.fill" : "heart")
-                                        .font(.system(size: 28, weight: .light))
+                        // 极简底部照网页绝对位置叠放：播放键盒 64x64、
+                        // 右 12、盒底离屏底小白条+22，图标 56；
+                        // 歌名左 22、歌手行底离屏底小白条+34；
+                        // 进度线左右 20、线底离屏底小白条+4。
+                        // 沉浸只藏歌名和进度，播放键原地留着能按。
+                        ZStack(alignment: .bottom) {
+                            progressBar(height: 40, line: 4, bottomPad: 2)
+                                .padding(.horizontal, 20)
+                                .opacity(immersive ? 0 : 1)
+                                .offset(y: immersive ? 14 : 0)
+                                .allowsHitTesting(!immersive)
+                            HStack(alignment: .bottom, spacing: 12) {
+                                titleBlock(size: 19, sub: 15,
+                                           titleLine: 23.75, subLine: 18, spacing: 3)
+                                    .padding(.bottom, 10)
+                                    .opacity(immersive ? 0 : 1)
+                                    .offset(y: immersive ? 10 : 0)
+                                Spacer()
+                                Button {
+                                    if !immersive { pokeImmersive() }
+                                    player.toggle()
+                                } label: {
+                                    PlayPauseIcon(isPlaying: player.isPlaying, size: 56)
                                         .foregroundStyle(.white)
-                                        .frame(width: 44, height: 58)
+                                        .frame(width: 64, height: 64)
                                         .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                             }
-                            Button { player.previous() } label: {
-                                Image(systemName: "backward.fill")
-                                    .font(.system(size: 34)).foregroundStyle(.white)
-                                    .frame(width: 58, height: 58).contentShape(Rectangle())
+                            .padding(.leading, 22).padding(.trailing, 12)
+                            .padding(.bottom, 20)
+                        }
+                        .frame(height: 84)
+                    } else {
+                        // 经典控件照网页逐项对齐：整排居中、间距 10；
+                        // 爱心盒 44x58 图标 30，上一首/下一首盒 58x58
+                        // 图标 35，播放盒 78x78 图标 43，队列盒 44x58
+                        // 图标 26，五盒同高居中对齐。进度区高 50、
+                        // 线高 6、线底离进度区底 10，左右 20；
+                        // 控件离进度区 4，整组离屏底 14 + 安全区。
+                        // 歌名左 22、歌手行底离屏底 136 + 安全区，
+                        // 叠在进度区上方，不占封面区的高度。
+                        ZStack(alignment: .bottomLeading) {
+                            VStack(spacing: 0) {
+                                progressBar(height: 50, line: 6)
+                                    .padding(.horizontal, 20)
+                                    .padding(.top, 2)
+                                HStack(spacing: 10) {
+                                    if let song = player.current {
+                                        Button {
+                                            pokeImmersive()
+                                            state.toggleFavorite(song)
+                                        } label: {
+                                            WebHeartIcon(on: state.isFavorite(song), size: 30)
+                                                .foregroundStyle(.white)
+                                                .frame(width: 44, height: 58)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(PressScaleStyle())
+                                        .accessibilityLabel(state.isFavorite(song) ? "取消收藏" : "收藏这首歌")
+                                    }
+                                    Button { pokeImmersive(); player.previous() } label: {
+                                        PrevNextIcon(next: false, size: 35).foregroundStyle(.white)
+                                            .frame(width: 58, height: 58).contentShape(Rectangle())
+                                    }
+                                    Button { pokeImmersive(); player.toggle() } label: {
+                                        PlayPauseIcon(isPlaying: player.isPlaying, size: 43)
+                                            .foregroundStyle(.white)
+                                            .frame(width: 78, height: 78).contentShape(Rectangle())
+                                    }
+                                    Button { pokeImmersive(); player.next() } label: {
+                                        PrevNextIcon(next: true, size: 35).foregroundStyle(.white)
+                                            .frame(width: 58, height: 58).contentShape(Rectangle())
+                                    }
+                                    Button { pokeImmersive(); showQueue = true } label: {
+                                        WebQueueIcon(size: 26)
+                                            .foregroundStyle(.white)
+                                            .frame(width: 44, height: 58).contentShape(Rectangle())
+                                    }
+                                    .accessibilityLabel("打开播放列表")
+                                }
+                                .buttonStyle(.plain)
+                                .frame(height: 78)
+                                .padding(.top, 4)
                             }
-                            Button { player.toggle() } label: {
-                                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                                    .font(.system(size: 43, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 78, height: 78).contentShape(Rectangle())
-                            }
-                            Button { player.next() } label: {
-                                Image(systemName: "forward.fill")
-                                    .font(.system(size: 34)).foregroundStyle(.white)
-                                    .frame(width: 58, height: 58).contentShape(Rectangle())
-                            }
-                            Button { showQueue = true } label: {
-                                Image(systemName: "list.bullet")
-                                    .font(.system(size: 24, weight: .regular))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 44, height: 58).contentShape(Rectangle())
+                            titleBlock(size: 17, sub: 13,
+                                       titleLine: 21.25, subLine: 16, spacing: 2)
+                                .padding(.leading, 22)
+                                .padding(.bottom, 122)
+                            if player.loading {
+                                HStack {
+                                    Spacer()
+                                    Text("加载中").font(.system(size: 13))
+                                        .foregroundStyle(.white.opacity(0.72))
+                                }
+                                .padding(.trailing, 22)
+                                .padding(.bottom, 122)
                             }
                         }
-                        .buttonStyle(.plain)
-                        .padding(.bottom, 6)
+                        .frame(height: 134)
+                        .opacity(immersive ? 0 : 1)
+                        .offset(y: immersive ? 14 : 0)
+                        .allowsHitTesting(!immersive)
                     }
                 }
+                .padding(.top, geo.safeAreaInsets.top + 10)
+                .padding(.bottom, minimal
+                         ? 2 + max(geo.safeAreaInsets.bottom, 18)
+                         : 14 + geo.safeAreaInsets.bottom)
+                }
+            }
+            .onChange(of: landscape) { isLand in
+                // 横屏封面和歌词同屏，不再分封面页/歌词页
+                if isLand { showLyrics = false }
             }
         }
+        .onAppear { scheduleImmersive() }
+        .onDisappear {
+            immersiveTask?.cancel()
+            immersiveTask = nil
+            immersive = false
+        }
+        .onChange(of: showQueue) { open in
+            // 播放列表开着不进沉浸；关掉重新计时
+            if open {
+                immersiveTask?.cancel()
+                immersiveTask = nil
+            } else {
+                scheduleImmersive()
+            }
+        }
+        // 全屏后没有 sheet 的下滑关闭，封面页自己下滑关闭（跟手，松手过 90 关闭）。
+        // 歌词页不挂这个手势，免得和歌词滚动打架；点空白回封面页再下滑。
+        .offset(y: dragDown)
+        .gesture(
+            DragGesture(minimumDistance: 24)
+                .onChanged { v in
+                    // 沉浸时第一次下滑只唤醒，这一下不关页（照网页）
+                    if immersive {
+                        wakeSwallowDrag = true
+                        wakeImmersive()
+                        dragDown = 0
+                        return
+                    }
+                    if !wakeSwallowDrag {
+                        scheduleImmersive()
+                        if v.translation.height > 0,
+                           abs(v.translation.height) > abs(v.translation.width) {
+                            dragDown = v.translation.height
+                        }
+                    }
+                }
+                .onEnded { v in
+                    if wakeSwallowDrag {
+                        wakeSwallowDrag = false
+                        dragDown = 0
+                    } else if v.translation.height > 90 {
+                        dismiss()
+                    } else {
+                        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                            dragDown = 0
+                        }
+                    }
+                },
+            including: showLyrics ? .none : .all
+        )
         .sheet(isPresented: $showQueue) {
             NavigationStack {
                 VStack(spacing: 0) {
@@ -1494,29 +2389,264 @@ struct PlayerView: View {
                 .navigationTitle("播放列表").navigationBarTitleDisplayMode(.inline)
             }
             .environmentObject(state).environmentObject(player)
+            .environmentObject(player.clock)
             .presentationDetents([.medium, .large])
         }
     }
 
+
+    /// 横屏照网页：左封面、右歌词同屏，歌名在右列左下，进度条贴底。
+    /// 经典：封面在左半屏正中，收藏/播放键在歌名行右边，进度条整行铺满贴底边。
+    /// 横屏不要播放列表键（照网页，竖屏保留）。
+    /// 极简：清晰封面贴左、上、下（方形高=屏高）往右渐隐，进度条只在右半屏，
+    /// 右下只有一个大播放键。
+    /// 当前句锚点照网页：屏高 46% 处，不在歌词区正中。
+    /// 换算成歌词区内的比例给 scrollTo 用。
+    private func lyricAnchorY(_ geo: GeometryProxy, landscape: Bool) -> CGFloat {
+        let h = geo.size.height
+        let top: CGFloat
+        let reserved: CGFloat
+        if landscape {
+            top = 6 + geo.safeAreaInsets.top
+            // 歌词区底：经典歌名行 38 + 行距 6 + 进度 46；
+            // 极简歌名行 38 + 行距 6 + 进度 40 + 底距 20。
+            // 经典歌词平时往下延 44、沉浸延 78，锚点仍按屏高 46% 算。
+            reserved = minimal ? 38 + 6 + 40 + 20
+                : (immersive ? 12 : 46)
+        } else {
+            top = geo.safeAreaInsets.top + 54
+            reserved = minimal ? 84 : (immersive ? 32 : 134 + 14)
+        }
+        let viewH = max(h - top - reserved - geo.safeAreaInsets.bottom, 1)
+        let y = (h * 0.46 - top) / viewH
+        return min(max(y, 0.1), 0.9)
+    }
+
     @ViewBuilder
-    private func titleBlock(size: CGFloat, sub: CGFloat) -> some View {
-        if let song = player.current {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(song.title)
-                    .font(.system(size: size, weight: .bold))
-                    .foregroundStyle(.white).lineLimit(1)
-                Text(song.artist)
-                    .font(.system(size: sub))
-                    .foregroundStyle(.white.opacity(0.72)).lineLimit(1)
+    private func landscapePlayer(_ geo: GeometryProxy) -> some View {
+        let w = geo.size.width
+        let h = geo.size.height
+        // 网页左右各留 56 给灵动岛；原生安全区已让开时 geo 就是安全区，
+        // 再留 22 就够，取两者里不重复计算的那份
+        let insetL = max(56, geo.safeAreaInsets.leading)
+        let insetR = max(56, geo.safeAreaInsets.trailing)
+        let leftW = max((w - insetL - insetR - 22) * 0.46, 0)
+        ZStack(alignment: .topLeading) {
+            if minimal, let song = player.current {
+                CoverImage(url: song.cover, size: h, cornerRadius: 0, onDark: true)
+                    .frame(width: h, height: h)
+                    .mask {
+                        LinearGradient(stops: [
+                            .init(color: .black, location: 0.52),
+                            .init(color: .black.opacity(0.90), location: 0.63),
+                            .init(color: .black.opacity(0.70), location: 0.73),
+                            .init(color: .black.opacity(0.44), location: 0.82),
+                            .init(color: .black.opacity(0.20), location: 0.90),
+                            .init(color: .black.opacity(0.06), location: 0.96),
+                            .init(color: .clear, location: 1),
+                        ], startPoint: .leading, endPoint: .trailing)
+                    }
+                    .allowsHitTesting(false)
+            }
+            VStack(spacing: 6) {
+                HStack(spacing: 22) {
+                    // 左列：经典封面居中；极简封面已贴左铺满，这里只占位
+                    Group {
+                        if minimal {
+                            Color.clear
+                        } else if let song = player.current {
+                            let side = min(300, w * 0.44, max(h - 132, 120))
+                            // 封面后面不加遮罩/阴影板；往下挪 23，
+                            // 中心落在左半屏上下正中（照网页）
+                            CoverImage(url: song.cover, size: side,
+                                       cornerRadius: 20, onDark: true)
+                                .offset(y: 23 - geo.safeAreaInsets.top / 2)
+                        } else {
+                            Color.clear
+                        }
+                    }
+                    .frame(width: leftW)
+                    .frame(maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if immersive { wakeImmersive() } else { pokeImmersive() }
+                    }
+
+                    VStack(spacing: 6) {
+                        LyricsView(minimal: minimal, landscape: true,
+                                       anchorY: lyricAnchorY(geo, landscape: true),
+                                       immersive: immersive,
+                                       onInteract: { pokeImmersive() },
+                                       onBlankTap: {
+                                           if immersive { wakeImmersive() }
+                                           else { pokeImmersive() }
+                                       })
+                            .frame(maxHeight: .infinity)
+                            // 经典横屏歌词平时延进歌名行 -44，
+                            // 沉浸延到离屏底约 12（-78），照网页
+                            .padding(.bottom, minimal ? 0 : (immersive ? -78 : -44))
+                        // 歌名行高 38：经典歌名 16/行高 20、歌手 13/行高 16，
+                        // 爱心盒 44x38 图标 30、播放盒 46x38 图标 34，
+                        // 间距 6、整组离右列右缘 20，三者中心同一条线。
+                        // 横屏不放播放列表键。极简歌名 18、播放键不在
+                        // 这一行，单独钉右下（见下面 overlay）。
+                        HStack(alignment: .center, spacing: 6) {
+                            titleBlock(size: minimal ? 18 : 16, sub: 13,
+                                       titleLine: minimal ? 22.5 : 20,
+                                       subLine: 16, spacing: 2)
+                                .opacity(immersive ? 0 : 1)
+                                .offset(y: immersive && minimal ? 10 : 0)
+                            Spacer()
+                            if player.loading, !immersive {
+                                Text("加载中").font(.system(size: 13))
+                                    .foregroundStyle(.white.opacity(0.72))
+                            }
+                            if !minimal {
+                                if let song = player.current {
+                                    Button {
+                                        pokeImmersive()
+                                        state.toggleFavorite(song)
+                                    } label: {
+                                        WebHeartIcon(on: state.isFavorite(song), size: 30)
+                                            .foregroundStyle(.white)
+                                            .frame(width: 44, height: 38)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(PressScaleStyle())
+                                    .accessibilityLabel(state.isFavorite(song) ? "取消收藏" : "收藏这首歌")
+                                }
+                                Button { pokeImmersive(); player.toggle() } label: {
+                                    PlayPauseIcon(isPlaying: player.isPlaying, size: 34)
+                                        .foregroundStyle(.white)
+                                        .frame(width: 46, height: 38)
+                                        .contentShape(Rectangle())
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .frame(height: 38)
+                        .padding(.leading, 18)
+                        .padding(.trailing, minimal ? 88 : 20)
+                        .opacity(!minimal && immersive ? 0 : 1)
+                        .allowsHitTesting(minimal || !immersive)
+                    }
+                }
+                .padding(.leading, insetL)
+                .padding(.trailing, insetR)
+
+                if minimal {
+                    // 进度条只在右半屏，左端收到屏幕中间，离底留一点
+                    HStack(spacing: 0) {
+                        Color.clear.frame(width: w / 2)
+                        progressBar(height: 40, line: 4, bottomPad: 2)
+                    }
+                    .padding(.trailing, 20)
+                    .padding(.bottom, 20)
+                    .opacity(immersive ? 0 : 1)
+                    .allowsHitTesting(!immersive)
+                } else {
+                    // 进度条整行铺满、贴屏幕底边
+                    progressBar(height: 46, line: 6, bottomPad: 0)
+                        .opacity(immersive ? 0 : 1)
+                        .allowsHitTesting(!immersive)
+                }
+            }
+            .padding(.top, 6 + geo.safeAreaInsets.top)
+
+            // 横屏歌词同屏，“译”在右上角（照网页），无框、关细开粗
+            if hasTranslation {
+                HStack {
+                    Spacer()
+                    Button {
+                        pokeImmersive()
+                        player.showTranslation.toggle()
+                    } label: {
+                        Text("译")
+                            .font(.system(size: 22,
+                                          weight: player.showTranslation ? .heavy : .light))
+                            .foregroundStyle(.white)
+                            .frame(width: minimal ? 56 : 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("歌词翻译")
+                }
+                // 经典译字盒 44、离屏右 42、离顶 8；极简盒 56、
+                // 离屏右 16、离顶 10，和右下播放键同列（照网页）
+                .padding(.top, minimal ? 10 : 8)
+                .padding(.trailing, minimal ? 16 : 42)
+                .opacity(immersive ? 0 : 1)
+                .allowsHitTesting(!immersive)
+            }
+
+            // 极简横屏播放键单独钉右下：盒 56x56、图标 48、
+            // 离屏右 16、盒底离屏底 34。沉浸时留着能按，不唤醒。
+            if minimal {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        Button {
+                            if !immersive { pokeImmersive() }
+                            player.toggle()
+                        } label: {
+                            PlayPauseIcon(isPlaying: player.isPlaying, size: 48)
+                                .foregroundStyle(.white)
+                                .frame(width: 56, height: 56)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.trailing, 16)
+                    .padding(.bottom, 34)
+                }
             }
         }
     }
 
-    /// 网页进度条：白色已播、半透明白未播，没有圆钮、没有时间字；拖动跳转
-    private func progressBar(height: CGFloat, line: CGFloat) -> some View {
+    @ViewBuilder
+    /// 歌名/歌手行高照网页写死，底边才和控件对得齐：
+    /// 经典竖屏 17/21.25 + 2 + 13/16，极简竖屏 19/23.75 + 3 + 15/18，
+    /// 经典横屏 16/20 + 2 + 13/16（整行 38），极简横屏 18/22.5 + 2 + 13/16。
+    private func titleBlock(size: CGFloat, sub: CGFloat,
+                            titleLine: CGFloat, subLine: CGFloat,
+                            spacing: CGFloat) -> some View {
+        if let song = player.current {
+            VStack(alignment: .leading, spacing: spacing) {
+                Text(song.title)
+                    .font(.system(size: size, weight: .bold))
+                    .foregroundStyle(.white).lineLimit(1)
+                    .frame(height: titleLine, alignment: .leading)
+                Text(song.artist)
+                    .font(.system(size: sub))
+                    .foregroundStyle(.white.opacity(0.72)).lineLimit(1)
+                    .frame(height: subLine, alignment: .leading)
+            }
+        }
+    }
+
+    /// 网页进度条：白色已播、半透明白未播，没有圆钮、没有时间字；拖动跳转。
+    /// 单独一个小视图只观察进度时钟，进度变只刷这一条，不刷整个播放页。
+    private func progressBar(height: CGFloat, line: CGFloat, bottomPad: CGFloat? = nil) -> some View {
+        ProgressBarView(height: height, line: line,
+                        bottomPad: bottomPad ?? (minimal ? 2 : 10)) {
+            pokeImmersive()
+            player.seek(to: $0)
+        }
+    }
+}
+
+struct ProgressBarView: View {
+    @EnvironmentObject var clock: PlaybackClock
+    let height: CGFloat
+    let line: CGFloat
+    let bottomPad: CGFloat
+    let onSeek: (Double) -> Void
+    @State private var scrubbing: Double? = nil
+    var body: some View {
         GeometryReader { g in
-            let upper = max(player.duration.isFinite ? player.duration : 0, 1)
-            let value = min(max(scrubbing ?? player.currentTime, 0), upper)
+            let upper = max(clock.duration.isFinite ? clock.duration : 0, 1)
+            let value = min(max(scrubbing ?? clock.time, 0), upper)
             let frac = CGFloat(value / upper)
             ZStack(alignment: .leading) {
                 Capsule().fill(.white.opacity(0.30))
@@ -1525,7 +2655,7 @@ struct PlayerView: View {
                     .frame(width: max(g.size.width * frac, line), height: line)
             }
             .frame(maxHeight: .infinity, alignment: .bottom)
-            .padding(.bottom, minimal ? 2 : 10)
+            .padding(.bottom, bottomPad)
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
@@ -1534,7 +2664,7 @@ struct PlayerView: View {
                         scrubbing = Double(f) * upper
                     }
                     .onEnded { _ in
-                        if let s = scrubbing { player.seek(to: s); scrubbing = nil }
+                        if let s = scrubbing { onSeek(s); scrubbing = nil }
                     }
             )
         }
@@ -1542,86 +2672,266 @@ struct PlayerView: View {
     }
 }
 
-/// 封面页歌词：常开，当前句 + 下一句，居左跟设置走（照网页极简大字 / 经典小字）
+/// 文字实际宽度布局：短句只占字那么宽，长句在给的宽度里折行。
+/// 沉浸时靠它分清点字（跳转）和点字旁空白（唤醒）。
+struct WrapWidthLayout: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews,
+                      cache: inout ()) -> CGSize {
+        guard let v = subviews.first else { return .zero }
+        return v.sizeThatFits(proposal)
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize,
+                       subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
+    }
+}
+
+/// 极简封面页歌词：平时就显示当前句 + 下一句（经典封面页平时
+/// 没有歌词，沉浸后才出，见 ImmersiveLyrics）。
+/// 字号 clamp(22, 屏高3.2%, 28)，长句小一号、再长再小一号，
+/// 句距 clamp(14, 屏高2.2%, 22)，下一句同大白 .48，
+/// 译文 .52em，左右 22。沉浸时点字跳转不唤醒，平时点歌词进歌词页。
 struct CoverLyrics: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
-    var minimal: Bool = false
+    @EnvironmentObject var clock: PlaybackClock
+    var minimal: Bool = true
+    var screenHeight: CGFloat = 852
+    var immersive: Bool = false
+    var onInteract: () -> Void = {}
+    var onCoverTap: () -> Void = {}
+    private func weightedLength(_ text: String) -> Double {
+        text.reduce(0) { $0 + ($1.isASCII ? 0.55 : 1) }
+    }
+    private func fontSize(for text: String, translation: String) -> CGFloat {
+        var n = weightedLength(text)
+        if player.showTranslation { n += weightedLength(translation) * 0.6 }
+        if n > 40 { return min(max(screenHeight * 0.022, 16), 20) }
+        if n > 26 { return min(max(screenHeight * 0.026, 19), 23) }
+        return min(max(screenHeight * 0.032, 22), 28)
+    }
     var body: some View {
-        let idx = player.lyrics.lastIndex { $0.time <= player.currentTime }
+        let idx = player.lyrics.lastIndex { $0.time <= clock.time }
         VStack(alignment: state.lyricLeft ? .leading : .center,
-               spacing: minimal ? 16 : 6) {
+               spacing: min(max(screenHeight * 0.022, 14), 22)) {
             if let idx {
-                Text(player.lyrics[idx].text)
-                    .font(.system(size: minimal ? 28 : 17,
-                                  weight: minimal ? .heavy : .bold))
-                    .foregroundStyle(.white).lineLimit(2)
-                    .multilineTextAlignment(state.lyricLeft ? .leading : .center)
-                if player.showTranslation && !player.lyrics[idx].translation.isEmpty {
-                    Text(player.lyrics[idx].translation)
-                        .font(.system(size: minimal ? 15 : 13, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.55)).lineLimit(1)
-                        .multilineTextAlignment(state.lyricLeft ? .leading : .center)
-                }
-                if idx + 1 < player.lyrics.count {
-                    Text(player.lyrics[idx + 1].text)
-                        .font(.system(size: minimal ? 28 : 15,
-                                      weight: minimal ? .heavy : .regular))
-                        .foregroundStyle(.white.opacity(minimal ? 0.48 : 0.62))
-                        .lineLimit(1)
-                        .multilineTextAlignment(state.lyricLeft ? .leading : .center)
+                let cur = player.lyrics[idx]
+                let hideNext = weightedLength(cur.text) > 42
+                    || (idx + 1 < player.lyrics.count
+                        && weightedLength(cur.text)
+                           + weightedLength(player.lyrics[idx + 1].text) > 72)
+                lineView(cur, active: true)
+                if !hideNext, idx + 1 < player.lyrics.count {
+                    lineView(player.lyrics[idx + 1], active: false)
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: state.lyricLeft ? .leading : .center)
         .padding(.horizontal, 22)
-        .frame(minHeight: minimal ? 96 : 52, alignment: .top)
+        .frame(minHeight: 96, alignment: .top)
+    }
+    @ViewBuilder
+    private func lineView(_ line: LyricLine, active: Bool) -> some View {
+        let size = fontSize(for: line.text, translation: line.translation)
+        WrapWidthLayout {
+            VStack(alignment: state.lyricLeft ? .leading : .center, spacing: 6) {
+                Text(line.text)
+                    .font(.system(size: size, weight: .heavy))
+                    .foregroundStyle(.white.opacity(active ? 1 : 0.48))
+                    .multilineTextAlignment(state.lyricLeft ? .leading : .center)
+                if player.showTranslation && !line.translation.isEmpty {
+                    Text(line.translation)
+                        .font(.system(size: size * 0.52, weight: .bold))
+                        .foregroundStyle(.white.opacity(active ? 0.55 : 0.40))
+                        .multilineTextAlignment(state.lyricLeft ? .leading : .center)
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if immersive {
+                    player.seek(to: line.time)
+                } else {
+                    onCoverTap()
+                }
+            }
+        }
     }
 }
 
+/// 经典沉浸歌词：封面下方九行，当前句在第二行，已播只留上面
+/// 一行，后面七行越远越淡（照网页）。平时不显示，沉浸才出。
+/// 行高至少 44、上下内距 7、左右 8，整块最宽 340 居中；
+/// 当前句 27 粗体白，邻句 21，远句 15，译文 .68em。
+/// 点字跳转不唤醒，点空白由外层唤醒。
+struct ImmersiveLyrics: View {
+    @EnvironmentObject var player: Player
+    @EnvironmentObject var clock: PlaybackClock
+    var onInteract: () -> Void = {}
+    var body: some View {
+        let idx = player.lyrics.lastIndex { $0.time <= clock.time } ?? 0
+        VStack(spacing: 0) {
+            ForEach(-1...7, id: \.self) { offset in
+                let k = idx + offset
+                if k >= 0, k < player.lyrics.count {
+                    lineView(player.lyrics[k], offset: offset)
+                } else {
+                    Color.clear.frame(height: 44)
+                }
+            }
+        }
+        .frame(maxWidth: 340)
+        .frame(maxWidth: .infinity)
+    }
+    @ViewBuilder
+    private func lineView(_ line: LyricLine, offset: Int) -> some View {
+        let dist = abs(offset)
+        let size: CGFloat = offset == 0 ? 27 : (dist == 1 ? 21 : 15)
+        let opacity: Double = offset == 0 ? 1
+            : dist == 1 ? 0.30
+            : dist == 2 ? 0.16
+            : dist == 3 ? 0.10
+            : dist == 4 ? 0.07
+            : dist == 5 ? 0.055
+            : dist == 6 ? 0.04 : 0.025
+        WrapWidthLayout {
+            VStack(alignment: .center, spacing: 1) {
+                Text(line.text)
+                    .font(.system(size: size, weight: offset == 0 ? .bold : .semibold))
+                    .foregroundStyle(.white.opacity(opacity))
+                    .multilineTextAlignment(.center)
+                if player.showTranslation && !line.translation.isEmpty {
+                    Text(line.translation)
+                        .font(.system(size: size * 0.68, weight: .semibold))
+                        .foregroundStyle(.white.opacity(opacity * 0.78))
+                        .multilineTextAlignment(.center)
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture { player.seek(to: line.time) }
+        }
+        .padding(.vertical, 7)
+        .padding(.horizontal, 8)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .center)
+    }
+}
+
+/// 歌词页照网页：行至少 62 高、上下内距 8，居左时左距 14；
+/// 当前句锚在屏高 46%（anchorY 换算），离当前句越远越淡
+/// （上方/下方淡出速度照网页），译文 .66em。
 struct LyricsView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
+    @EnvironmentObject var clock: PlaybackClock
     var minimal: Bool = false
+    var landscape: Bool = false
+    var anchorY: CGFloat = 0.5
+    var immersive: Bool = false
+    var onInteract: () -> Void = {}
+    var onBlankTap: () -> Void = {}
+    @State private var lastInteract = Date.distantPast
     var body: some View {
         if player.lyrics.isEmpty {
             VStack { Spacer(); Text("暂无歌词").foregroundStyle(.white.opacity(0.62)); Spacer() }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .onTapGesture { onBlankTap() }
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(alignment: state.lyricLeft ? .leading : .center, spacing: 18) {
-                        ForEach(player.lyrics) { line in
+                    LazyVStack(alignment: state.lyricLeft ? .leading : .center, spacing: 0) {
+                        Color.clear.frame(height: 320)
+                            .contentShape(Rectangle())
+                            .onTapGesture { onBlankTap() }
+                        ForEach(Array(player.lyrics.enumerated()), id: \.element.id) { i, line in
                             let active = line.id == currentLineId
-                            VStack(alignment: state.lyricLeft ? .leading : .center, spacing: 4) {
-                                Text(line.text)
-                                    .font(.system(size: active ? (minimal ? 30 : 29)
-                                                               : (minimal ? 23 : 21),
-                                                  weight: .bold))
-                                    .foregroundStyle(active ? .white : .white.opacity(0.52))
-                                    .multilineTextAlignment(state.lyricLeft ? .leading : .center)
-                                if player.showTranslation && !line.translation.isEmpty {
-                                    Text(line.translation)
-                                        .font(.system(size: active ? 19 : 14, weight: .semibold))
-                                        .foregroundStyle(.white.opacity(0.55))
+                            let size: CGFloat = landscape ? (active ? 26 : 19)
+                                : active ? (minimal ? 30 : 29)
+                                : (minimal ? 23 : 21)
+                            // 点字跳转，点字旁空白唤醒/回封面（照网页）：
+                            // 文字只占实际宽度，行其余地方是空白热区
+                            WrapWidthLayout {
+                                VStack(alignment: state.lyricLeft ? .leading : .center, spacing: 3) {
+                                    Text(line.text)
+                                        .font(.system(size: size,
+                                                      weight: minimal ? .heavy : .bold))
                                         .multilineTextAlignment(state.lyricLeft ? .leading : .center)
+                                    if player.showTranslation && !line.translation.isEmpty {
+                                        Text(line.translation)
+                                            .font(.system(size: size * 0.66, weight: .semibold))
+                                            .foregroundStyle(.white.opacity(0.75))
+                                            .multilineTextAlignment(state.lyricLeft ? .leading : .center)
+                                    }
+                                }
+                                .foregroundStyle(active ? .white : .white.opacity(0.52))
+                                .opacity(fade(index: i))
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    if !immersive { onInteract() }
+                                    player.seek(to: line.time)
                                 }
                             }
-                            .frame(maxWidth: .infinity,
+                            .padding(.vertical, 8)
+                            .padding(.leading, state.lyricLeft ? 14 : 10)
+                            .padding(.trailing, landscape ? 12 : 10)
+                            .frame(maxWidth: .infinity, minHeight: 62,
                                    alignment: state.lyricLeft ? .leading : .center)
+                            .background {
+                                Color.clear
+                                    .contentShape(Rectangle())
+                                    .onTapGesture { onBlankTap() }
+                            }
                             .id(line.id)
-                            .onTapGesture { player.seek(to: line.time) }
                         }
-                    }.padding(.horizontal, 28).padding(.vertical, 120)
+                        Color.clear.frame(height: 320)
+                            .contentShape(Rectangle())
+                            .onTapGesture { onBlankTap() }
+                    }
+                }
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 10)
+                        .onChanged { _ in
+                            // 滑动歌词算操作，重新计时（节流，别每帧建任务）
+                            guard !immersive,
+                                  Date().timeIntervalSince(lastInteract) > 1 else { return }
+                            lastInteract = Date()
+                            onInteract()
+                        }
+                )
+                .onAppear {
+                    if let id = currentLineId {
+                        proxy.scrollTo(id, anchor: UnitPoint(x: 0.5, y: anchorY))
+                    }
                 }
                 .onChange(of: currentLineId) { id in
                     if let id {
-                        withAnimation(.easeInOut(duration: 0.4)) { proxy.scrollTo(id, anchor: .center) }
+                        withAnimation(.easeInOut(duration: 0.4)) {
+                            proxy.scrollTo(id, anchor: UnitPoint(x: 0.5, y: anchorY))
+                        }
+                    }
+                }
+                .onChange(of: anchorY) { y in
+                    // 转屏后当前句重新落到 46% 锚点，不等下一句
+                    if let id = currentLineId {
+                        proxy.scrollTo(id, anchor: UnitPoint(x: 0.5, y: y))
                     }
                 }
             }
         }
     }
+    private var currentIndex: Int? {
+        player.lyrics.lastIndex { $0.time <= clock.time }
+    }
     private var currentLineId: Int? {
-        player.lyrics.last { $0.time <= player.currentTime }?.id
+        currentIndex.map { player.lyrics[$0].id }
+    }
+    /// 离当前句越远越淡，照网页：半程 = 屏高 35%，一行约 62，
+    /// 下方 pow(d,1.7)*0.97，上方 pow(d,1.2)。
+    private func fade(index: Int) -> Double {
+        guard let cur = currentIndex else { return 1 }
+        let lines = abs(index - cur)
+        if lines == 0 { return 1 }
+        let d = min(1.0, Double(lines) * 62.0 / 298.0)
+        let p = index > cur ? pow(d, 1.7) * 0.97 : pow(d, 1.2)
+        return max(0, 1 - p)
     }
 }

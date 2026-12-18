@@ -29,10 +29,160 @@ struct PlaylistInfo: Codable, Identifiable, Hashable {
     var liked: Bool
 }
 
+/// 主页缓存：每次拿到一版今日推荐 / 推荐歌单就存下来，
+/// 下次打开先摆缓存的，后台再刷新换新版，不会先空着再突然冒出来。
+/// 刷新失败或拿到空的，就留着缓存那版，不清空。
+enum HomeCache {
+    private static let recommendKey = "homeRecommendCacheV1"
+    private static let playlistsKey = "homeRecommendPlaylistsCacheV1"
+
+    static var recommend: [Song] {
+        guard let data = UserDefaults.standard.data(forKey: recommendKey),
+              let songs = try? JSONDecoder().decode([Song].self, from: data)
+        else { return [] }
+        var seen = Set<String>()
+        return songs.filter { !$0.title.isEmpty && seen.insert($0.key).inserted }
+    }
+
+    static var playlists: [PlaylistInfo] {
+        guard let data = UserDefaults.standard.data(forKey: playlistsKey),
+              let list = try? JSONDecoder().decode([PlaylistInfo].self, from: data)
+        else { return [] }
+        var seen = Set<Int64>()
+        return list.filter { !$0.name.isEmpty && seen.insert($0.id).inserted }
+    }
+
+    static func saveRecommend(_ songs: [Song]) {
+        var seen = Set<String>()
+        let clean = songs.filter { !$0.title.isEmpty && seen.insert($0.key).inserted }
+        guard !clean.isEmpty, let data = try? JSONEncoder().encode(clean) else { return }
+        UserDefaults.standard.set(data, forKey: recommendKey)
+    }
+
+    static func savePlaylists(_ list: [PlaylistInfo]) {
+        var seen = Set<Int64>()
+        let clean = list.filter { !$0.name.isEmpty && seen.insert($0.id).inserted }
+        guard !clean.isEmpty, let data = try? JSONEncoder().encode(clean) else { return }
+        UserDefaults.standard.set(data, forKey: playlistsKey)
+    }
+}
+
+/// 歌单缓存：打开过的歌单整单存本机（内存 + 磁盘），
+/// 再打开先直接摆缓存的歌和封面，不转圈、不重新拉整单；
+/// 缓存超过 15 分钟才在后台悄悄刷新，拿到新的才换，拿到空的留旧版。
+/// 以前每次点进歌单都重新拉近千首 + 封面逐行重加载，体验太差。
+struct CachedPlaylist: Codable {
+    var name: String
+    var cover: String
+    var songs: [Song]
+    var savedAt: Double
+}
+
+enum PlaylistCache {
+    private static var memory: [String: CachedPlaylist] = [:]
+    private static let lock = NSLock()
+    static let ttl: Double = 15 * 60
+
+    private static var dir: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let d = base.appendingPathComponent("PlaylistCache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }
+    private static func file(_ key: String) -> URL {
+        dir.appendingPathComponent(key.replacingOccurrences(of: "/", with: "_") + ".json")
+    }
+
+    static func memory(_ key: String) -> CachedPlaylist? {
+        lock.lock(); defer { lock.unlock() }
+        return memory[key]
+    }
+
+    /// 内存没有就读磁盘（后台读，不堵主线程），读到放进内存
+    static func load(_ key: String) async -> CachedPlaylist? {
+        if let hit = memory(key) { return hit }
+        let url = file(key)
+        let loaded = await Task.detached(priority: .userInitiated) { () -> CachedPlaylist? in
+            guard let data = try? Data(contentsOf: url),
+                  let c = try? JSONDecoder().decode(CachedPlaylist.self, from: data),
+                  !c.songs.isEmpty else { return nil }
+            return c
+        }.value
+        if let loaded {
+            lock.lock(); memory[key] = loaded; lock.unlock()
+        }
+        return loaded
+    }
+
+    static func isFresh(_ c: CachedPlaylist) -> Bool {
+        Date().timeIntervalSince1970 - c.savedAt < ttl
+    }
+
+    static func save(key: String, name: String, cover: String, songs: [Song]) {
+        guard !songs.isEmpty else { return }
+        let c = CachedPlaylist(name: name, cover: cover, songs: songs,
+                               savedAt: Date().timeIntervalSince1970)
+        lock.lock(); memory[key] = c; lock.unlock()
+        let url = file(key)
+        let dirURL = dir
+        Task.detached(priority: .utility) {
+            if let data = try? JSONEncoder().encode(c) {
+                try? data.write(to: url, options: .atomic)
+            }
+            // 最多留 40 个歌单缓存，多了删最久没更新的
+            let fm = FileManager.default
+            if let files = try? fm.contentsOfDirectory(
+                at: dirURL, includingPropertiesForKeys: [.contentModificationDateKey]),
+               files.count > 40 {
+                let sorted = files.sorted {
+                    let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?
+                        .contentModificationDate ?? .distantPast
+                    let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]))?
+                        .contentModificationDate ?? .distantPast
+                    return a < b
+                }
+                for f in sorted.prefix(files.count - 40) { try? fm.removeItem(at: f) }
+            }
+        }
+    }
+}
+
 struct LocalPlaylist: Codable, Identifiable, Hashable {
     var id: String
     var name: String
     var songs: [Song]
+}
+
+/// 自建歌单封面：新建时选的照片存本机文件，不进云端同步数据，
+/// 免得一张图把同步包撑大。按歌单 id 存，删歌单时一起删。
+enum PlaylistCoverStore {
+    private static var dir: URL {
+        let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("PlaylistCovers", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }
+    private static func file(_ id: String) -> URL {
+        dir.appendingPathComponent(id.replacingOccurrences(of: "/", with: "_") + ".jpg")
+    }
+    static func save(_ data: Data, for id: String) {
+        guard let img = UIImage(data: data) else { return }
+        let maxSide: CGFloat = 600
+        let scale = min(1, maxSide / max(img.size.width, img.size.height))
+        let size = CGSize(width: img.size.width * scale, height: img.size.height * scale)
+        let resized = UIGraphicsImageRenderer(size: size).image { _ in
+            img.draw(in: CGRect(origin: .zero, size: size))
+        }
+        guard let jpg = resized.jpegData(compressionQuality: 0.82) else { return }
+        try? jpg.write(to: file(id), options: .atomic)
+    }
+    static func image(for id: String) -> UIImage? {
+        guard let data = try? Data(contentsOf: file(id)) else { return nil }
+        return UIImage(data: data)
+    }
+    static func remove(for id: String) {
+        try? FileManager.default.removeItem(at: file(id))
+    }
 }
 
 struct ArtistInfo: Codable, Identifiable, Hashable {
@@ -177,12 +327,19 @@ enum API {
         let start = artists.isEmpty ? 0 : day % artists.count
         let rotated = Array(artists[start...]) + Array(artists[..<start])
         let likedKeys = Set(liked.map { $0.key })
-        var buckets: [[Song]] = []
-        for artist in rotated {
-            let hits = await search(artist, source: "netease").filter {
-                $0.artist.lowercased().contains(artist.lowercased()) && !likedKeys.contains($0.key)
+        // 6 个歌手一起搜，不一个一个排队等
+        let buckets: [[Song]] = await withTaskGroup(of: (Int, [Song]).self) { group in
+            for (i, artist) in rotated.enumerated() {
+                group.addTask {
+                    let hits = await search(artist, source: "netease").filter {
+                        $0.artist.lowercased().contains(artist.lowercased()) && !likedKeys.contains($0.key)
+                    }
+                    return (i, Array(hits.prefix(8)))
+                }
             }
-            buckets.append(Array(hits.prefix(8)))
+            var slots = Array(repeating: [Song](), count: rotated.count)
+            for await (i, hits) in group { slots[i] = hits }
+            return slots
         }
         var out: [Song] = []
         var seen = Set<String>()
@@ -323,6 +480,9 @@ final class DiskCache {
     private let defaultsKey: String
     // key -> [size, lastUsed]
     private var index: [String: [Double]] = [:]
+    private var knownKeys: Set<String> = []
+    private var totalCached: Int64 = 0
+    private var saveWork: DispatchWorkItem?
     // 封面行并发加载会同时读写 index，不加锁字典并发改会直接闪退
     private let lock = NSLock()
     private func locked<T>(_ body: () -> T) -> T {
@@ -340,6 +500,8 @@ final class DiskCache {
         }
         // 对账：文件没了的账删掉；记录不全（少于两项）的也删掉，免得 touch 越界闪退
         index = index.filter { $0.value.count >= 2 && FileManager.default.fileExists(atPath: fileURL(for: $0.key).path) }
+        knownKeys = Set(index.keys)
+        totalCached = index.values.reduce(0) { $0 + Int64($1.first ?? 0) }
     }
 
     private func fileURL(for key: String) -> URL {
@@ -357,8 +519,8 @@ final class DiskCache {
 
     /// 只看有没有，不改账（列表行渲染时用，渲染里不能改数据）
     func peekURL(for key: String) -> URL? {
-        let u = fileURL(for: key)
-        return FileManager.default.fileExists(atPath: u.path) ? u : nil
+        // 列表行每次渲染都问，查内存集合，不查文件系统
+        locked { knownKeys.contains(key) } ? fileURL(for: key) : nil
     }
 
     func fileSize(for key: String) -> Int64 {
@@ -368,7 +530,10 @@ final class DiskCache {
     func remove(_ key: String) {
         locked {
             try? FileManager.default.removeItem(at: fileURL(for: key))
-            index.removeValue(forKey: key)
+            if let old = index.removeValue(forKey: key) {
+                totalCached -= Int64(old.first ?? 0)
+            }
+            knownKeys.remove(key)
             saveLocked()
         }
     }
@@ -382,7 +547,9 @@ final class DiskCache {
         let u = fileURL(for: key)
         try? data.write(to: u, options: .atomic)
         locked {
+            totalCached += Int64(data.count) - Int64(index[key]?.first ?? 0)
             index[key] = [Double(data.count), Date().timeIntervalSince1970]
+            knownKeys.insert(key)
             saveLocked()
         }
     }
@@ -393,24 +560,30 @@ final class DiskCache {
         guard (try? FileManager.default.moveItem(at: src, to: u)) != nil else { return }
         let size = (try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? NSNumber)?.doubleValue ?? 0
         locked {
+            totalCached += Int64(size) - Int64(index[key]?.first ?? 0)
             index[key] = [size, Date().timeIntervalSince1970]
+            knownKeys.insert(key)
             saveLocked()
         }
     }
 
     private func touch(_ key: String) {
+        // 封面每行读一次都改账写盘是卡顿大头：一分钟内只记一次
         locked {
-            if var v = index[key] { v[1] = Date().timeIntervalSince1970; index[key] = v; saveLocked() }
+            guard var v = index[key] else { return }
+            let now = Date().timeIntervalSince1970
+            guard now - (v.last ?? 0) > 60 else { return }
+            v[1] = now; index[key] = v; saveLocked()
         }
     }
 
-    var totalBytes: Int64 { locked { index.values.reduce(0) { $0 + Int64($1.first ?? 0) } } }
+    var totalBytes: Int64 { locked { totalCached } }
     var count: Int { locked { index.count } }
 
     /// 超出上限：按最久没用删，keepKey（正在播）不删
     func prune(limitBytes: Int64, keepKey: String? = nil) {
         locked {
-            var total = index.values.reduce(0) { $0 + Int64($1.first ?? 0) }
+            var total = totalCached
             if total <= limitBytes { return }
             let sorted = index.sorted { ($0.value.last ?? 0) < ($1.value.last ?? 0) }
             for (key, v) in sorted {
@@ -419,7 +592,9 @@ final class DiskCache {
                 try? FileManager.default.removeItem(at: fileURL(for: key))
                 total -= Int64(v.first ?? 0)
                 index.removeValue(forKey: key)
+                knownKeys.remove(key)
             }
+            totalCached = total
             saveLocked()
         }
     }
@@ -428,14 +603,25 @@ final class DiskCache {
         locked {
             for key in index.keys { try? FileManager.default.removeItem(at: fileURL(for: key)) }
             index = [:]
+            knownKeys = []
+            totalCached = 0
             saveLocked()
         }
     }
 
     private func saveLocked() {
-        if let data = try? JSONEncoder().encode(index) {
-            UserDefaults.standard.set(data, forKey: defaultsKey)
+        // 索引别每存一张封面就整份编码写盘：攒 2 秒后台写一次。
+        // 进程被杀最多丢最近 2 秒的账，文件还在、账对不上会被对账清掉，不崩。
+        saveWork?.cancel()
+        let snapshot = index
+        let key = defaultsKey
+        let work = DispatchWorkItem {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                UserDefaults.standard.set(data, forKey: key)
+            }
         }
+        saveWork = work
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2, execute: work)
     }
 }
 
@@ -473,14 +659,29 @@ enum PlayMode: String, CaseIterable {
     case shuffle = "随机播放"
 }
 
+/// 播放进度单独一个发布源：进度每 0.5 秒变一次，
+/// 不能挂在 Player 上，不然所有观察 Player 的列表行每半秒全刷一遍。
+@MainActor
+final class PlaybackClock: ObservableObject {
+    @Published var time: Double = 0
+    @Published var duration: Double = 0
+}
+
 @MainActor
 final class Player: ObservableObject {
+    let clock = PlaybackClock()
     @Published var queue: [Song] = []
     @Published var index: Int = -1
     @Published var isPlaying = false
     @Published var loading = false
-    @Published var currentTime: Double = 0
-    @Published var duration: Double = 0
+    var currentTime: Double {
+        get { clock.time }
+        set { if abs(clock.time - newValue) > 0.01 { clock.time = newValue } }
+    }
+    var duration: Double {
+        get { clock.duration }
+        set { if abs(clock.duration - newValue) > 0.01 { clock.duration = newValue } }
+    }
     @Published var mode: PlayMode = .sequence
     @Published var lyrics: [LyricLine] = []
     @Published var showTranslation = true
@@ -830,15 +1031,16 @@ final class AppState: ObservableObject {
     @Published var avatar: String = ""
     @Published var syncedPlaylists: [PlaylistInfo] = []
     @Published var syncEnabled: [String: Bool] = [:]
-    @Published var localPlaylists: [LocalPlaylist] = []
-    @Published var favorites: [Song] = []
+    @Published var localPlaylists: [LocalPlaylist] = [] { didSet { rebuildFavoriteKeys() } }
+    @Published var favorites: [Song] = [] { didSet { rebuildFavoriteKeys() } }
+    private var favoriteKeys: Set<String> = []
     @Published var recent: [Song] = []
     @Published var searchHistory: [String] = []
     @Published var cacheGB: Double = 2          // 歌曲缓存上限默认 2G，1-5 或自定义
     @Published var cacheCustom: Bool = false
     // 默认预设（她 2026-12-18 定的）：没选过就按这些，选过记住选择
     @Published var songCoverOn: Bool = true     // 歌单内歌曲封面默认开
-    @Published var favTarget: String = "mof"    // 收藏默认进 Mof歌单（选择栏左边）
+    @Published var favTarget: String = "mof" { didSet { rebuildFavoriteKeys() } }    // 收藏默认进 Mof歌单（选择栏左边）
     @Published var homeMode: String = "推荐"     // 主页模式默认推荐
     @Published var homeStyle: String = "默认"    // 主页样式默认「默认」
     @Published var playerStyle: String = "经典"  // 播放器样式默认经典
@@ -849,6 +1051,7 @@ final class AppState: ObservableObject {
 
     init() {
         load()
+        rebuildFavoriteKeys()
         player.cacheLimitBytes = { [weak self] in
             Int64((self?.cacheGB ?? 2) * 1_000_000_000)
         }
@@ -865,11 +1068,15 @@ final class AppState: ObservableObject {
     var isSynced: Bool { !uid.isEmpty }
     var likedPlaylist: PlaylistInfo? { syncedPlaylists.first { $0.liked } }
 
+    private func rebuildFavoriteKeys() {
+        // isFavorite 每行渲染都问，查集合，不扫近千首的数组
+        favoriteKeys = favTarget == "mof"
+            ? Set((localPlaylists.first?.songs ?? []).map { $0.key })
+            : Set(favorites.map { $0.key })
+    }
+
     func isFavorite(_ song: Song) -> Bool {
-        if favTarget == "mof" {
-            return localPlaylists.first?.songs.contains { $0.key == song.key } ?? false
-        }
-        return favorites.contains { $0.key == song.key }
+        favoriteKeys.contains(song.key)
     }
 
     func toggleFavorite(_ song: Song) {
@@ -982,30 +1189,45 @@ final class AppState: ObservableObject {
 
     // MARK: 持久化
 
+    private static let saveQueue = DispatchQueue(label: "mof.state.save", qos: .utility)
+
     private func save() {
-        let d = UserDefaults.standard
-        d.set(uid, forKey: "uid")
-        d.set(nickname, forKey: "nickname")
-        d.set(avatar, forKey: "avatar")
-        d.set(cacheGB, forKey: "cacheGB")
-        d.set(cacheCustom, forKey: "cacheCustom")
-        d.set(songCoverOn, forKey: "songCoverOn")
-        d.set(favTarget, forKey: "favTarget")
-        d.set(homeMode, forKey: "homeMode")
-        d.set(homeStyle, forKey: "homeStyle")
-        d.set(playerStyle, forKey: "playerStyle")
-        d.set(landStyle, forKey: "landStyle")
-        d.set(lyricLeft, forKey: "lyricLeft")
-        d.set(autoDownload, forKey: "autoDownload")
-        d.set(searchHistory, forKey: "searchHistory")
-        func put<T: Encodable>(_ v: T, _ k: String) {
-            if let data = try? JSONEncoder().encode(v) { d.set(data, forKey: k) }
+        // 歌单近千首，每播一首就在主线程整份编码写盘会卡一下：
+        // 先抓快照，后台串行写，顺序不乱。
+        let uid = uid, nickname = nickname, avatar = avatar
+        let cacheGB = cacheGB, cacheCustom = cacheCustom
+        let songCoverOn = songCoverOn, favTarget = favTarget
+        let homeMode = homeMode, homeStyle = homeStyle
+        let playerStyle = playerStyle, landStyle = landStyle
+        let lyricLeft = lyricLeft, autoDownload = autoDownload
+        let searchHistory = searchHistory
+        let syncedPlaylists = syncedPlaylists, syncEnabled = syncEnabled
+        let localPlaylists = localPlaylists, favorites = favorites, recent = recent
+        Self.saveQueue.async {
+            let d = UserDefaults.standard
+            d.set(uid, forKey: "uid")
+            d.set(nickname, forKey: "nickname")
+            d.set(avatar, forKey: "avatar")
+            d.set(cacheGB, forKey: "cacheGB")
+            d.set(cacheCustom, forKey: "cacheCustom")
+            d.set(songCoverOn, forKey: "songCoverOn")
+            d.set(favTarget, forKey: "favTarget")
+            d.set(homeMode, forKey: "homeMode")
+            d.set(homeStyle, forKey: "homeStyle")
+            d.set(playerStyle, forKey: "playerStyle")
+            d.set(landStyle, forKey: "landStyle")
+            d.set(lyricLeft, forKey: "lyricLeft")
+            d.set(autoDownload, forKey: "autoDownload")
+            d.set(searchHistory, forKey: "searchHistory")
+            func put<T: Encodable>(_ v: T, _ k: String) {
+                if let data = try? JSONEncoder().encode(v) { d.set(data, forKey: k) }
+            }
+            put(syncedPlaylists, "syncedPlaylists")
+            put(syncEnabled, "syncEnabled")
+            put(localPlaylists, "localPlaylists")
+            put(favorites, "favorites")
+            put(recent, "recent")
         }
-        put(syncedPlaylists, "syncedPlaylists")
-        put(syncEnabled, "syncEnabled")
-        put(localPlaylists, "localPlaylists")
-        put(favorites, "favorites")
-        put(recent, "recent")
     }
 
     private func load() {
