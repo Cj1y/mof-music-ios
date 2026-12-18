@@ -524,7 +524,8 @@ struct WaterfallView: View {
                 Task { await API.prefetchPlayURLs(Array(songs.prefix(12))) }
                 prefetchCovers(start: 0, count: 160, cell: cell)
             }
-            .onChange(of: offset) { _, newValue in
+            // 单参数 onChange：两参数版是 iOS 17 API，部署目标 16 编不过
+            .onChange(of: offset) { newValue in
                 // 每滑过 4 行，提前备后面 160 首封面
                 let row = Int(newValue / cell)
                 if abs(row - lastPrefetchRow) >= 4 {

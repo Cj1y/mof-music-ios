@@ -477,7 +477,10 @@ struct ContentView: View {
         .systemTabAccessory {
             if state.player.current != nil {
                 MiniPlayer(showPlayer: $showPlayer, inAccessory: true)
+                    // 槽位内容不保证拿到外层环境，CoverImage 要 state，一并显式传
+                    .environmentObject(state)
                     .environmentObject(state.player)
+                    .environmentObject(state.player.clock)
             }
         }
     }
