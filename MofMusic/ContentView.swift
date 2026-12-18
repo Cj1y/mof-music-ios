@@ -2010,6 +2010,7 @@ struct PlayerView: View {
     @State private var showLyrics = false
     @State private var showQueue = false
     @State private var dragDown: CGFloat = 0
+    @State private var coverDragX: CGFloat = 0
     @State private var immersive = false
     @State private var immersiveTask: Task<Void, Never>? = nil
     @State private var wakeSwallowDrag = false
@@ -2091,7 +2092,7 @@ struct PlayerView: View {
                         }
                         // 封面顶照网页：安全区 + clamp(26, 屏高6.5%, 60)。
                         // 全屏是整页全屏，封面不贴顶，上面留取色过渡区。
-                        .position(x: geo.size.width / 2,
+                        .position(x: geo.size.width / 2 + coverDragX,
                                   y: geo.safeAreaInsets.top
                                      + min(max(geo.size.height * 0.065, 26), 60)
                                      + geo.size.width / 2)
@@ -2184,6 +2185,7 @@ struct PlayerView: View {
                             VStack(spacing: 0) {
                                 CoverImage(url: song.cover, size: side,
                                            cornerRadius: 20, onDark: true)
+                                    .offset(x: coverDragX)
                                 if immersive {
                                     ImmersiveLyrics(onInteract: { pokeImmersive() })
                                         .padding(.top, 16)
@@ -2336,35 +2338,62 @@ struct PlayerView: View {
             }
         }
         // 全屏后没有 sheet 的下滑关闭，封面页自己下滑关闭（跟手，松手过 90 关闭）。
-        // 歌词页不挂这个手势，免得和歌词滚动打架；点空白回封面页再下滑。
+        // 封面左右滑切歌照网页：左滑下一首、右滑上一首，封面跟手打六折
+        // 最多 ±84，松手过 46 切歌弹回；上滑过 56 呼出播放列表，页面不动。
+        // 歌词页不挂这个手势，免得和歌词滚动打架；点空白回封面页再滑。
+        // 沉浸时第一次滑只唤醒，这一下不切歌、不开列表、不关页（照网页）。
         .offset(y: dragDown)
         .gesture(
             DragGesture(minimumDistance: 24)
                 .onChanged { v in
-                    // 沉浸时第一次下滑只唤醒，这一下不关页（照网页）
                     if immersive {
                         wakeSwallowDrag = true
                         wakeImmersive()
                         dragDown = 0
+                        coverDragX = 0
                         return
                     }
                     if !wakeSwallowDrag {
                         scheduleImmersive()
-                        if v.translation.height > 0,
-                           abs(v.translation.height) > abs(v.translation.width) {
-                            dragDown = v.translation.height
+                        let dx = v.translation.width
+                        let dy = v.translation.height
+                        if abs(dx) > abs(dy) * 1.15 {
+                            // 横向：只动封面，整页不动
+                            coverDragX = min(max(dx * 0.6, -84), 84)
+                            dragDown = 0
+                        } else {
+                            coverDragX = 0
+                            // 纵向：下滑跟手收起；上滑页面不动，松手开列表
+                            dragDown = dy > 0 ? dy : 0
                         }
                     }
                 }
                 .onEnded { v in
+                    let dx = v.translation.width
+                    let dy = v.translation.height
                     if wakeSwallowDrag {
                         wakeSwallowDrag = false
                         dragDown = 0
-                    } else if v.translation.height > 90 {
+                        coverDragX = 0
+                    } else if abs(dx) >= 46, abs(dx) > abs(dy) {
+                        // 左滑下一首、右滑上一首（上一首不看播了几秒）
+                        pokeImmersive()
+                        if dx < 0 { player.next() } else { player.previous(force: true) }
+                        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                            coverDragX = 0
+                            dragDown = 0
+                        }
+                    } else if dy <= -56, abs(dy) > abs(dx) {
+                        pokeImmersive()
+                        coverDragX = 0
+                        dragDown = 0
+                        showQueue = true
+                    } else if dy > 90, abs(dy) > abs(dx) {
                         dismiss()
                     } else {
                         withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
                             dragDown = 0
+                            coverDragX = 0
                         }
                     }
                 },
@@ -2439,6 +2468,7 @@ struct PlayerView: View {
             if minimal, let song = player.current {
                 CoverImage(url: song.cover, size: h, cornerRadius: 0, onDark: true)
                     .frame(width: h, height: h)
+                    .offset(x: coverDragX)
                     .mask {
                         LinearGradient(stops: [
                             .init(color: .black, location: 0.52),
@@ -2464,7 +2494,7 @@ struct PlayerView: View {
                             // 中心落在左半屏上下正中（照网页）
                             CoverImage(url: song.cover, size: side,
                                        cornerRadius: 20, onDark: true)
-                                .offset(y: 23 - geo.safeAreaInsets.top / 2)
+                                .offset(x: coverDragX, y: 23 - geo.safeAreaInsets.top / 2)
                         } else {
                             Color.clear
                         }
@@ -2786,6 +2816,15 @@ struct ImmersiveLyrics: View {
         }
         .frame(maxWidth: 340)
         .frame(maxWidth: .infinity)
+        // 下面几行慢慢淡没，不在底边被切断
+        .mask {
+            LinearGradient(stops: [
+                .init(color: .black, location: 0),
+                .init(color: .black, location: 0.78),
+                .init(color: .black.opacity(0.45), location: 0.92),
+                .init(color: .clear, location: 1),
+            ], startPoint: .top, endPoint: .bottom)
+        }
     }
     @ViewBuilder
     private func lineView(_ line: LyricLine, offset: Int) -> some View {
@@ -2901,6 +2940,21 @@ struct LyricsView: View {
                             .onTapGesture { onBlankTap() }
                     }
                 }
+                .scrollIndicators(.hidden)
+                // 上下慢慢消失，不被边切断：整块歌词上下各留约两成
+                // 渐隐带，字滚到边上一点点淡没，没有硬线（照她说的）
+                .mask {
+                    LinearGradient(stops: [
+                        .init(color: .clear, location: 0),
+                        .init(color: .black.opacity(0.35), location: 0.06),
+                        .init(color: .black.opacity(0.75), location: 0.12),
+                        .init(color: .black, location: 0.20),
+                        .init(color: .black, location: 0.80),
+                        .init(color: .black.opacity(0.75), location: 0.88),
+                        .init(color: .black.opacity(0.35), location: 0.94),
+                        .init(color: .clear, location: 1),
+                    ], startPoint: .top, endPoint: .bottom)
+                }
                 .coordinateSpace(name: "lyricScroll")
                 .background {
                     GeometryReader { g in
@@ -2959,9 +3013,10 @@ struct LyricsView: View {
 }
 
 
-/// 歌词虚化：按行中心离锚点（屏高 46%）的距离变淡，
+/// 歌词虚化：按行中心离锚点（屏高 46%）的距离慢慢变淡、慢慢糊，
 /// 淡出距离 = 屏高 35%，下方 pow(d,1.7)*0.97、上方 pow(d,1.2)，
-/// 和网页 updateLyricFade 一样。只改 opacity，不用 blur。
+/// 和网页 updateLyricFade 一样；原生再加一层 blur，字是糊着消失的，
+/// 不是被遮罩切掉的（网页怕 Safari 漏色边才只变淡，原生没这问题）。
 /// iOS 17+ 用 visualEffect 跟滚动位置走，不刷状态、不卡列表；
 /// 旧系统退回按行距淡。
 struct LyricFadeModifier: ViewModifier {
@@ -2977,10 +3032,11 @@ struct LyricFadeModifier: ViewModifier {
                 let half = max(screenHeight * 0.35, 1)
                 let d = min(1.0, Double(abs(center - anchor) / half))
                 let p = center > anchor ? pow(d, 1.7) * 0.97 : pow(d, 1.2)
-                return effect.opacity(max(0, 1 - p))
+                return effect.opacity(max(0, 1 - p)).blur(radius: CGFloat(pow(p, 1.5) * 6))
             }
         } else {
             content.opacity(fallbackOpacity)
+                .blur(radius: CGFloat(pow(max(0, 1 - fallbackOpacity), 1.5) * 6))
         }
     }
 }

@@ -926,9 +926,11 @@ final class Player: ObservableObject {
         startCurrent()
     }
 
-    func previous() {
+    func previous(force: Bool = false) {
         guard !queue.isEmpty else { return }
-        if currentTime > 3 {
+        // force：封面右滑切上一首，不管这首播了几秒都真切；
+        // 按钮照旧，播过 3 秒先回到这首开头
+        if !force, currentTime > 3 {
             seek(to: 0)
             return
         }
