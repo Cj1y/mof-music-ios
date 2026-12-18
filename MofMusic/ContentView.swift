@@ -617,7 +617,7 @@ struct HomeView: View {
     var body: some View {
         NavigationStack {
             if state.homeStyle == "瀑布" {
-                WaterfallView(songs: waterfallSongs, showPlayer: $showPlayer)
+                WaterfallView(showPlayer: $showPlayer, songs: waterfallSongs)
                     .toolbar(.hidden, for: .navigationBar)
                     .task { await load() }
             } else {

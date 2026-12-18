@@ -192,6 +192,11 @@ struct ArtistPageView: View {
 
     private func load() async {
         let key = "artist-\(artist.id)"
+        if albums.isEmpty,
+           let data = UserDefaults.standard.data(forKey: "artist-albums-\(artist.id)"),
+           let cachedAlbums = try? JSONDecoder().decode([AlbumInfo].self, from: data) {
+            albums = cachedAlbums
+        }
         if songs.isEmpty, let cached = await PlaylistCache.load(key) {
             songs = cached.songs
             if cover.isEmpty { cover = cached.cover }
@@ -205,7 +210,12 @@ struct ArtistPageView: View {
                                cover: fresh.cover.isEmpty ? cover : fresh.cover,
                                songs: fresh.songs)
         }
-        if !fresh.albums.isEmpty { albums = fresh.albums }
+        if !fresh.albums.isEmpty {
+            albums = fresh.albums
+            if let data = try? JSONEncoder().encode(fresh.albums) {
+                UserDefaults.standard.set(data, forKey: "artist-albums-\(artist.id)")
+            }
+        }
         loaded = true
     }
 }
@@ -467,10 +477,12 @@ struct WaterfallView: View {
                         .foregroundStyle(.white.opacity(0.7))
                 } else {
                     // 墙上下各多出 14% 屏高，倾斜后不露边
-                    HStack(alignment: .top, spacing: 0) {
-                        ForEach(0..<4, id: \.self) { col in
-                            column(col, cell: cell, rows: rows, height: h)
-                                .frame(width: cell)
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { _ in
+                        HStack(alignment: .top, spacing: 0) {
+                            ForEach(0..<4, id: \.self) { col in
+                                column(col, cell: cell, rows: rows, height: h)
+                                    .frame(width: cell)
+                            }
                         }
                     }
                     .frame(width: w, height: h + h * 0.28)
@@ -608,6 +620,8 @@ struct SpacePlayerView: View {
     @State private var lastTapAt = Date.distantPast
     @State private var singleTapTask: Task<Void, Never>?
     @State private var inertiaTask: Task<Void, Never>?
+    @State private var angleStart: Double = 0
+    @State private var dragging = false
 
     private var dark: Bool { scheme == .dark }
     private var bg: Color {
@@ -661,13 +675,15 @@ struct SpacePlayerView: View {
                     .onChanged { v in
                         guard coversShown else { return }
                         inertiaTask?.cancel()
+                        if !dragging { dragging = true; angleStart = angle }
                         // 滑动方向反向、封面跟手指走，歌词倾斜一起
-                        angle = -(Double(v.translation.width) * 0.22
+                        angle = angleStart - (Double(v.translation.width) * 0.22
                                   + Double(v.translation.height) * 0.13)
                         tiltY = min(max(-Double(v.translation.width) / 9, -38), 38)
                         tiltX = min(max(Double(v.translation.height) / 11, -28), 28)
                     }
                     .onEnded { v in
+                        dragging = false
                         let dx = v.translation.width
                         let dy = v.translation.height
                         if !coversShown {
@@ -862,6 +878,7 @@ struct MontagePlayerView: View {
             .gesture(
                 DragGesture(minimumDistance: 24)
                     .onEnded { v in
+                        dragging = false
                         let dx = v.translation.width
                         let dy = v.translation.height
                         if abs(dx) >= 46, abs(dx) > abs(dy) {
@@ -1084,13 +1101,32 @@ extension AppState {
         for (name, items) in sections {
             var found: [Song] = []
             var missing: [String] = []
-            for (i, item) in items.enumerated() {
-                progress("正在导入 \(name)：\(i + 1)/\(items.count)")
-                if let song = await resolveImport(title: item.0, artist: item.1) {
-                    if !found.contains(where: { $0.key == song.key }) { found.append(song) }
-                } else {
-                    missing.append(item.1.isEmpty ? item.0 : "\(item.0) - \(item.1)")
+            // 6 首一起认，近千首的单子不用一首一首等
+            var done = 0
+            var idx = 0
+            while idx < items.count {
+                let chunk = Array(items[idx..<min(idx + 6, items.count)])
+                let results = await withTaskGroup(of: (Int, Song?).self) { group in
+                    for (j, item) in chunk.enumerated() {
+                        group.addTask {
+                            (j, await self.resolveImport(title: item.0, artist: item.1))
+                        }
+                    }
+                    var slots = Array<Song?>(repeating: nil, count: chunk.count)
+                    for await (j, song) in group { slots[j] = song }
+                    return slots
                 }
+                for (j, song) in results.enumerated() {
+                    let item = chunk[j]
+                    if let song {
+                        if !found.contains(where: { $0.key == song.key }) { found.append(song) }
+                    } else {
+                        missing.append(item.1.isEmpty ? item.0 : "\(item.0) - \(item.1)")
+                    }
+                }
+                done += chunk.count
+                progress("正在导入 \(name)：\(done)/\(items.count)")
+                idx += 6
             }
             if !found.isEmpty {
                 localPlaylists.append(LocalPlaylist(id: UUID().uuidString,
