@@ -65,6 +65,7 @@ struct CoverImage: View {
 }
 
 struct SongRow: View {
+    @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
     let song: Song
     var number: Int? = nil
@@ -74,7 +75,7 @@ struct SongRow: View {
                 Text("\(number).").font(.system(size: 15, weight: .heavy))
                     .frame(width: 30, alignment: .leading)
                     .foregroundStyle(player.current?.key == song.key ? Color.accentColor : .primary)
-            } else { CoverImage(url: song.cover) }
+            } else if state.songCoverOn { CoverImage(url: song.cover) }
             VStack(alignment: .leading, spacing: 3) {
                 Text(song.title).lineLimit(1)
                     .foregroundStyle(player.current?.key == song.key ? Color.accentColor : .primary)
@@ -137,27 +138,29 @@ struct HomeView: View {
     @EnvironmentObject var player: Player
     @Binding var showPlayer: Bool
     @State private var recommend: [Song] = []
+    @State private var playlists: [PlaylistInfo] = []
     @State private var likedSongs: [Song] = []
-    @State private var mode = "推荐"
     var body: some View {
         NavigationStack {
             List {
-                Picker("", selection: $mode) {
+                Picker("", selection: $state.homeMode) {
                     Text("推荐").tag("推荐")
                     Text("我喜欢的音乐").tag("我喜欢的音乐")
+                    Text("Mof歌单").tag("Mof歌单")
                 }.pickerStyle(.segmented).listRowSeparator(.hidden)
-                if mode == "我喜欢的音乐" && !state.isSynced {
+                .onChange(of: state.homeMode) { _ in state.persist() }
+                if state.homeMode == "我喜欢的音乐" && !state.isSynced {
                     VStack(spacing: 12) {
                         Text("尚未同步“我喜欢的音乐”")
                         Text("去「我的」同步后显示").font(.caption).foregroundStyle(.secondary)
                     }.frame(maxWidth: .infinity).listRowSeparator(.hidden)
                 } else {
-                    let songs = mode == "推荐" ? recommend : likedSongs
+                    let songs = homeSongs
                     if !songs.isEmpty {
                         Button {
                             player.play(songs: songs, startAt: 0); showPlayer = true
                         } label: {
-                            Label(mode == "推荐" ? "播放今日推荐" : "播放我喜欢的音乐", systemImage: "play.fill").bold()
+                            Label(playLabel, systemImage: "play.fill").bold()
                         }.listRowSeparator(.hidden)
                     }
                     ForEach(Array(songs.enumerated()), id: \.element.key) { i, song in
@@ -165,18 +168,56 @@ struct HomeView: View {
                             player.play(songs: songs, startAt: i); showPlayer = true
                         }
                     }
+                    if state.homeMode == "推荐" && !playlists.isEmpty {
+                        Section("推荐歌单") {
+                            ForEach(playlists) { pl in
+                                NavigationLink {
+                                    RemotePlaylistView(playlist: pl, showPlayer: $showPlayer)
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        CoverImage(url: pl.cover)
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(pl.name).lineLimit(1)
+                                            Text("\(pl.count) 首").font(.caption).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             .listStyle(.plain).navigationTitle("Mof Music")
             .task { await load() }
             .refreshable { await load() }
+            .onChange(of: state.uid) { _ in Task { await load() } }
+        }
+    }
+    private var homeSongs: [Song] {
+        switch state.homeMode {
+        case "我喜欢的音乐": return likedSongs
+        case "Mof歌单": return state.localPlaylists.first?.songs ?? []
+        default: return recommend
+        }
+    }
+    private var playLabel: String {
+        switch state.homeMode {
+        case "我喜欢的音乐": return "播放我喜欢的音乐"
+        case "Mof歌单": return "播放 Mof歌单"
+        default: return "播放今日推荐"
         }
     }
     private func load() async {
-        recommend = await API.recommendSongs()
+        // 没同步也有推荐歌曲和歌单；同步了按喜欢的风格推荐
         if let liked = state.likedPlaylist {
             likedSongs = await API.playlistSongs(id: liked.id).songs
         }
+        if state.isSynced && !likedSongs.isEmpty {
+            recommend = await API.styleRecommend(liked: likedSongs)
+        } else {
+            recommend = await API.recommendSongs()
+        }
+        playlists = await API.recommendPlaylists()
     }
 }
 
@@ -455,6 +496,49 @@ struct MineView: View {
                     .contentShape(Rectangle())
                     .onTapGesture { showSync = true }
                 }
+                Section("常用") {
+                    Toggle("歌单内歌曲封面", isOn: $state.songCoverOn)
+                        .onChange(of: state.songCoverOn) { _ in state.persist() }
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("收藏功能")
+                        Picker("收藏功能", selection: $state.favTarget) {
+                            Text("Mof歌单").tag("mof")
+                            Text("我喜欢的音乐").tag("liked")
+                        }.pickerStyle(.segmented)
+                        .onChange(of: state.favTarget) { _ in state.persist() }
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("首页模式")
+                        Picker("首页模式", selection: $state.homeMode) {
+                            Text("推荐").tag("推荐")
+                            Text("我喜欢的音乐").tag("我喜欢的音乐")
+                            Text("Mof歌单").tag("Mof歌单")
+                        }.pickerStyle(.segmented)
+                        .onChange(of: state.homeMode) { _ in state.persist() }
+                    }
+                    HStack {
+                        Text("首页样式")
+                        Spacer()
+                        Text(state.homeStyle).foregroundStyle(.secondary)
+                    }
+                }
+                Section("播放页和歌词") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("播放器样式")
+                        Picker("播放器样式", selection: $state.playerStyle) {
+                            Text("极简").tag("极简")
+                            Text("经典").tag("经典")
+                        }.pickerStyle(.segmented)
+                        .onChange(of: state.playerStyle) { _ in state.persist() }
+                    }
+                    HStack {
+                        Text("横屏播放样式")
+                        Spacer()
+                        Text(state.landStyle).foregroundStyle(.secondary)
+                    }
+                    Toggle("歌词居左", isOn: $state.lyricLeft)
+                        .onChange(of: state.lyricLeft) { _ in state.persist() }
+                }
                 Section("歌曲缓存") {
                     Picker("歌曲缓存上限", selection: Binding(
                         get: { state.cacheCustom ? -1 : state.cacheGB },
@@ -622,9 +706,14 @@ struct PlayerView: View {
                     LyricsView().frame(maxHeight: .infinity)
                         .onTapGesture { showLyrics = false }
                 } else if let song = player.current {
-                    CoverImage(url: song.cover, size: 300)
+                    // 经典：封面卡片；极简：封面贴边放大。默认经典
+                    CoverImage(url: song.cover,
+                               size: state.playerStyle == "极简"
+                                   ? min(UIScreen.main.bounds.width, 420) : 300)
                         .shadow(color: .black.opacity(0.25), radius: 24, y: 12)
                         .onTapGesture { showLyrics = true }
+                    // 封面页歌词常开（无开关）：当前句 + 下一句
+                    CoverLyrics()
                     Spacer()
                 }
                 if let song = player.current {
@@ -692,7 +781,31 @@ struct PlayerView: View {
     }
 }
 
+/// 封面页歌词：常开，当前句 + 下一句，居左跟设置走
+struct CoverLyrics: View {
+    @EnvironmentObject var state: AppState
+    @EnvironmentObject var player: Player
+    var body: some View {
+        let idx = player.lyrics.lastIndex { $0.time <= player.currentTime }
+        VStack(alignment: state.lyricLeft ? .leading : .center, spacing: 6) {
+            if let idx {
+                Text(player.lyrics[idx].text).font(.headline).lineLimit(2)
+                    .multilineTextAlignment(state.lyricLeft ? .leading : .center)
+                if idx + 1 < player.lyrics.count {
+                    Text(player.lyrics[idx + 1].text).font(.subheadline)
+                        .foregroundStyle(.secondary).lineLimit(1)
+                        .multilineTextAlignment(state.lyricLeft ? .leading : .center)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: state.lyricLeft ? .leading : .center)
+        .padding(.horizontal, 24)
+        .frame(minHeight: 52, alignment: .top)
+    }
+}
+
 struct LyricsView: View {
+    @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
     var body: some View {
         if player.lyrics.isEmpty {
@@ -700,19 +813,21 @@ struct LyricsView: View {
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(spacing: 18) {
+                    VStack(alignment: state.lyricLeft ? .leading : .center, spacing: 18) {
                         ForEach(player.lyrics) { line in
                             let active = line.id == currentLineId
-                            VStack(spacing: 4) {
+                            VStack(alignment: state.lyricLeft ? .leading : .center, spacing: 4) {
                                 Text(line.text)
                                     .font(active ? .title3.bold() : .body)
                                     .foregroundStyle(active ? .primary : .secondary)
-                                    .multilineTextAlignment(.center)
+                                    .multilineTextAlignment(state.lyricLeft ? .leading : .center)
                                 if player.showTranslation && !line.translation.isEmpty {
                                     Text(line.translation).font(.caption).foregroundStyle(.secondary)
-                                        .multilineTextAlignment(.center)
+                                        .multilineTextAlignment(state.lyricLeft ? .leading : .center)
                                 }
                             }
+                            .frame(maxWidth: .infinity,
+                                   alignment: state.lyricLeft ? .leading : .center)
                             .id(line.id)
                             .onTapGesture { player.seek(to: line.time) }
                         }

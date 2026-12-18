@@ -149,6 +149,51 @@ enum API {
         return parseSongs(d?["songs"], source: "netease")
     }
 
+    /// 同步后按喜欢的风格推荐：我喜欢里常听的歌手，每天换一批，
+    /// 找这些歌手的歌，排除已喜欢的。拿不够就用普通推荐补。
+    static func styleRecommend(liked: [Song]) async -> [Song] {
+        var freq: [String: Int] = [:]
+        for s in liked {
+            for part in s.artist.split(separator: "/") {
+                let name = part.trimmingCharacters(in: .whitespaces)
+                if !name.isEmpty { freq[name, default: 0] += 1 }
+            }
+        }
+        let artists = freq.sorted { $0.value > $1.value }.prefix(6).map { $0.key }
+        guard !artists.isEmpty else { return await recommendSongs() }
+        let day = Int(Date().timeIntervalSince1970 / 86400)
+        let start = artists.isEmpty ? 0 : day % artists.count
+        let rotated = Array(artists[start...]) + Array(artists[..<start])
+        let likedKeys = Set(liked.map { $0.key })
+        var buckets: [[Song]] = []
+        for artist in rotated {
+            let hits = await search(artist, source: "netease").filter {
+                $0.artist.lowercased().contains(artist.lowercased()) && !likedKeys.contains($0.key)
+            }
+            buckets.append(Array(hits.prefix(8)))
+        }
+        var out: [Song] = []
+        var seen = Set<String>()
+        var round = 0
+        while out.count < 30 {
+            var added = false
+            for bucket in buckets where round < bucket.count {
+                let s = bucket[round]
+                if seen.insert(s.key).inserted { out.append(s); added = true }
+                if out.count >= 30 { break }
+            }
+            if !added { break }
+            round += 1
+        }
+        if out.count < 10 {
+            for s in await recommendSongs() where seen.insert(s.key).inserted {
+                out.append(s)
+                if out.count >= 30 { break }
+            }
+        }
+        return out
+    }
+
     static func recommendPlaylists() async -> [PlaylistInfo] {
         let d = await get("/api/recommend/playlists")
         guard let list = d?["playlists"] as? [[String: Any]] else { return [] }
@@ -700,8 +745,16 @@ final class AppState: ObservableObject {
     @Published var favorites: [Song] = []
     @Published var recent: [Song] = []
     @Published var searchHistory: [String] = []
-    @Published var cacheGB: Double = 2          // 歌曲缓存上限（GB），1-5 或自定义
+    @Published var cacheGB: Double = 2          // 歌曲缓存上限默认 2G，1-5 或自定义
     @Published var cacheCustom: Bool = false
+    // 默认预设（她 2026-12-18 定的）：没选过就按这些，选过记住选择
+    @Published var songCoverOn: Bool = true     // 歌单内歌曲封面默认开
+    @Published var favTarget: String = "mof"    // 收藏默认进 Mof歌单（选择栏左边）
+    @Published var homeMode: String = "推荐"     // 首页模式默认推荐
+    @Published var homeStyle: String = "默认"    // 首页样式默认「默认」
+    @Published var playerStyle: String = "经典"  // 播放器样式默认经典
+    @Published var landStyle: String = "跟随"    // 横屏播放样式默认跟随
+    @Published var lyricLeft: Bool = true       // 歌词居左默认开；封面页歌词常开、无开关
     @Published var toast: String = ""
 
     init() {
@@ -721,10 +774,25 @@ final class AppState: ObservableObject {
     var isSynced: Bool { !uid.isEmpty }
     var likedPlaylist: PlaylistInfo? { syncedPlaylists.first { $0.liked } }
 
-    func isFavorite(_ song: Song) -> Bool { favorites.contains { $0.key == song.key } }
+    func isFavorite(_ song: Song) -> Bool {
+        if favTarget == "mof" {
+            return localPlaylists.first?.songs.contains { $0.key == song.key } ?? false
+        }
+        return favorites.contains { $0.key == song.key }
+    }
 
     func toggleFavorite(_ song: Song) {
-        if isFavorite(song) {
+        if favTarget == "mof" {
+            if localPlaylists.isEmpty {
+                localPlaylists = [LocalPlaylist(id: "mof-default", name: "Mof歌单", songs: [])]
+            }
+            if isFavorite(song) {
+                localPlaylists[0].songs.removeAll { $0.key == song.key }
+            } else {
+                localPlaylists[0].songs.insert(song, at: 0)
+                showToast("已添加到 Mof歌单")
+            }
+        } else if isFavorite(song) {
             favorites.removeAll { $0.key == song.key }
         } else {
             favorites.insert(song, at: 0)
@@ -830,6 +898,13 @@ final class AppState: ObservableObject {
         d.set(avatar, forKey: "avatar")
         d.set(cacheGB, forKey: "cacheGB")
         d.set(cacheCustom, forKey: "cacheCustom")
+        d.set(songCoverOn, forKey: "songCoverOn")
+        d.set(favTarget, forKey: "favTarget")
+        d.set(homeMode, forKey: "homeMode")
+        d.set(homeStyle, forKey: "homeStyle")
+        d.set(playerStyle, forKey: "playerStyle")
+        d.set(landStyle, forKey: "landStyle")
+        d.set(lyricLeft, forKey: "lyricLeft")
         d.set(searchHistory, forKey: "searchHistory")
         func put<T: Encodable>(_ v: T, _ k: String) {
             if let data = try? JSONEncoder().encode(v) { d.set(data, forKey: k) }
@@ -849,6 +924,14 @@ final class AppState: ObservableObject {
         let gb = d.double(forKey: "cacheGB")
         cacheGB = gb > 0 ? gb : 2
         cacheCustom = d.bool(forKey: "cacheCustom")
+        // 没存过就用默认预设，存过才用她的选择
+        songCoverOn = d.object(forKey: "songCoverOn") as? Bool ?? true
+        favTarget = d.string(forKey: "favTarget") ?? "mof"
+        homeMode = d.string(forKey: "homeMode") ?? "推荐"
+        homeStyle = d.string(forKey: "homeStyle") ?? "默认"
+        playerStyle = d.string(forKey: "playerStyle") ?? "经典"
+        landStyle = d.string(forKey: "landStyle") ?? "跟随"
+        lyricLeft = d.object(forKey: "lyricLeft") as? Bool ?? true
         searchHistory = d.stringArray(forKey: "searchHistory") ?? []
         func get<T: Decodable>(_ k: String) -> T? {
             guard let data = d.data(forKey: k) else { return nil }
