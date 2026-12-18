@@ -1310,7 +1310,7 @@ struct SpacePlayerView: View {
         let cx = geo.size.width / 2
         let cy = geo.size.height / 2
         let k = show
-        let kE = 1 - pow(1 - k, 3)
+        let kE: CGFloat = 1 - pow(1 - k, 3)
         let sceneScale = (0.9 + 0.1 * kE) * zoom
         let sceneAngle = angle - 26 * Double(1 - kE)
         // 歌词范围（照网页：字宽一半 + 26、字高一半 + 22）
@@ -1324,10 +1324,10 @@ struct SpacePlayerView: View {
             ForEach(Array(slots.enumerated()), id: \.offset) { i, slot in
                 if player.queue.indices.contains(slot.idx) {
                     let song = player.queue[slot.idx]
-                    let ti = max(0, min(1, k * 1.45
+                    let ti: CGFloat = max(0, min(1, k * 1.45
                         - (slots.count > 1
                            ? CGFloat(i) / CGFloat(slots.count - 1) : 0) * 0.45))
-                    let tiE = 1 - pow(1 - ti, 3)
+                    let tiE: CGFloat = 1 - pow(1 - ti, 3)
                     let radius = 560.0 + Double(1 - tiE) * 300
                     let ang = (slot.lon + sceneAngle) * Double.pi / 180
                     let facing = cos(ang)          // 1 正面远处、-1 背后
@@ -2236,7 +2236,7 @@ struct PreviousSongIntent: AppIntent {
 struct PlayLikedIntent: AppIntent {
     static var title: LocalizedStringResource = "播放我喜欢的音乐"
     static var openAppWhenRun = true
-    @MainActor func perform() async throws -> some IntentResult {
+    @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
         let state = AppState.shared
         // 同步过的我喜欢优先：先摆本机缓存，没缓存就现拉整单，
         // 冷启动从 Siri / 长按菜单进来也能真播，不拿推荐冒充
@@ -2275,7 +2275,7 @@ struct SearchPlayIntent: AppIntent {
     @Parameter(title: "歌曲", requestValueDialog: IntentDialog("想听什么歌？"))
     var query: String?
 
-    @MainActor func perform() async throws -> some IntentResult {
+    @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
         let q = (query ?? "").trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty else {
             return .result(dialog: "想听什么歌？")
@@ -2411,7 +2411,7 @@ struct PlaySongIntent: AppIntent {
     @Parameter(title: "歌曲")
     var song: SongEntity
 
-    @MainActor func perform() async throws -> some IntentResult {
+    @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
         if let stored = SongEntityQuery.storedSongs()[song.id] {
             AppState.shared.player.play(songs: [stored], startAt: 0)
             return .result(dialog: "正在播放 \(stored.artist) 的《\(stored.title)》")

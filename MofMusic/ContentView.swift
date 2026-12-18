@@ -4221,12 +4221,12 @@ struct ImmersiveLyrics: View {
             let textW = max(min(geo.size.width, 340) - 16, 1)
             // 先量每行自适应高，再累加排位置：长句占几行，
             // 下一行就从它下面开始，不重叠、不压字
-            let heights: [Int: CGFloat] = Dictionary(
-                uniqueKeysWithValues: ((idx - 2)...(idx + 8)).compactMap { k in
-                    guard k >= 0, k < player.lyrics.count else { return nil }
-                    return (k, rowHeight(player.lyrics[k],
-                                          offset: k - idx, width: textW))
-                })
+            var heights: [Int: CGFloat] = [:]
+            for k in (idx - 2)...(idx + 8)
+            where k >= 0 && k < player.lyrics.count {
+                heights[k] = rowHeight(player.lyrics[k],
+                                       offset: k - idx, width: textW)
+            }
             // 身份按歌词行号定：换句时每行还是它自己，
             // 位置/大小/淡度一起动画上滚，顶行淡出、底行淡入
             ZStack(alignment: .top) {
