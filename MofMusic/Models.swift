@@ -57,16 +57,38 @@ enum SeedData {
 }
 
 enum HomeCache {
-    private static let recommendKey = "homeRecommendCacheV1"
+    // 今日推荐缓存分开存：没同步一份默认的，同步后按 UID 一人一份
+    // 用户的。同步了就只摆用户那份，默认预装/默认缓存一律不摆，
+    // 不让用户推荐和默认推荐来回换、互相打架。
+    private static let legacyRecommendKey = "homeRecommendCacheV1"
+    private static let defaultRecommendKey = "homeDefaultRecommendCacheV2"
+    private static func userRecommendKey(_ uid: String) -> String {
+        "homeUserRecommendCacheV1-\(uid)"
+    }
     private static let playlistsKey = "homeRecommendPlaylistsCacheV1"
 
-    static var recommend: [Song] {
-        guard let data = UserDefaults.standard.data(forKey: recommendKey),
+    /// 冷启动第一帧还没拿到状态时，先按存着的 UID 决定摆哪份
+    static var storedUID: String {
+        UserDefaults.standard.string(forKey: "uid") ?? ""
+    }
+
+    private static func cachedRecommend(_ key: String) -> [Song] {
+        guard let data = UserDefaults.standard.data(forKey: key),
               let songs = try? JSONDecoder().decode([Song].self, from: data)
-        else { return SeedData.recommend }
+        else { return [] }
         var seen = Set<String>()
-        let clean = songs.filter { !$0.title.isEmpty && seen.insert($0.key).inserted }
-        return clean.isEmpty ? SeedData.recommend : clean
+        return songs.filter { !$0.title.isEmpty && seen.insert($0.key).inserted }
+    }
+
+    static func recommend(uid: String) -> [Song] {
+        // 旧版默认和用户共用一份缓存，分不清是谁的，直接扔掉不用
+        UserDefaults.standard.removeObject(forKey: legacyRecommendKey)
+        if uid.isEmpty {
+            let cached = cachedRecommend(defaultRecommendKey)
+            return cached.isEmpty ? SeedData.recommend : cached
+        }
+        // 同步后没有用户缓存就先空着等用户推荐，绝不拿默认的顶
+        return cachedRecommend(userRecommendKey(uid))
     }
 
     static var playlists: [PlaylistInfo] {
@@ -78,11 +100,12 @@ enum HomeCache {
         return clean.isEmpty ? SeedData.playlists : clean
     }
 
-    static func saveRecommend(_ songs: [Song]) {
+    static func saveRecommend(_ songs: [Song], uid: String) {
         var seen = Set<String>()
         let clean = songs.filter { !$0.title.isEmpty && seen.insert($0.key).inserted }
         guard !clean.isEmpty, let data = try? JSONEncoder().encode(clean) else { return }
-        UserDefaults.standard.set(data, forKey: recommendKey)
+        let key = uid.isEmpty ? defaultRecommendKey : userRecommendKey(uid)
+        UserDefaults.standard.set(data, forKey: key)
     }
 
     static func savePlaylists(_ list: [PlaylistInfo]) {
@@ -373,7 +396,8 @@ enum API {
     }
 
     /// 同步后按喜欢的风格推荐：我喜欢里常听的歌手，每天换一批，
-    /// 找这些歌手的歌，排除已喜欢的。拿不够就用普通推荐补。
+    /// 找这些歌手的歌，排除已喜欢的。只用用户风格的歌，
+    /// 拿不够也不拿默认推荐补，免得两种推荐混在一起。
     static func styleRecommend(liked: [Song]) async -> [Song] {
         var freq: [String: Int] = [:]
         for s in liked {
@@ -383,7 +407,7 @@ enum API {
             }
         }
         let artists = freq.sorted { $0.value > $1.value }.prefix(6).map { $0.key }
-        guard !artists.isEmpty else { return await recommendSongs() }
+        guard !artists.isEmpty else { return [] }
         let day = Int(Date().timeIntervalSince1970 / 86400)
         let start = artists.isEmpty ? 0 : day % artists.count
         let rotated = Array(artists[start...]) + Array(artists[..<start])
@@ -395,7 +419,7 @@ enum API {
                     let hits = await search(artist, source: "netease").filter {
                         $0.artist.lowercased().contains(artist.lowercased()) && !likedKeys.contains($0.key)
                     }
-                    return (i, Array(hits.prefix(8)))
+                    return (i, Array(hits.prefix(15)))
                 }
             }
             var slots = Array(repeating: [Song](), count: rotated.count)
@@ -414,12 +438,6 @@ enum API {
             }
             if !added { break }
             round += 1
-        }
-        if out.count < 10 {
-            for s in await recommendSongs() where seen.insert(s.key).inserted {
-                out.append(s)
-                if out.count >= 30 { break }
-            }
         }
         return out
     }
@@ -1398,11 +1416,13 @@ final class Player: ObservableObject {
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
         ]
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-        if !song.cover.isEmpty, let url = API.webURL(song.cover) {
+        if !song.cover.isEmpty,
+           let url = API.webURL(CoverMemory.largeURL(song.cover,
+                                                     pixels: 900)) {
             let key = song.key
             Task.detached {
                 if let (data, _) = try? await URLSession.shared.data(from: url),
-                   let img = downsampledImage(data: data, maxPixel: 600) {
+                   let img = downsampledImage(data: data, maxPixel: 900) {
                     let art = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
                     await MainActor.run { [weak self] in
                         guard self?.current?.key == key else { return }

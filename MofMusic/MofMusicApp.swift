@@ -5,9 +5,9 @@ import AVFoundation
 struct MofMusicApp: App {
     init() {
         Self.configureAudioSession()
-        // iOS 27 规范：玻璃只在导航层，标准栏自己带玻璃；
-        // 不再自绘 UITabBar/UINavigationBar 背景，那会和系统玻璃、滚动边缘效果打架。
-        // 底栏/迷你播放器是照网页液态玻璃的悬浮胶囊（见 ContentView 的 DockView）。
+        // 玻璃只在导航层，全用系统控件：底栏/搜索圆钮/迷你槽位/
+        // 返回更多/菜单弹窗都交给系统，不自绘背景。
+        // 前提是 Xcode 26+ 编译，见 .github/workflows/build-ipa.yml。
     }
 
     private static func configureAudioSession() {
