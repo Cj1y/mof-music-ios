@@ -338,8 +338,8 @@ final class DiskCache {
            let obj = try? JSONDecoder().decode([String: [Double]].self, from: data) {
             index = obj
         }
-        // 对账：文件没了的账删掉
-        index = index.filter { FileManager.default.fileExists(atPath: fileURL(for: $0.key).path) }
+        // 对账：文件没了的账删掉；记录不全（少于两项）的也删掉，免得 touch 越界闪退
+        index = index.filter { $0.value.count >= 2 && FileManager.default.fileExists(atPath: fileURL(for: $0.key).path) }
     }
 
     private func fileURL(for key: String) -> URL {

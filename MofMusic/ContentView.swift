@@ -119,11 +119,15 @@ struct ContentView: View {
             SearchView(showPlayer: $showPlayer).tag(3)
         }
         .toolbar(.hidden, for: .tabBar)
+        .safeAreaInset(edge: .bottom) {
+            // safeAreaInset 的内容是兄弟视图，拿不到加在 TabView 上的
+            // environmentObject，必须在这里显式传，否则一启动就闪退
+            DockView(tab: $tab, showPlayer: $showPlayer)
+                .environmentObject(state)
+                .environmentObject(state.player)
+        }
         .environmentObject(state)
         .environmentObject(state.player)
-        .safeAreaInset(edge: .bottom) {
-            DockView(tab: $tab, showPlayer: $showPlayer)
-        }
         .sheet(isPresented: $showPlayer) {
             PlayerView().environmentObject(state).environmentObject(state.player)
         }
@@ -422,7 +426,7 @@ struct HomeView: View {
                                     Button {
                                         player.play(songs: recommend, startAt: 0); showPlayer = true
                                     } label: {
-                                        Label("播放今日推荐", systemImage: "play.fill")
+                                        Label("播放推荐", systemImage: "play.fill")
                                             .font(.system(size: 12, weight: .semibold))
                                             .foregroundStyle(G.bg)
                                             .padding(.horizontal, 12).frame(height: 32)
