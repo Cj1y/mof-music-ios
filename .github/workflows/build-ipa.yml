@@ -1,0 +1,48 @@
+name: Build unsigned IPA
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Select Xcode
+        run: |
+          ls /Applications | grep -i xcode || true
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer || true
+          xcodebuild -version
+      - name: Fetch app icon
+        run: |
+          set -euo pipefail
+          curl -fsSL https://mmmmmof.us.ci/icon-glass-512.png -o /tmp/icon.png
+          sips -z 1024 1024 /tmp/icon.png --out MofMusic/Assets.xcassets/AppIcon.appiconset/icon-1024.png
+      - name: Build unsigned app
+        run: |
+          set -euo pipefail
+          xcodebuild -project MofMusic.xcodeproj -scheme MofMusic -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP_PATH="$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n 1)"
+          test -n "$APP_PATH"
+          rm -rf Payload MofMusic-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry MofMusic-unsigned.ipa Payload
+          ls -lh MofMusic-unsigned.ipa
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MofMusic-unsigned-ipa
+          path: MofMusic-unsigned.ipa
+          if-no-files-found: error
+      - name: Publish IPA release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "ipa-${{ github.run_number }}" MofMusic-unsigned.ipa --title "Mof Music unsigned IPA" --notes "Unsigned IPA for self-signing."
