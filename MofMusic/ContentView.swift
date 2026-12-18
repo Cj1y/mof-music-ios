@@ -30,6 +30,16 @@ struct ContentView: View {
     }
 }
 
+/// 顶部标题：双击到顶（不用返回顶部按钮）。返回键用系统 iOS 样式，不自绘。
+struct TopTitle: View {
+    let title: String
+    let onDoubleTap: () -> Void
+    var body: some View {
+        Text(title).font(.headline)
+            .onTapGesture(count: 2) { onDoubleTap() }
+    }
+}
+
 struct CoverImage: View {
     @EnvironmentObject var state: AppState
     let url: String
@@ -100,6 +110,7 @@ struct SongListView: View {
     var numbered = false
     @Binding var showPlayer: Bool
     var body: some View {
+        ScrollViewReader { proxy in
         List {
             Section {
                 HStack(spacing: 16) {
@@ -112,7 +123,7 @@ struct SongListView: View {
                         } label: { Label("播放全部", systemImage: "play.fill").font(.subheadline.bold()) }
                         .buttonStyle(.borderedProminent).disabled(songs.isEmpty)
                     }
-                }.listRowSeparator(.hidden)
+                }.listRowSeparator(.hidden).id("top")
             }
             Section {
                 ForEach(Array(songs.enumerated()), id: \.element.key) { i, song in
@@ -128,8 +139,26 @@ struct SongListView: View {
             }
         }
         .listStyle(.plain)
-        .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                TopTitle(title: title) {
+                    withAnimation { proxy.scrollTo("top", anchor: .top) }
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button { player.play(songs: songs, startAt: 0); showPlayer = true } label: {
+                        Label("播放全部", systemImage: "play.fill")
+                    }
+                    Button {
+                        if player.mode != .shuffle { player.mode = .shuffle }
+                        player.play(songs: songs, startAt: 0); showPlayer = true
+                    } label: { Label("随机播放", systemImage: "shuffle") }
+                } label: { Image(systemName: "ellipsis.circle") }
+            }
+        }
+        }
     }
 }
 
@@ -142,12 +171,13 @@ struct HomeView: View {
     @State private var likedSongs: [Song] = []
     var body: some View {
         NavigationStack {
+            ScrollViewReader { proxy in
             List {
                 Picker("", selection: $state.homeMode) {
                     Text("推荐").tag("推荐")
                     Text("我喜欢的音乐").tag("我喜欢的音乐")
                     Text("Mof歌单").tag("Mof歌单")
-                }.pickerStyle(.segmented).listRowSeparator(.hidden)
+                }.pickerStyle(.segmented).listRowSeparator(.hidden).id("top")
                 .onChange(of: state.homeMode) { _ in state.persist() }
                 if state.homeMode == "我喜欢的音乐" && !state.isSynced {
                     VStack(spacing: 12) {
@@ -187,10 +217,25 @@ struct HomeView: View {
                     }
                 }
             }
-            .listStyle(.plain).navigationTitle("Mof Music")
+            .listStyle(.plain).navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .principal) {
+                    TopTitle(title: "Mof Music") {
+                        withAnimation { proxy.scrollTo("top", anchor: .top) }
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button { Task { await load() } } label: {
+                            Label("刷新推荐", systemImage: "arrow.clockwise")
+                        }
+                    } label: { Image(systemName: "ellipsis.circle") }
+                }
+            }
             .task { await load() }
             .refreshable { await load() }
             .onChange(of: state.uid) { _ in Task { await load() } }
+            }
         }
     }
     private var homeSongs: [Song] {
@@ -228,7 +273,9 @@ struct PlaylistsView: View {
     @State private var newName = ""
     var body: some View {
         NavigationStack {
+            ScrollViewReader { proxy in
             List {
+                Color.clear.frame(height: 1).listRowSeparator(.hidden).id("top")
                 if state.isSynced {
                     Section("网易云同步") {
                         ForEach(state.syncedPlaylists.filter { state.syncEnabled[String($0.id)] ?? true }) { pl in
@@ -287,8 +334,21 @@ struct PlaylistsView: View {
                     }
                 }
             }
-            .navigationTitle("歌单")
-            .toolbar { Button { showNew = true } label: { Image(systemName: "plus") } }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .principal) {
+                    TopTitle(title: "歌单") {
+                        withAnimation { proxy.scrollTo("top", anchor: .top) }
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button { showNew = true } label: {
+                            Label("新建歌单", systemImage: "plus")
+                        }
+                    } label: { Image(systemName: "ellipsis.circle") }
+                }
+            }
             .alert("新建歌单", isPresented: $showNew) {
                 TextField("歌单名", text: $newName)
                 Button("取消", role: .cancel) { newName = "" }
@@ -298,6 +358,7 @@ struct PlaylistsView: View {
                         name: name.isEmpty ? "Mof歌单" : name, songs: []))
                     newName = ""; state.persist(); state.pushCloud()
                 }
+            }
             }
         }
     }
@@ -335,12 +396,13 @@ struct SearchView: View {
     @State private var offset = 0
     var body: some View {
         NavigationStack {
+            ScrollViewReader { proxy in
             List {
                 Picker("", selection: $source) {
                     Text("网易云").tag("netease")
                     Text("QQ音乐").tag("qq")
                     Text("酷我").tag("kuwo")
-                }.pickerStyle(.segmented).listRowSeparator(.hidden)
+                }.pickerStyle(.segmented).listRowSeparator(.hidden).id("top")
                 .onChange(of: source) { _ in
                     Task { await loadHome() }
                     if searched { Task { await doSearch(reset: true) } }
@@ -417,11 +479,19 @@ struct SearchView: View {
                     }
                 }
             }
-            .listStyle(.plain).navigationTitle("搜索")
+            .listStyle(.plain).navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .principal) {
+                    TopTitle(title: "搜索") {
+                        withAnimation { proxy.scrollTo("top", anchor: .top) }
+                    }
+                }
+            }
             .searchable(text: $query, prompt: "搜索歌曲、艺人")
             .onSubmit(of: .search) { Task { await doSearch(reset: true) } }
             .onChange(of: query) { q in if q.isEmpty { searched = false; results = []; artists = [] } }
             .task { await loadHome() }
+            }
         }
     }
     private func loadHome() async {
@@ -476,6 +546,7 @@ struct MineView: View {
     @State private var statsTick = 0
     var body: some View {
         NavigationStack {
+            ScrollViewReader { proxy in
             List {
                 Section {
                     HStack(spacing: 14) {
@@ -495,7 +566,7 @@ struct MineView: View {
                     }
                     .contentShape(Rectangle())
                     .onTapGesture { showSync = true }
-                }
+                }.id("top")
                 Section("常用") {
                     Toggle("歌单内歌曲封面", isOn: $state.songCoverOn)
                         .onChange(of: state.songCoverOn) { _ in state.persist() }
@@ -588,11 +659,26 @@ struct MineView: View {
                     } label: { Label("我喜欢的音乐", systemImage: "heart") }
                 }
             }
-            .navigationTitle("我的")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .principal) {
+                    TopTitle(title: "我的") {
+                        withAnimation { proxy.scrollTo("top", anchor: .top) }
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button { showSync = true } label: {
+                            Label(state.isSynced ? "同步歌单" : "同步", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                    } label: { Image(systemName: "ellipsis.circle") }
+                }
+            }
             .sheet(isPresented: $showSync) { SyncView().environmentObject(state) }
             .confirmationDialog("登出后只解绑 UID，已同步歌单保留。", isPresented: $showLogout) {
                 Button("登出", role: .destructive) { state.logout() }
                 Button("取消", role: .cancel) {}
+            }
             }
         }
     }
