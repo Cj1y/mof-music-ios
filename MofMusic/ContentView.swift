@@ -1,11 +1,731 @@
 import SwiftUI
 
 struct ContentView: View {
+    @StateObject private var state = AppState()
+    @State private var showPlayer = false
     var body: some View {
-        // 真站已按真屏高度 + env(safe-area-inset-*) 适配（viewport-fit=cover）。
-        // 这里 WebView 铺满全屏、忽略安全区，让网页自己处理灵动岛 / 小白条，
-        // wrapper 不再加边距，避免底栏被顶起来或双重留白。
-        WebView(url: URL(string: "https://mmmmmof.us.ci/")!)
-            .ignoresSafeArea(.all)
+        TabView {
+            HomeView(showPlayer: $showPlayer).tabItem { Label("主页", systemImage: "house") }
+            PlaylistsView(showPlayer: $showPlayer).tabItem { Label("歌单", systemImage: "music.note.list") }
+            SearchView(showPlayer: $showPlayer).tabItem { Label("搜索", systemImage: "magnifyingglass") }
+            MineView(showPlayer: $showPlayer).tabItem { Label("我的", systemImage: "person") }
+        }
+        .environmentObject(state)
+        .environmentObject(state.player)
+        .safeAreaInset(edge: .bottom) {
+            if state.player.current != nil {
+                MiniPlayer(showPlayer: $showPlayer).padding(.horizontal, 12).padding(.bottom, 4)
+            }
+        }
+        .sheet(isPresented: $showPlayer) {
+            PlayerView().environmentObject(state).environmentObject(state.player)
+        }
+        .overlay(alignment: .top) {
+            if !state.toast.isEmpty {
+                Text(state.toast).font(.subheadline)
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .background(.ultraThinMaterial, in: Capsule()).padding(.top, 8)
+            }
+        }
+    }
+}
+
+struct CoverImage: View {
+    @EnvironmentObject var state: AppState
+    let url: String
+    var size: CGFloat = 52
+    @State private var image: UIImage?
+    var body: some View {
+        Group {
+            if let image { Image(uiImage: image).resizable().scaledToFill() }
+            else {
+                ZStack {
+                    Color.secondary.opacity(0.15)
+                    Image(systemName: "music.note").foregroundStyle(.secondary)
+                }
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size * 0.18, style: .continuous))
+        .task(id: url) { await load() }
+    }
+    private func load() async {
+        guard !url.isEmpty else { image = nil; return }
+        let key = "cover:" + url
+        if let data = state.coverCache.data(for: key), let img = UIImage(data: data) { image = img; return }
+        guard let u = URL(string: url) else { return }
+        var req = URLRequest(url: u)
+        req.setValue(API.ua, forHTTPHeaderField: "User-Agent")
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let img = UIImage(data: data) else { return }
+        image = img
+        state.coverCache.store(data: data, for: key)
+        state.coverCache.prune(limitBytes: 256_000_000)
+    }
+}
+
+struct SongRow: View {
+    @EnvironmentObject var player: Player
+    let song: Song
+    var number: Int? = nil
+    var body: some View {
+        HStack(spacing: 12) {
+            if let number {
+                Text("\(number).").font(.system(size: 15, weight: .heavy))
+                    .frame(width: 30, alignment: .leading)
+                    .foregroundStyle(player.current?.key == song.key ? Color.accentColor : .primary)
+            } else { CoverImage(url: song.cover) }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(song.title).lineLimit(1)
+                    .foregroundStyle(player.current?.key == song.key ? Color.accentColor : .primary)
+                Text(song.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer()
+            if player.songCache.cachedURL(for: song.key) != nil {
+                Image(systemName: "arrow.down.circle.fill").font(.caption).foregroundStyle(.secondary)
+            }
+            Text(song.durationText).font(.caption).foregroundStyle(.secondary)
+        }
+        .contentShape(Rectangle())
+    }
+}
+
+struct SongListView: View {
+    @EnvironmentObject var state: AppState
+    @EnvironmentObject var player: Player
+    let title: String
+    let cover: String
+    @State var songs: [Song]
+    var numbered = false
+    @Binding var showPlayer: Bool
+    var body: some View {
+        List {
+            Section {
+                HStack(spacing: 16) {
+                    CoverImage(url: cover, size: 92)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(title).font(.title3.bold()).lineLimit(2)
+                        Text("\(songs.count) 首").font(.caption).foregroundStyle(.secondary)
+                        Button {
+                            player.play(songs: songs, startAt: 0); showPlayer = true
+                        } label: { Label("播放全部", systemImage: "play.fill").font(.subheadline.bold()) }
+                        .buttonStyle(.borderedProminent).disabled(songs.isEmpty)
+                    }
+                }.listRowSeparator(.hidden)
+            }
+            Section {
+                ForEach(Array(songs.enumerated()), id: \.element.key) { i, song in
+                    SongRow(song: song, number: numbered ? i + 1 : nil)
+                        .onTapGesture { player.play(songs: songs, startAt: i); showPlayer = true }
+                        .contextMenu {
+                            Button(state.isFavorite(song) ? "取消收藏" : "收藏") { state.toggleFavorite(song) }
+                            ForEach(state.localPlaylists) { pl in
+                                Button("添加到 \(pl.name)") { state.addToLocalPlaylist(pl.id, song: song) }
+                            }
+                        }
+                }
+            }
+        }
+        .listStyle(.plain)
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+struct HomeView: View {
+    @EnvironmentObject var state: AppState
+    @EnvironmentObject var player: Player
+    @Binding var showPlayer: Bool
+    @State private var recommend: [Song] = []
+    @State private var likedSongs: [Song] = []
+    @State private var mode = "推荐"
+    var body: some View {
+        NavigationStack {
+            List {
+                Picker("", selection: $mode) {
+                    Text("推荐").tag("推荐")
+                    Text("我喜欢的音乐").tag("我喜欢的音乐")
+                }.pickerStyle(.segmented).listRowSeparator(.hidden)
+                if mode == "我喜欢的音乐" && !state.isSynced {
+                    VStack(spacing: 12) {
+                        Text("尚未同步“我喜欢的音乐”")
+                        Text("去「我的」同步后显示").font(.caption).foregroundStyle(.secondary)
+                    }.frame(maxWidth: .infinity).listRowSeparator(.hidden)
+                } else {
+                    let songs = mode == "推荐" ? recommend : likedSongs
+                    if !songs.isEmpty {
+                        Button {
+                            player.play(songs: songs, startAt: 0); showPlayer = true
+                        } label: {
+                            Label(mode == "推荐" ? "播放今日推荐" : "播放我喜欢的音乐", systemImage: "play.fill").bold()
+                        }.listRowSeparator(.hidden)
+                    }
+                    ForEach(Array(songs.enumerated()), id: \.element.key) { i, song in
+                        SongRow(song: song).onTapGesture {
+                            player.play(songs: songs, startAt: i); showPlayer = true
+                        }
+                    }
+                }
+            }
+            .listStyle(.plain).navigationTitle("Mof Music")
+            .task { await load() }
+            .refreshable { await load() }
+        }
+    }
+    private func load() async {
+        recommend = await API.recommendSongs()
+        if let liked = state.likedPlaylist {
+            likedSongs = await API.playlistSongs(id: liked.id).songs
+        }
+    }
+}
+
+struct PlaylistsView: View {
+    @EnvironmentObject var state: AppState
+    @Binding var showPlayer: Bool
+    @State private var showNew = false
+    @State private var newName = ""
+    var body: some View {
+        NavigationStack {
+            List {
+                if state.isSynced {
+                    Section("网易云同步") {
+                        ForEach(state.syncedPlaylists.filter { state.syncEnabled[String($0.id)] ?? true }) { pl in
+                            NavigationLink {
+                                RemotePlaylistView(playlist: pl, showPlayer: $showPlayer)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    CoverImage(url: pl.cover)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(pl.liked ? "我喜欢的音乐" : pl.name).lineLimit(1)
+                                        Text("网易云导入 · \(pl.count) 首").font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Section("Mof歌单") {
+                    ForEach(state.localPlaylists) { pl in
+                        NavigationLink {
+                            SongListView(title: pl.name, cover: pl.songs.first?.cover ?? "",
+                                         songs: pl.songs, showPlayer: $showPlayer)
+                        } label: {
+                            HStack(spacing: 12) {
+                                CoverImage(url: pl.songs.first?.cover ?? "")
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(pl.name).lineLimit(1)
+                                    Text("\(state.isSynced ? "已同步" : "未同步") · \(pl.songs.count) 首")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                    .onDelete { offsets in
+                        state.localPlaylists.remove(atOffsets: offsets)
+                        if state.localPlaylists.isEmpty {
+                            state.localPlaylists = [LocalPlaylist(id: "mof-default", name: "Mof歌单", songs: [])]
+                        }
+                        state.persist(); state.pushCloud()
+                    }
+                }
+                if !state.favorites.isEmpty {
+                    Section {
+                        NavigationLink {
+                            SongListView(title: "我喜欢的音乐", cover: state.favorites.first?.cover ?? "",
+                                         songs: state.favorites, showPlayer: $showPlayer)
+                        } label: { Label("收藏 · \(state.favorites.count) 首", systemImage: "heart") }
+                    }
+                }
+                if !state.recent.isEmpty {
+                    Section {
+                        NavigationLink {
+                            SongListView(title: "最近播放", cover: state.recent.first?.cover ?? "",
+                                         songs: state.recent, showPlayer: $showPlayer)
+                        } label: { Label("最近播放 · \(state.recent.count) 首", systemImage: "clock") }
+                    }
+                }
+            }
+            .navigationTitle("歌单")
+            .toolbar { Button { showNew = true } label: { Image(systemName: "plus") } }
+            .alert("新建歌单", isPresented: $showNew) {
+                TextField("歌单名", text: $newName)
+                Button("取消", role: .cancel) { newName = "" }
+                Button("新建") {
+                    let name = newName.trimmingCharacters(in: .whitespaces)
+                    state.localPlaylists.append(LocalPlaylist(id: UUID().uuidString,
+                        name: name.isEmpty ? "Mof歌单" : name, songs: []))
+                    newName = ""; state.persist(); state.pushCloud()
+                }
+            }
+        }
+    }
+}
+
+struct RemotePlaylistView: View {
+    let playlist: PlaylistInfo
+    @Binding var showPlayer: Bool
+    @State private var songs: [Song] = []
+    @State private var loaded = false
+    var body: some View {
+        Group {
+            if loaded {
+                SongListView(title: playlist.liked ? "我喜欢的音乐" : playlist.name,
+                             cover: playlist.cover, songs: songs, showPlayer: $showPlayer)
+            } else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
+        }
+        .task { songs = await API.playlistSongs(id: playlist.id).songs; loaded = true }
+    }
+}
+
+struct SearchView: View {
+    @EnvironmentObject var state: AppState
+    @EnvironmentObject var player: Player
+    @Binding var showPlayer: Bool
+    @State private var query = ""
+    @State private var source = "netease"
+    @State private var results: [Song] = []
+    @State private var artists: [ArtistInfo] = []
+    @State private var chartName = ""
+    @State private var chart: [Song] = []
+    @State private var recommend: [Song] = []
+    @State private var searching = false
+    @State private var searched = false
+    @State private var offset = 0
+    var body: some View {
+        NavigationStack {
+            List {
+                Picker("", selection: $source) {
+                    Text("网易云").tag("netease")
+                    Text("QQ音乐").tag("qq")
+                    Text("酷我").tag("kuwo")
+                }.pickerStyle(.segmented).listRowSeparator(.hidden)
+                .onChange(of: source) { _ in
+                    Task { await loadHome() }
+                    if searched { Task { await doSearch(reset: true) } }
+                }
+                if searching && results.isEmpty {
+                    ForEach(0..<6, id: \.self) { _ in
+                        HStack(spacing: 12) {
+                            RoundedRectangle(cornerRadius: 9).fill(.secondary.opacity(0.15)).frame(width: 52, height: 52)
+                            VStack(alignment: .leading, spacing: 6) {
+                                RoundedRectangle(cornerRadius: 4).fill(.secondary.opacity(0.15)).frame(width: 140, height: 14)
+                                RoundedRectangle(cornerRadius: 4).fill(.secondary.opacity(0.1)).frame(width: 90, height: 11)
+                            }
+                        }.listRowSeparator(.hidden)
+                    }
+                } else if searched {
+                    if !artists.isEmpty {
+                        Section("艺人") {
+                            ForEach(artists.prefix(5)) { artist in
+                                NavigationLink {
+                                    ArtistView(artist: artist, showPlayer: $showPlayer)
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        CoverImage(url: artist.cover)
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(artist.name)
+                                            Text("\(artist.musicSize) 首").font(.caption).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Section("搜索结果") {
+                        ForEach(Array(results.enumerated()), id: \.element.key) { i, song in
+                            SongRow(song: song)
+                                .onTapGesture { player.play(songs: results, startAt: i); showPlayer = true }
+                                .onAppear {
+                                    if source == "netease" && i >= results.count / 2 && !searching && results.count >= 20 {
+                                        Task { await doSearch(reset: false) }
+                                    }
+                                }
+                        }
+                        if searching {
+                            HStack { Spacer(); Text("正在加载…").font(.caption).foregroundStyle(.secondary); Spacer() }
+                                .listRowSeparator(.hidden)
+                        }
+                    }
+                } else {
+                    if !state.searchHistory.isEmpty {
+                        Section("搜索历史") {
+                            ForEach(state.searchHistory, id: \.self) { h in
+                                Text(h).onTapGesture { query = h; Task { await doSearch(reset: true) } }
+                            }
+                            Button("清空历史", role: .destructive) { state.searchHistory = []; state.persist() }
+                        }
+                    }
+                    if !recommend.isEmpty {
+                        Section("为你推荐") {
+                            ForEach(Array(recommend.enumerated()), id: \.element.key) { i, song in
+                                SongRow(song: song).onTapGesture {
+                                    player.play(songs: recommend, startAt: i); showPlayer = true
+                                }
+                            }
+                        }
+                    }
+                    if !chart.isEmpty {
+                        Section(chartName.isEmpty ? "排行" : chartName) {
+                            ForEach(Array(chart.enumerated()), id: \.element.key) { i, song in
+                                SongRow(song: song, number: i + 1).onTapGesture {
+                                    player.play(songs: chart, startAt: i); showPlayer = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .listStyle(.plain).navigationTitle("搜索")
+            .searchable(text: $query, prompt: "搜索歌曲、艺人")
+            .onSubmit(of: .search) { Task { await doSearch(reset: true) } }
+            .onChange(of: query) { q in if q.isEmpty { searched = false; results = []; artists = [] } }
+            .task { await loadHome() }
+        }
+    }
+    private func loadHome() async {
+        let home = await API.searchHome(source: source)
+        chartName = home.chartName; chart = home.chart; recommend = home.recommend
+    }
+    private func doSearch(reset: Bool) async {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        guard !q.isEmpty else { return }
+        if reset {
+            offset = 0; results = []; searched = true
+            state.searchHistory.removeAll { $0 == q }
+            state.searchHistory.insert(q, at: 0)
+            if state.searchHistory.count > 20 { state.searchHistory = Array(state.searchHistory.prefix(20)) }
+            state.persist()
+            artists = source == "netease" ? await API.searchArtists(q) : []
+        }
+        searching = true
+        let page = await API.search(q, source: source, offset: offset)
+        searching = false
+        if reset { results = page }
+        else {
+            let seen = Set(results.map { $0.key })
+            results += page.filter { !seen.contains($0.key) }
+        }
+        offset += page.count
+    }
+}
+
+struct ArtistView: View {
+    let artist: ArtistInfo
+    @Binding var showPlayer: Bool
+    @State private var songs: [Song] = []
+    @State private var loaded = false
+    var body: some View {
+        Group {
+            if loaded {
+                SongListView(title: artist.name, cover: artist.cover, songs: songs, showPlayer: $showPlayer)
+            } else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
+        }
+        .task { songs = await API.artistSongs(id: artist.id).songs; loaded = true }
+    }
+}
+
+struct MineView: View {
+    @EnvironmentObject var state: AppState
+    @EnvironmentObject var player: Player
+    @Binding var showPlayer: Bool
+    @State private var showSync = false
+    @State private var showLogout = false
+    @State private var customText = ""
+    @State private var statsTick = 0
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack(spacing: 14) {
+                        CoverImage(url: state.avatar, size: 56)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(state.isSynced ? state.nickname : "Mof Music").bold()
+                            if state.isSynced {
+                                Text("UID \(state.uid)").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer()
+                        if state.isSynced {
+                            Button("登出") { showLogout = true }.buttonStyle(.bordered)
+                        } else {
+                            Button("同步") { showSync = true }.buttonStyle(.borderedProminent)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture { showSync = true }
+                }
+                Section("歌曲缓存") {
+                    Picker("歌曲缓存上限", selection: Binding(
+                        get: { state.cacheCustom ? -1 : state.cacheGB },
+                        set: { v in
+                            if v < 0 { state.cacheCustom = true }
+                            else { state.cacheCustom = false; state.cacheGB = v; state.applyCacheLimit() }
+                            statsTick += 1
+                        })) {
+                        Text("1G").tag(1.0); Text("2G").tag(2.0); Text("3G").tag(3.0)
+                        Text("4G").tag(4.0); Text("5G").tag(5.0); Text("自定义").tag(-1.0)
+                    }
+                    if state.cacheCustom {
+                        HStack {
+                            TextField("自定义 GB", text: $customText).keyboardType(.decimalPad)
+                            Button("确定") {
+                                if let v = Double(customText), v >= 0.1, v <= 20 {
+                                    state.cacheGB = v; state.applyCacheLimit(); statsTick += 1
+                                }
+                            }
+                        }
+                    }
+                    HStack {
+                        Text("歌曲已用 \(formatBytes(player.songCache.totalBytes)) · \(player.songCache.count) 首")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("清除歌曲", role: .destructive) { player.songCache.clearAll(); statsTick += 1 }
+                            .font(.caption)
+                    }
+                    HStack {
+                        Text("封面已用 \(formatBytes(state.coverCache.totalBytes)) · \(state.coverCache.count) 张")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("清除封面", role: .destructive) { state.coverCache.clearAll(); statsTick += 1 }
+                            .font(.caption)
+                    }
+                    Text("播过的歌自动存本地，断网能播。超出上限自动清理最久没用的。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }.id(statsTick)
+                Section {
+                    NavigationLink {
+                        SongListView(title: "最近播放", cover: state.recent.first?.cover ?? "",
+                                     songs: state.recent, showPlayer: $showPlayer)
+                    } label: { Label("最近播放", systemImage: "clock") }
+                    NavigationLink {
+                        SongListView(title: "我喜欢的音乐", cover: state.favorites.first?.cover ?? "",
+                                     songs: state.favorites, showPlayer: $showPlayer)
+                    } label: { Label("我喜欢的音乐", systemImage: "heart") }
+                }
+            }
+            .navigationTitle("我的")
+            .sheet(isPresented: $showSync) { SyncView().environmentObject(state) }
+            .confirmationDialog("登出后只解绑 UID，已同步歌单保留。", isPresented: $showLogout) {
+                Button("登出", role: .destructive) { state.logout() }
+                Button("取消", role: .cancel) {}
+            }
+        }
+    }
+}
+
+struct SyncView: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) var dismiss
+    @State private var input = ""
+    @State private var syncing = false
+    @State private var error = ""
+    var body: some View {
+        NavigationStack {
+            Form {
+                if !state.isSynced {
+                    Section {
+                        TextField("粘贴网易云主页链接或 UID", text: $input).autocorrectionDisabled()
+                        Text("获取方法：网易云 - 我的 - 右上角更多 - 分享 - 复制链接")
+                            .font(.caption).foregroundStyle(.secondary)
+                        if !error.isEmpty { Text(error).font(.caption).foregroundStyle(.red) }
+                    }
+                } else {
+                    Section {
+                        HStack(spacing: 12) {
+                            CoverImage(url: state.avatar, size: 48)
+                            VStack(alignment: .leading) {
+                                Text(state.nickname).bold()
+                                Text("UID \(state.uid)").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    Section("同步歌单") {
+                        ForEach(state.syncedPlaylists) { pl in
+                            Toggle(pl.liked ? "我喜欢的音乐" : pl.name, isOn: Binding(
+                                get: { state.syncEnabled[String(pl.id)] ?? true },
+                                set: { state.syncEnabled[String(pl.id)] = $0; state.persist() }))
+                        }
+                    }
+                }
+            }
+            .navigationTitle("同步")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(syncing ? "同步中…" : "完成") {
+                        Task {
+                            if state.isSynced { dismiss(); return }
+                            syncing = true
+                            let ok = await state.syncWithUID(input)
+                            syncing = false
+                            if ok { dismiss() } else { error = "没同步上，检查链接再试" }
+                        }
+                    }.disabled(syncing || (!state.isSynced && input.isEmpty))
+                }
+            }
+        }
+    }
+}
+
+struct MiniPlayer: View {
+    @EnvironmentObject var player: Player
+    @Binding var showPlayer: Bool
+    var body: some View {
+        if let song = player.current {
+            HStack(spacing: 12) {
+                CoverImage(url: song.cover, size: 44)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(song.title).font(.subheadline.bold()).lineLimit(1)
+                    Text(song.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer()
+                Button { player.toggle() } label: {
+                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill").font(.title3)
+                }
+                Button { player.next() } label: {
+                    Image(systemName: "forward.fill").font(.title3)
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
+            .onTapGesture { showPlayer = true }
+        }
+    }
+}
+
+struct PlayerView: View {
+    @EnvironmentObject var state: AppState
+    @EnvironmentObject var player: Player
+    @Environment(\.dismiss) var dismiss
+    @State private var showLyrics = false
+    @State private var showQueue = false
+    @State private var scrubbing: Double? = nil
+    var body: some View {
+        ZStack {
+            if let song = player.current, !song.cover.isEmpty {
+                CoverImage(url: song.cover, size: 600).blur(radius: 60).opacity(0.45).ignoresSafeArea()
+            }
+            VStack(spacing: 18) {
+                HStack {
+                    Button { dismiss() } label: { Image(systemName: "chevron.down").font(.title3) }
+                    Spacer()
+                    if !player.lyrics.isEmpty {
+                        Button { player.showTranslation.toggle() } label: {
+                            Text("译").font(player.showTranslation ? .body.bold() : .body)
+                        }
+                    }
+                }.padding(.horizontal, 20)
+                if showLyrics {
+                    LyricsView().frame(maxHeight: .infinity)
+                        .onTapGesture { showLyrics = false }
+                } else if let song = player.current {
+                    CoverImage(url: song.cover, size: 300)
+                        .shadow(color: .black.opacity(0.25), radius: 24, y: 12)
+                        .onTapGesture { showLyrics = true }
+                    Spacer()
+                }
+                if let song = player.current {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(song.title).font(.title3.bold()).lineLimit(1)
+                            Text(song.artist).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        Spacer()
+                        Button { state.toggleFavorite(song) } label: {
+                            Image(systemName: state.isFavorite(song) ? "heart.fill" : "heart").font(.title3)
+                        }
+                    }.padding(.horizontal, 24)
+                }
+                VStack(spacing: 4) {
+                    Slider(value: Binding(get: { scrubbing ?? player.currentTime },
+                                          set: { scrubbing = $0 }),
+                           in: 0...max(player.duration, 1),
+                           onEditingChanged: { editing in
+                               if !editing, let v = scrubbing { player.seek(to: v); scrubbing = nil }
+                           })
+                    HStack {
+                        Text(timeText(scrubbing ?? player.currentTime))
+                        Spacer()
+                        if player.loading { Text("加载中").foregroundStyle(.secondary) }
+                        Spacer()
+                        Text(timeText(player.duration))
+                    }.font(.caption).foregroundStyle(.secondary)
+                }.padding(.horizontal, 24)
+                HStack(spacing: 36) {
+                    Button { player.cycleMode() } label: { Image(systemName: modeIcon).font(.title3) }
+                    Button { player.previous() } label: { Image(systemName: "backward.fill").font(.title) }
+                    Button { player.toggle() } label: {
+                        Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                            .font(.system(size: 68))
+                    }
+                    Button { player.next() } label: { Image(systemName: "forward.fill").font(.title) }
+                    Button { showQueue = true } label: { Image(systemName: "list.bullet").font(.title3) }
+                }
+                Text(player.mode.rawValue).font(.caption).foregroundStyle(.secondary).padding(.bottom, 12)
+            }.padding(.top, 12)
+        }
+        .sheet(isPresented: $showQueue) {
+            NavigationStack {
+                List {
+                    ForEach(Array(player.queue.enumerated()), id: \.element.key) { i, song in
+                        SongRow(song: song).onTapGesture { player.jump(to: i); showQueue = false }
+                    }
+                }.listStyle(.plain).navigationTitle("播放列表").navigationBarTitleDisplayMode(.inline)
+            }
+            .environmentObject(state).environmentObject(player)
+            .presentationDetents([.medium, .large])
+        }
+    }
+    private var modeIcon: String {
+        switch player.mode {
+        case .sequence: return "repeat"
+        case .single: return "repeat.1"
+        case .shuffle: return "shuffle"
+        }
+    }
+    private func timeText(_ s: Double) -> String {
+        let v = max(0, Int(s))
+        return String(format: "%d:%02d", v / 60, v % 60)
+    }
+}
+
+struct LyricsView: View {
+    @EnvironmentObject var player: Player
+    var body: some View {
+        if player.lyrics.isEmpty {
+            VStack { Spacer(); Text("暂无歌词").foregroundStyle(.secondary); Spacer() }
+        } else {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing: 18) {
+                        ForEach(player.lyrics) { line in
+                            let active = line.id == currentLineId
+                            VStack(spacing: 4) {
+                                Text(line.text)
+                                    .font(active ? .title3.bold() : .body)
+                                    .foregroundStyle(active ? .primary : .secondary)
+                                    .multilineTextAlignment(.center)
+                                if player.showTranslation && !line.translation.isEmpty {
+                                    Text(line.translation).font(.caption).foregroundStyle(.secondary)
+                                        .multilineTextAlignment(.center)
+                                }
+                            }
+                            .id(line.id)
+                            .onTapGesture { player.seek(to: line.time) }
+                        }
+                    }.padding(.horizontal, 28).padding(.vertical, 120)
+                }
+                .onChange(of: currentLineId) { id in
+                    if let id {
+                        withAnimation(.easeInOut(duration: 0.4)) { proxy.scrollTo(id, anchor: .center) }
+                    }
+                }
+            }
+        }
+    }
+    private var currentLineId: Double? {
+        player.lyrics.last { $0.time <= player.currentTime }?.id
     }
 }
