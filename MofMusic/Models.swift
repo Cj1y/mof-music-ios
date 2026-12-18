@@ -496,6 +496,7 @@ final class Player: ObservableObject {
     private var cacheTask: Task<Void, Never>?
     var onSongPlayed: ((Song) -> Void)?
     var cacheLimitBytes: () -> Int64 = { 2_000_000_000 }
+    var shouldAutoDownload: () -> Bool = { true }
     let songCache = DiskCache(name: "SongCache")
 
     init() {
@@ -620,6 +621,7 @@ final class Player: ObservableObject {
         cacheTask = Task {
             try? await Task.sleep(nanoseconds: 8_000_000_000)
             guard !Task.isCancelled, token == playToken, isPlaying else { return }
+            guard shouldAutoDownload() else { return }
             guard songCache.cachedURL(for: song.key) == nil else { return }
             var req = URLRequest(url: url)
             req.setValue(API.ua, forHTTPHeaderField: "User-Agent")
@@ -837,11 +839,12 @@ final class AppState: ObservableObject {
     // 默认预设（她 2026-12-18 定的）：没选过就按这些，选过记住选择
     @Published var songCoverOn: Bool = true     // 歌单内歌曲封面默认开
     @Published var favTarget: String = "mof"    // 收藏默认进 Mof歌单（选择栏左边）
-    @Published var homeMode: String = "推荐"     // 首页模式默认推荐
-    @Published var homeStyle: String = "默认"    // 首页样式默认「默认」
+    @Published var homeMode: String = "推荐"     // 主页模式默认推荐
+    @Published var homeStyle: String = "默认"    // 主页样式默认「默认」
     @Published var playerStyle: String = "经典"  // 播放器样式默认经典
     @Published var landStyle: String = "跟随"    // 横屏播放样式默认跟随
     @Published var lyricLeft: Bool = true       // 歌词居左默认开；封面页歌词常开、无开关
+    @Published var autoDownload: Bool = true    // 音频下载：播过的歌自动下载到本地，默认开
     @Published var toast: String = ""
 
     init() {
@@ -849,6 +852,7 @@ final class AppState: ObservableObject {
         player.cacheLimitBytes = { [weak self] in
             Int64((self?.cacheGB ?? 2) * 1_000_000_000)
         }
+        player.shouldAutoDownload = { [weak self] in self?.autoDownload ?? true }
         player.onSongPlayed = { [weak self] song in
             guard let self else { return }
             self.recent.removeAll { $0.key == song.key }
@@ -992,6 +996,7 @@ final class AppState: ObservableObject {
         d.set(playerStyle, forKey: "playerStyle")
         d.set(landStyle, forKey: "landStyle")
         d.set(lyricLeft, forKey: "lyricLeft")
+        d.set(autoDownload, forKey: "autoDownload")
         d.set(searchHistory, forKey: "searchHistory")
         func put<T: Encodable>(_ v: T, _ k: String) {
             if let data = try? JSONEncoder().encode(v) { d.set(data, forKey: k) }
@@ -1019,6 +1024,7 @@ final class AppState: ObservableObject {
         playerStyle = d.string(forKey: "playerStyle") ?? "经典"
         landStyle = d.string(forKey: "landStyle") ?? "跟随"
         lyricLeft = d.object(forKey: "lyricLeft") as? Bool ?? true
+        autoDownload = d.object(forKey: "autoDownload") as? Bool ?? true
         searchHistory = d.stringArray(forKey: "searchHistory") ?? []
         func get<T: Decodable>(_ k: String) -> T? {
             guard let data = d.data(forKey: k) else { return nil }
