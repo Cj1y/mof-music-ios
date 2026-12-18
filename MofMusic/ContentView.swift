@@ -48,14 +48,14 @@ private enum RuntimeGlass {
 /// 边和高光都由系统玻璃自己画。
 private final class RuntimeGlassView: UIVisualEffectView {
     private var installed = false
+    private let tint: UIColor?
 
-    init() {
+    init(tint: UIColor? = nil) {
+        self.tint = tint
         super.init(effect: nil)
         backgroundColor = .clear
-        layer.shadowColor = UIColor.black.cgColor
-        layer.shadowOpacity = 0.10
-        layer.shadowRadius = 12
-        layer.shadowOffset = CGSize(width: 0, height: 5)
+        // 不自己加阴影：系统玻璃自带阴影和高光，自己加的那层
+        // 就是看着假、影子不对的来源（更多圆那个影子）
     }
 
     required init?(coder: NSCoder) {
@@ -64,10 +64,6 @@ private final class RuntimeGlassView: UIVisualEffectView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        layer.shadowPath = UIBezierPath(
-            roundedRect: bounds,
-            cornerRadius: bounds.height / 2
-        ).cgPath
         // 玻璃要在有尺寸、已上屏后装，太早装系统会跳过不渲染
         guard !installed, bounds.width > 0, bounds.height > 0 else { return }
         installed = true
@@ -91,6 +87,13 @@ private final class RuntimeGlassView: UIVisualEffectView {
             let setInteractive = unsafeBitCast(effect.method(for: interactiveSel),
                                                to: SetInteractive.self)
             setInteractive(effect, interactiveSel, true)
+        }
+        // 主按钮那种带色的玻璃：颜色染进系统玻璃里，不是垫一块实色
+        if let tint, effect.responds(to: Selector(("setTintColor:"))) {
+            typealias SetTint = @convention(c) (AnyObject, Selector, UIColor) -> Void
+            let setTint = unsafeBitCast(effect.method(for: Selector(("setTintColor:"))),
+                                        to: SetTint.self)
+            setTint(effect, Selector(("setTintColor:")), tint)
         }
         self.effect = effect
         applyCapsuleCorners()
@@ -125,18 +128,24 @@ private final class RuntimeGlassView: UIVisualEffectView {
 }
 
 private struct RuntimeGlassCapsule: UIViewRepresentable {
+    var tint: UIColor? = nil
     func makeUIView(context: Context) -> RuntimeGlassView {
-        RuntimeGlassView()
+        RuntimeGlassView(tint: tint)
     }
     func updateUIView(_ uiView: RuntimeGlassView, context: Context) {}
 }
 
 struct GlassCapsule: ViewModifier {
+    var tint: Color? = nil
     @ViewBuilder
     func body(content: Content) -> some View {
 #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            content.glassEffect(.regular.interactive(), in: .capsule)
+            if let tint {
+                content.glassEffect(.regular.tint(tint).interactive(), in: .capsule)
+            } else {
+                content.glassEffect(.regular.interactive(), in: .capsule)
+            }
         } else {
             fallback(content)
         }
@@ -148,7 +157,9 @@ struct GlassCapsule: ViewModifier {
     private func fallback(_ content: Content) -> some View {
         if RuntimeGlass.isAvailable {
             // 旧 SDK + 新系统：运行时系统真玻璃，没有假边、假渐变
-            content.background { RuntimeGlassCapsule() }
+            content.background {
+                RuntimeGlassCapsule(tint: tint.map { UIColor($0) })
+            }
         } else {
             materialFallback(content)
         }
@@ -170,7 +181,7 @@ struct GlassCapsule: ViewModifier {
     }
 }
 extension View {
-    func glassCapsule() -> some View { modifier(GlassCapsule()) }
+    func glassCapsule(tint: Color? = nil) -> some View { modifier(GlassCapsule(tint: tint)) }
     /// 底栏两条玻璃放一个 GlassEffectContainer，系统一起渲染、能融合
     @ViewBuilder
     func glassContainer() -> some View {
@@ -298,9 +309,9 @@ struct ContentView: View {
         }
         .overlay(alignment: .top) {
             if !state.toast.isEmpty {
-                Text(state.toast).font(.subheadline).foregroundStyle(.white)
+                Text(state.toast).font(.subheadline).foregroundStyle(G.ink)
                     .padding(.horizontal, 16).padding(.vertical, 10)
-                    .background(Color.black.opacity(0.82), in: Capsule()).padding(.top, 8)
+                    .glassCapsule().padding(.top, 8)
             }
         }
     }
@@ -621,7 +632,7 @@ struct HomeView: View {
                                             .font(.system(size: 12, weight: .semibold))
                                             .foregroundStyle(G.bg)
                                             .padding(.horizontal, 12).frame(height: 32)
-                                            .background(G.ink, in: Capsule())
+                                            .glassCapsule(tint: G.ink)
                                     }
                                     .buttonStyle(.plain)
                                     .padding(.top, 12).padding(.bottom, 10).padding(.leading, 10)
@@ -815,7 +826,7 @@ struct SongListView: View {
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(G.bg)
                                 .padding(.horizontal, 16).frame(height: 38)
-                                .background(G.ink, in: Capsule())
+                                .glassCapsule(tint: G.ink)
                         }
                         .buttonStyle(.plain).disabled(songs.isEmpty)
                     }
@@ -891,7 +902,7 @@ struct NewPlaylistSheet: View {
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(canCreate ? Color.white : G.inkFaint)
                         .frame(width: 44, height: 44)
-                        .background(canCreate ? G.blue : G.cardSoft, in: Circle())
+                        .glassCapsule(tint: canCreate ? G.blue : nil)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
@@ -1279,33 +1290,15 @@ struct SearchView: View {
                         .padding(.horizontal, 18).frame(height: 48)
                         .glassCapsule()
                         .padding(.top, 6)
-                        // 第二栏：3 个音源，玻璃分段胶囊
-                        HStack(spacing: 0) {
-                            ForEach(Array([("网易云", "netease"), ("QQ音乐", "qq"), ("酷我", "kuwo")].enumerated()),
-                                    id: \.offset) { _, pair in
-                                let label = pair.0
-                                let value = pair.1
-                                Button {
-                                    source = value
-                                } label: {
-                                    Text(label)
-                                        .font(.system(size: 14, weight: source == value ? .semibold : .regular))
-                                        .foregroundStyle(G.ink)
-                                        .frame(maxWidth: .infinity).frame(height: 38)
-                                        .background {
-                                            if source == value {
-                                                Capsule(style: .continuous)
-                                                    .fill(G.card)
-                                                    .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
-                                            }
-                                        }
-                                        .contentShape(Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
+                        // 第二栏：3 个音源。用系统分段控件，iOS 27 上
+                        // 它本身就是系统真玻璃，不自己画选中胶囊
+                        Picker("音源", selection: $source) {
+                            Text("网易云").tag("netease")
+                            Text("QQ音乐").tag("qq")
+                            Text("酷我").tag("kuwo")
                         }
-                        .padding(4)
-                        .glassCapsule()
+                        .pickerStyle(.segmented)
+                        .frame(height: 44)
                         .padding(.top, 12)
                         .onChange(of: source) { _ in
                             Task { await loadHome() }
@@ -1446,7 +1439,7 @@ struct FlowChips: View {
                     Button { onTap(h) } label: {
                         Text(h).font(.system(size: 13)).foregroundStyle(G.ink)
                             .padding(.horizontal, 13).frame(height: 32)
-                            .background(G.cardSoft, in: Capsule())
+                            .glassCapsule()
                     }
                     .buttonStyle(.plain)
                 }
@@ -1509,7 +1502,7 @@ struct MineView: View {
                                     .font(.system(size: 14, weight: .semibold))
                                     .foregroundStyle(G.bg)
                                     .padding(.horizontal, 20).frame(height: 38)
-                                    .background(G.ink, in: Capsule())
+                                    .glassCapsule(tint: G.ink)
                                     .buttonStyle(.plain)
                             }
                         }
