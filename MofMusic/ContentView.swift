@@ -333,12 +333,6 @@ struct DockView: View {
                         .foregroundStyle(tab == i ? G.blue : G.ink)
                         .frame(maxWidth: .infinity)
                         .frame(height: 52)
-                        .background {
-                            if tab == i {
-                                Capsule(style: .continuous)
-                                    .fill(Color.primary.opacity(0.07))
-                            }
-                        }
                         .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
@@ -413,9 +407,12 @@ struct CoverImage: View {
                 Image(uiImage: shown).resizable().scaledToFill()
             } else {
                 ZStack {
-                    if onDark { Color.white.opacity(0.12) } else { G.cardSoft }
-                    Image(systemName: "music.note")
-                        .foregroundStyle(onDark ? Color.white.opacity(0.5) : G.inkFaint)
+                    // 播放页封面没出来时不摆灰块占位，背景直接透出来
+                    if !onDark {
+                        G.cardSoft
+                        Image(systemName: "music.note")
+                            .foregroundStyle(G.inkFaint)
+                    }
                 }
             }
         }
@@ -475,7 +472,7 @@ struct SongRow: View {
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(song.title).font(.system(size: 15, weight: now ? .semibold : .medium))
-                    .foregroundStyle(G.ink).lineLimit(1)
+                    .foregroundStyle(now ? G.blue : G.ink).lineLimit(1)
                 Text(song.artist).font(.system(size: 13))
                     .foregroundStyle(G.inkSoft).lineLimit(1)
             }
@@ -488,11 +485,6 @@ struct SongRow: View {
         }
         .padding(.vertical, 8)
         .padding(.horizontal, 12)
-        .background {
-            if now {
-                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(G.cardSoft)
-            }
-        }
         .contentShape(Rectangle())
     }
 }
@@ -2063,8 +2055,10 @@ struct PlayerView: View {
                     .ignoresSafeArea()
                 if let song = player.current, !song.cover.isEmpty {
                     // 背景只用小图虚化，不拿原图大图虚化（爆内存闪退）
-                    CoverImage(url: song.cover, size: 160, cornerRadius: 0, onDark: true)
-                        .scaleEffect(3.4)
+                    // 背景图铺满整屏再虚化；以前小图放大，方块边会露成灰块
+                    CoverImage(url: song.cover,
+                               size: max(geo.size.width, geo.size.height) * 1.15,
+                               cornerRadius: 0, onDark: true)
                         .blur(radius: 55)
                         .drawingGroup()
                         .opacity(minimal ? 0.75 : 0.6)
