@@ -22,7 +22,7 @@ struct ArtistPageView: View {
     init(artist: ArtistInfo, showPlayer: Binding<Bool>) {
         self.artist = artist
         self._showPlayer = showPlayer
-        let cached = PlaylistCache.cached("artist-\(artist.id)")
+        let cached = PlaylistCache.memory("artist-\(artist.id)") // 同上，磁盘走load()后台
         self._songs = State(initialValue: cached?.songs ?? [])
         self._cover = State(initialValue: artist.cover.isEmpty ? (cached?.cover ?? "") : artist.cover)
         self._loaded = State(initialValue: cached != nil)
@@ -101,7 +101,7 @@ struct ArtistPageView: View {
                         .padding(.top, 14).padding(.bottom, 10)
                         ScrollView(.horizontal, showsIndicators: false) {
                             LazyHStack(alignment: .top, spacing: 14) {
-                                ForEach(albums.prefix(20)) { album in
+                                ForEach(Array(albums.prefix(20).enumerated()), id: \.offset) { _, album in
                                     NavigationLink {
                                         AlbumDetailView(album: album, showPlayer: $showPlayer)
                                     } label: {
@@ -244,7 +244,7 @@ struct AlbumGridView: View {
                     LazyVGrid(columns: Array(repeating: GridItem(.fixed(cell), spacing: gap),
                                              count: cols),
                               alignment: .leading, spacing: 20) {
-                        ForEach(albums) { album in
+                        ForEach(Array(albums.enumerated()), id: \.offset) { _, album in
                             NavigationLink {
                                 AlbumDetailView(album: album, showPlayer: $showPlayer)
                             } label: {
@@ -465,10 +465,11 @@ struct WaterfallView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let w = geo.size.width
-            let h = geo.size.height
-            let cell = w / 4
-            let rows = Int(ceil(h / cell)) + 3
+            let w = max(geo.size.width, 1)
+            let h = max(geo.size.height, 1)
+            let cell = max(w / 4, 1)
+            // 尺寸为 0 时 h/cell 是无穷大，Int() 直接崩，先钳住
+            let rows = min(max(Int(ceil(h / cell)) + 3, 1), 40)
             ZStack {
                 Color.black.ignoresSafeArea()
                 if songs.isEmpty {
@@ -1284,9 +1285,9 @@ struct SearchPlayIntent: AppIntent {
     static var title: LocalizedStringResource = "搜歌播放"
     static var openAppWhenRun = true
     @Parameter(title: "歌曲", requestValueDialog: IntentDialog("想听什么歌？"))
-    var query: String
+    var query: String?
     @MainActor func perform() async throws -> some IntentResult {
-        let q = query.trimmingCharacters(in: .whitespaces)
+        let q = (query ?? "").trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty else { return .result() }
         var songs = await API.search(q, source: "netease")
         if songs.isEmpty { songs = await API.search(q, source: "kuwo") }

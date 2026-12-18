@@ -802,45 +802,82 @@ final class DiskCache {
         lock.lock(); defer { lock.unlock() }; return body()
     }
 
+    /// 旧账本可能有坏数（无穷大、负数、离谱大）：先洗干净，
+    /// 不然 Int64(坏数) 在启动时直接崩。
+    private static func cleanIndex(_ obj: [String: [Double]]) -> [String: [Double]] {
+        var out: [String: [Double]] = [:]
+        for (k, v) in obj where v.count >= 2 {
+            let size = v[0], used = v[1]
+            guard size.isFinite, used.isFinite, size > 0, size < 1e12 else { continue }
+            out[k] = [size, min(max(used, 0), 4_102_444_800)]
+        }
+        return out
+    }
+    static func safeBytes(_ v: Double) -> Int64 {
+        guard v.isFinite, v > 0 else { return 0 }
+        return Int64(min(v, 1e12))
+    }
+
     init(name: String) {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
         dir = base.appendingPathComponent(name, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         indexFile = dir.appendingPathComponent("index.json")
         if let data = try? Data(contentsOf: indexFile),
            let obj = try? JSONDecoder().decode([String: [Double]].self, from: data) {
-            index = obj.filter { $0.value.count >= 2 }
+            index = Self.cleanIndex(obj)
         }
         // 旧版账在 UserDefaults，搬过来，别让老缓存变没账
         if index.isEmpty,
            let data = UserDefaults.standard.data(forKey: "cache-index-\(name)"),
            let obj = try? JSONDecoder().decode([String: [Double]].self, from: data) {
-            index = obj.filter { $0.value.count >= 2 }
+            index = Self.cleanIndex(obj)
         }
-        // 以磁盘文件为准对账：文件在、账没有的补账（大小+修改时间）；
-        // 账在、文件没了的删账。文件名是 key 转义过的，反推回 key。
-        let fm = FileManager.default
-        let files = (try? fm.contentsOfDirectory(
-            at: dir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey])) ?? []
-        var onDisk: [String: [Double]] = [:]
-        for f in files where f.lastPathComponent != "index.json" {
-            let key = f.lastPathComponent
-                .replacingOccurrences(of: "_", with: ":")
-            // 上面把路径里的 _ 全换回 : 会误伤地址里的下划线，
-            // 所以优先用账里已有的 key 对文件名
-            let known = index.keys.first { fileName(for: $0) == f.lastPathComponent }
-            let vals = try? f.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-            let size = Double(vals?.fileSize ?? 0)
-            guard size > 0 else { continue }
-            let used = vals?.contentModificationDate?.timeIntervalSince1970
-                ?? Date().timeIntervalSince1970
-            onDisk[known ?? key] = [size, index[known ?? key]?.last ?? used]
-        }
-        index = onDisk
+        // 启动第一帧只认账本，不扫盘、不写盘：扫几百个文件 + 逐个
+        // 反推 key 是 O(n²)，还堵在 AppState 初始化里，启动慢/被杀
+        // 就像闪退。账本里的本地文件照样能直接用（peek 按文件名认）。
         knownKeys = Set(index.keys)
         knownFiles = Set(index.keys.map { fileName(for: $0) })
-        totalCached = index.values.reduce(0) { $0 + Int64($1.first ?? 0) }
-        saveLocked()
+        totalCached = index.values.reduce(0) { $0 + Self.safeBytes($1.first ?? 0) }
+        // 对账放后台：文件在、账没有的补账，数量不乱减；
+        // 只补不删，免得和正在存的新文件打架。
+        let snapshot = index
+        let dirURL = dir
+        Task.detached(priority: .utility) { [weak self] in
+            let fm = FileManager.default
+            let files = (try? fm.contentsOfDirectory(
+                at: dirURL, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey])) ?? []
+            // 文件名 -> 账里 key，一次建表，不逐文件扫全部 key
+            var byFile: [String: String] = [:]
+            for k in snapshot.keys {
+                byFile[k.replacingOccurrences(of: ":", with: "_")
+                    .replacingOccurrences(of: "/", with: "_")] = k
+            }
+            var found: [String: [Double]] = [:]
+            for f in files where f.lastPathComponent != "index.json" {
+                let vals = try? f.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                let size = Double(vals?.fileSize ?? 0)
+                guard size > 0, size < 1e12 else { continue }
+                let key = byFile[f.lastPathComponent]
+                    ?? f.lastPathComponent.replacingOccurrences(of: "_", with: ":")
+                let used = vals?.contentModificationDate?.timeIntervalSince1970
+                    ?? Date().timeIntervalSince1970
+                found[key] = [size, snapshot[key]?.last ?? used]
+            }
+            guard let self, !found.isEmpty else { return }
+            self.locked {
+                for (k, v) in found where self.index[k] == nil {
+                    self.index[k] = v
+                }
+                self.knownKeys = Set(self.index.keys)
+                self.knownFiles = Set(self.index.keys.map { self.fileName(for: $0) })
+                self.totalCached = self.index.values.reduce(0) {
+                    $0 + Self.safeBytes($1.first ?? 0)
+                }
+                self.saveLocked()
+            }
+        }
     }
 
     private func fileName(for key: String) -> String {
@@ -866,14 +903,14 @@ final class DiskCache {
     }
 
     func fileSize(for key: String) -> Int64 {
-        locked { Int64(index[key]?.first ?? 0) }
+        locked { Self.safeBytes(index[key]?.first ?? 0) }
     }
 
     func remove(_ key: String) {
         locked {
             try? FileManager.default.removeItem(at: fileURL(for: key))
             if let old = index.removeValue(forKey: key) {
-                totalCached -= Int64(old.first ?? 0)
+                totalCached -= Self.safeBytes(old.first ?? 0)
             }
             knownKeys.remove(key); knownFiles.remove(fileName(for: key))
             saveLocked()
@@ -895,7 +932,7 @@ final class DiskCache {
         let u = fileURL(for: key)
         try? data.write(to: u, options: .atomic)
         locked {
-            totalCached += Int64(data.count) - Int64(index[key]?.first ?? 0)
+            totalCached += Int64(data.count) - Self.safeBytes(index[key]?.first ?? 0)
             index[key] = [Double(data.count), Date().timeIntervalSince1970]
             knownKeys.insert(key); knownFiles.insert(fileName(for: key))
             saveLocked()
@@ -914,8 +951,8 @@ final class DiskCache {
         guard (try? FileManager.default.moveItem(at: src, to: u)) != nil else { return }
         let size = (try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? NSNumber)?.doubleValue ?? 0
         locked {
-            totalCached += Int64(size) - Int64(index[key]?.first ?? 0)
-            index[key] = [size, Date().timeIntervalSince1970]
+            totalCached += Self.safeBytes(size) - Self.safeBytes(index[key]?.first ?? 0)
+            index[key] = [min(max(size, 0), 1e12), Date().timeIntervalSince1970]
             knownKeys.insert(key); knownFiles.insert(fileName(for: key))
             saveLocked()
         }
@@ -946,7 +983,7 @@ final class DiskCache {
                 if total <= limitBytes { break }
                 if key == keepKey { continue }
                 try? FileManager.default.removeItem(at: fileURL(for: key))
-                total -= Int64(v.first ?? 0)
+                total -= Self.safeBytes(v.first ?? 0)
                 index.removeValue(forKey: key)
                 knownKeys.remove(key); knownFiles.remove(fileName(for: key))
             }
@@ -991,7 +1028,7 @@ func formatBytes(_ b: Int64) -> String {
 func downsampledImage(data: Data, maxPixel: CGFloat) -> UIImage? {
     let options: [CFString: Any] = [kCGImageSourceShouldCache: false]
     guard let src = CGImageSourceCreateWithData(data as CFData, options as CFDictionary) else {
-        return UIImage(data: data)
+        return data.count < 2_000_000 ? UIImage(data: data) : nil
     }
     let thumbOptions: [CFString: Any] = [
         kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -1000,7 +1037,8 @@ func downsampledImage(data: Data, maxPixel: CGFloat) -> UIImage? {
         kCGImageSourceThumbnailMaxPixelSize: max(32, maxPixel),
     ]
     guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOptions as CFDictionary) else {
-        return UIImage(data: data)
+        // 缩略失败不回退整张原图解码：大原图首屏一起解容易被系统杀
+        return data.count < 2_000_000 ? UIImage(data: data) : nil
     }
     return UIImage(cgImage: cg)
 }
@@ -1425,7 +1463,12 @@ final class AppState: ObservableObject {
         }
         player.shouldAutoDownload = { [weak self] in self?.autoDownload ?? true }
         if !uid.isEmpty {
-            Task { [weak self] in await self?.pullCloud() }
+            // 云端拉取等首帧画完再跑，不和启动渲染抢主线程，
+            // 也不在第一帧就改歌单列表
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                await self?.pullCloud()
+            }
         }
         player.onSongPlayed = { [weak self] song in
             guard let self else { return }
@@ -1508,7 +1551,7 @@ final class AppState: ObservableObject {
         uid = found
         nickname = result.nickname
         avatar = result.avatar
-        syncedPlaylists = result.playlists
+        syncedPlaylists = Self.cleanSynced(result.playlists)
         for p in result.playlists where syncEnabled[String(p.id)] == nil {
             syncEnabled[String(p.id)] = true
         }
@@ -1547,6 +1590,7 @@ final class AppState: ObservableObject {
         else { cloudPulled = true; return }
         cloudPulled = true
         guard !cloud.isEmpty else { return }
+        let cloud = Self.cleanLocalPlaylists(cloud)
         let localEmpty = localPlaylists.allSatisfy { $0.songs.isEmpty }
         if localEmpty {
             localPlaylists = cloud
@@ -1565,6 +1609,7 @@ final class AppState: ObservableObject {
                 merged.append(c)
             }
         }
+        merged = Self.cleanLocalPlaylists(merged)
         if merged != localPlaylists {
             localPlaylists = merged
             save()
@@ -1635,6 +1680,34 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// 旧数据/云端数据可能有重复 id、重复歌：列表 ForEach 撞 id
+    /// 在新系统上会直接崩。进状态前先去重合并，歌不丢。
+    static func cleanSongs(_ songs: [Song]) -> [Song] {
+        var seen = Set<String>()
+        return songs.filter { !$0.key.isEmpty && seen.insert($0.key).inserted }
+    }
+    static func cleanLocalPlaylists(_ lists: [LocalPlaylist]) -> [LocalPlaylist] {
+        var out: [LocalPlaylist] = []
+        var pos: [String: Int] = [:]
+        for var pl in lists {
+            if pl.id.isEmpty { pl.id = "mof-\(out.count)" }
+            pl.songs = cleanSongs(pl.songs)
+            if let i = pos[pl.id] {
+                let have = Set(out[i].songs.map { $0.key })
+                out[i].songs += pl.songs.filter { !have.contains($0.key) }
+            } else {
+                pos[pl.id] = out.count
+                out.append(pl)
+            }
+        }
+        return out.isEmpty
+            ? [LocalPlaylist(id: "mof-default", name: "Mof歌单", songs: [])] : out
+    }
+    static func cleanSynced(_ lists: [PlaylistInfo]) -> [PlaylistInfo] {
+        var seen = Set<Int64>()
+        return lists.filter { seen.insert($0.id).inserted }
+    }
+
     private func load() {
         let d = UserDefaults.standard
         uid = d.string(forKey: "uid") ?? ""
@@ -1657,11 +1730,18 @@ final class AppState: ObservableObject {
             guard let data = d.data(forKey: k) else { return nil }
             return try? JSONDecoder().decode(T.self, from: data)
         }
-        syncedPlaylists = get("syncedPlaylists") ?? []
+        syncedPlaylists = Self.cleanSynced(get("syncedPlaylists") ?? [])
         syncEnabled = get("syncEnabled") ?? [:]
-        localPlaylists = get("localPlaylists") ?? [LocalPlaylist(id: "mof-default", name: "Mof歌单", songs: [])]
-        favorites = get("favorites") ?? []
-        recent = get("recent") ?? []
+        localPlaylists = Self.cleanLocalPlaylists(
+            get("localPlaylists") ?? [LocalPlaylist(id: "mof-default", name: "Mof歌单", songs: [])])
+        favorites = Self.cleanSongs(get("favorites") ?? [])
+        recent = Array(Self.cleanSongs(get("recent") ?? []).prefix(100))
+        // 设置值洗一遍：怪值不让主页/播放页走进不存在的样式
+        if !["推荐", "我喜欢的音乐", "Mof歌单"].contains(homeMode) { homeMode = "推荐" }
+        if !["默认", "瀑布"].contains(homeStyle) { homeStyle = "默认" }
+        if !["经典", "极简"].contains(playerStyle) { playerStyle = "经典" }
+        if !["跟随", "空间", "蒙太奇"].contains(landStyle) { landStyle = "跟随" }
+        if !cacheGB.isFinite || cacheGB <= 0 || cacheGB > 20 { cacheGB = 2 }
     }
 
     func persist() { save() }

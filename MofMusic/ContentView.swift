@@ -62,12 +62,21 @@ private final class RuntimeGlassView: UIVisualEffectView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        // 玻璃要在有尺寸、已上屏后装，太早装系统会跳过不渲染
-        guard !installed, bounds.width > 0, bounds.height > 0 else { return }
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        // 不在第一帧 layoutSubviews 里装玻璃：那时改 effect 会
+        // 触发布局重入，旧 SDK 链接的包在 iOS 27 上风险最大。
+        // 等上屏后的下一轮 runloop 再装，首帧先稳稳画出来。
+        guard window != nil, !installed else { return }
         installed = true
-        installGlass()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.window != nil,
+                  self.bounds.width > 0, self.bounds.height > 0 else {
+                self?.installed = false
+                return
+            }
+            self.installGlass()
+        }
     }
 
     private func installGlass() {
@@ -80,8 +89,10 @@ private final class RuntimeGlassView: UIVisualEffectView {
         guard let effect = make(cls, makeSel, 0)?.takeUnretainedValue() as? UIVisualEffect else {
             return
         }
-        // 按下去有系统玻璃的缩放和高光反应
-        let interactiveSel = Selector(("setInteractive:"))
+        // 按下去有系统玻璃的缩放和高光反应（ObjC 属性名 interactive，
+        // 两个 setter 名字都试，哪个有调哪个）
+        let interactiveSel = effect.responds(to: Selector(("setInteractive:")))
+            ? Selector(("setInteractive:")) : Selector(("setIsInteractive:"))
         if effect.responds(to: interactiveSel) {
             typealias SetInteractive = @convention(c) (AnyObject, Selector, Bool) -> Void
             let setInteractive = unsafeBitCast(effect.method(for: interactiveSel),
@@ -279,10 +290,20 @@ struct ContentView: View {
     @State private var tab = 0
     var body: some View {
         TabView(selection: $tab) {
+            // 每页显式传，不靠 TabView 环境传递：哪页缺对象
+            // 都是启动就崩，显式传最稳
             HomeView(showPlayer: $showPlayer).tag(0)
+                .environmentObject(state).environmentObject(state.player)
+                .environmentObject(state.player.clock)
             PlaylistsView(showPlayer: $showPlayer).tag(1)
+                .environmentObject(state).environmentObject(state.player)
+                .environmentObject(state.player.clock)
             MineView(showPlayer: $showPlayer).tag(2)
+                .environmentObject(state).environmentObject(state.player)
+                .environmentObject(state.player.clock)
             SearchView(showPlayer: $showPlayer).tag(3)
+                .environmentObject(state).environmentObject(state.player)
+                .environmentObject(state.player.clock)
         }
         .toolbar(.hidden, for: .tabBar)
         // 底栏真悬浮：用 overlay 盖在内容上，内容从迷你播放器和底栏
@@ -295,6 +316,7 @@ struct ContentView: View {
             DockView(tab: $tab, showPlayer: $showPlayer)
                 .environmentObject(state)
                 .environmentObject(state.player)
+                .environmentObject(state.player.clock)
                 // 键盘弹起时底栏和迷你播放器不跟着抬，留在原地被键盘盖住。
                 // 新建歌单弹窗、搜索输入都一样。
                 .ignoresSafeArea(.keyboard, edges: .bottom)
@@ -467,7 +489,7 @@ struct CoverImage: View {
         guard !wantURL.isEmpty, let u = API.webURL(wantURL) else {
             image = nil; loadedURL = wantURL; return
         }
-        let maxPixel = min(size * 3, 900)
+        let maxPixel = min(size * 2, 640)
         if let hit = CoverMemory.cache.object(forKey: memoryKey as NSString) {
             image = hit
             loadedURL = wantURL
@@ -481,7 +503,7 @@ struct CoverImage: View {
         // 封面缓存不再自动清（以前 256MB 上限一到就删最久没用的，
         // 350 张过会儿变 200 多），只在设置里手动清除。
         let img = await CoverMemory.task(for: memKey) {
-            await Task.detached(priority: .userInitiated) { () -> UIImage? in
+            await Task.detached(priority: .utility) { () -> UIImage? in
                 var data = disk.data(for: key)
                 if data == nil {
                     var req = URLRequest(url: u)
@@ -569,7 +591,7 @@ struct SongCardList: View {
                         Button(state.isFavorite(song) ? "取消收藏" : "收藏") {
                             state.toggleFavorite(song)
                         }
-                        ForEach(state.localPlaylists) { pl in
+                        ForEach(Array(state.localPlaylists.enumerated()), id: \.offset) { _, pl in
                             Button("添加到 \(pl.name)") { state.addToLocalPlaylist(pl.id, song: song) }
                         }
                     }
@@ -636,7 +658,7 @@ struct HomeView: View {
                                 // 大图横滑（照 Apple Music 主页推荐大卡）
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     LazyHStack(alignment: .top, spacing: 16) {
-                                        ForEach(playlists) { pl in
+                                        ForEach(Array(playlists.enumerated()), id: \.offset) { _, pl in
                                             NavigationLink {
                                                 RemotePlaylistView(playlist: pl, showPlayer: $showPlayer)
                                             } label: {
@@ -1117,7 +1139,7 @@ struct PlaylistsView: View {
                             groupHead("网易云同步")
                             groupCard {
                                 let pls = state.syncedPlaylists.filter { state.syncEnabled[String($0.id)] ?? true }
-                                ForEach(Array(pls.enumerated()), id: \.element.id) { i, pl in
+                                ForEach(Array(pls.enumerated()), id: \.offset) { i, pl in
                                     NavigationLink {
                                         RemotePlaylistView(playlist: pl, showPlayer: $showPlayer)
                                     } label: {
@@ -1132,7 +1154,7 @@ struct PlaylistsView: View {
                         }
                         groupHead("Mof歌单")
                         groupCard {
-                            ForEach(Array(state.localPlaylists.enumerated()), id: \.element.id) { i, pl in
+                            ForEach(Array(state.localPlaylists.enumerated()), id: \.offset) { i, pl in
                                 NavigationLink {
                                     LocalPlaylistDetailView(playlistId: pl.id,
                                                             showPlayer: $showPlayer)
@@ -1176,10 +1198,10 @@ struct PlaylistsView: View {
                 .background(G.bg)
                 .toolbar(.hidden, for: .navigationBar)
                 .sheet(isPresented: $showNew) {
-                    NewPlaylistSheet().environmentObject(state)
+                    NewPlaylistSheet().environmentObject(state).environmentObject(state.player).environmentObject(state.player.clock)
                 }
                 .sheet(isPresented: $showImport) {
-                    ImportSheet().environmentObject(state)
+                    ImportSheet().environmentObject(state).environmentObject(state.player).environmentObject(state.player.clock)
                 }
                 .sheet(isPresented: $showExportAll) {
                     ExportSheet(text: state.exportText(), title: "全部歌单")
@@ -1261,7 +1283,7 @@ struct RemotePlaylistView: View {
         self.playlist = playlist
         self._showPlayer = showPlayer
         // 打开过就直接摆缓存整单，不转圈、不重新拉
-        let cached = PlaylistCache.cached("pl-\(playlist.id)")
+        let cached = PlaylistCache.memory("pl-\(playlist.id)") // init只看内存，磁盘缓存load()后台读，免得列表每次刷新同步解码近千首
         self._songs = State(initialValue: cached?.songs ?? [])
         self._cover = State(initialValue: playlist.cover.isEmpty ? (cached?.cover ?? "") : playlist.cover)
         self._loaded = State(initialValue: cached != nil)
@@ -1311,7 +1333,7 @@ struct ArtistView: View {
     init(artist: ArtistInfo, showPlayer: Binding<Bool>) {
         self.artist = artist
         self._showPlayer = showPlayer
-        let cached = PlaylistCache.cached("artist-\(artist.id)")
+        let cached = PlaylistCache.memory("artist-\(artist.id)") // 同上，磁盘走load()后台
         self._songs = State(initialValue: cached?.songs ?? [])
         self._cover = State(initialValue: artist.cover.isEmpty ? (cached?.cover ?? "") : artist.cover)
         self._loaded = State(initialValue: cached != nil)
@@ -1433,7 +1455,7 @@ struct SearchView: View {
                                 SectionHead(title: "艺人")
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     HStack(spacing: 18) {
-                                        ForEach(artists.prefix(8)) { artist in
+                                        ForEach(Array(artists.prefix(8).enumerated()), id: \.offset) { _, artist in
                                             NavigationLink {
                                                 ArtistPageView(artist: artist, showPlayer: $showPlayer)
                                             } label: {
@@ -1650,7 +1672,7 @@ struct MineView: View {
                 }
                 .background(G.bg)
                 .toolbar(.hidden, for: .navigationBar)
-                .sheet(isPresented: $showSync) { SyncView().environmentObject(state) }
+                .sheet(isPresented: $showSync) { SyncView().environmentObject(state).environmentObject(state.player).environmentObject(state.player.clock) }
                 .confirmationDialog("登出后只解绑 UID，已同步歌单保留。", isPresented: $showLogout) {
                     Button("登出", role: .destructive) { state.logout() }
                     Button("取消", role: .cancel) {}
@@ -1914,7 +1936,7 @@ struct SyncView: View {
                                 .padding(.horizontal, 20)
                             VStack(spacing: 0) {
                                 ForEach(Array(state.syncedPlaylists.enumerated()),
-                                        id: \.element.id) { index, pl in
+                                        id: \.offset) { index, pl in
                                     Toggle(pl.liked ? "我喜欢的音乐" : pl.name, isOn: Binding(
                                         get: { state.syncEnabled[String(pl.id)] ?? true },
                                         set: { state.syncEnabled[String(pl.id)] = $0; state.persist() }))
@@ -3020,7 +3042,7 @@ struct LyricsView: View {
                         Color.clear.frame(height: 320)
                             .contentShape(Rectangle())
                             .onTapGesture { onBlankTap() }
-                        ForEach(Array(player.lyrics.enumerated()), id: \.element.id) { i, line in
+                        ForEach(Array(player.lyrics.enumerated()), id: \.offset) { i, line in
                             let active = line.id == currentLineId
                             let size: CGFloat = landscape ? (active ? 26 : 19)
                                 : active ? (minimal ? 30 : 29)
