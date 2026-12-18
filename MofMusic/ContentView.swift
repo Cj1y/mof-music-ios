@@ -411,10 +411,15 @@ struct CoverImage: View {
     var cornerRadius: CGFloat? = nil
     var onDark: Bool = false
     @State private var image: UIImage?
-    private var memoryKey: String { url + "|" + String(Int(size)) }
+    @State private var loadedURL: String = ""
+    // 缓存只按封面地址记，不按尺寸：列表小图、播放页大图、横屏、
+    // 沉浸缩放用的是同一张，进播放页/转屏/缩放直接摆出来，不先空一下。
+    // 图不够大时先摆已有的，后台再解大图换上，只变清、不闪空。
+    private var memoryKey: String { url }
     var body: some View {
         Group {
-            if let shown = image ?? CoverMemory.cache.object(forKey: memoryKey as NSString) {
+            if let shown = (loadedURL == url ? image : nil)
+                ?? CoverMemory.cache.object(forKey: memoryKey as NSString) {
                 Image(uiImage: shown).resizable().scaledToFill()
             } else {
                 ZStack {
@@ -429,16 +434,22 @@ struct CoverImage: View {
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius ?? size * 0.16, style: .continuous))
-        .task(id: memoryKey) { await load() }
+        .transaction { $0.animation = nil }
+        .task(id: memoryKey + "|" + String(Int(size))) { await load() }
     }
     private func load() async {
-        guard !url.isEmpty, let u = API.webURL(url) else { image = nil; return }
+        let wantURL = url
+        guard !wantURL.isEmpty, let u = API.webURL(wantURL) else {
+            image = nil; loadedURL = wantURL; return
+        }
+        let maxPixel = min(size * 3, 900)
         if let hit = CoverMemory.cache.object(forKey: memoryKey as NSString) {
             image = hit
-            return
+            loadedURL = wantURL
+            // 已有图够大就不用再解；不够大先摆着，下面后台解大图换上
+            if hit.size.width * hit.scale >= maxPixel * 0.9 { return }
         }
-        let key = "cover:" + url
-        let maxPixel = min(size * 3, 900)
+        let key = "cover:" + wantURL
         let disk = state.coverCache
         let memKey = memoryKey
         // 读盘、下载、解码、存盘全在后台，主线程只收图：
@@ -460,8 +471,9 @@ struct CoverImage: View {
             CoverMemory.cache.setObject(decoded, forKey: memKey as NSString, cost: cost)
             return decoded
         }.value
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, wantURL == url, let img else { return }
         image = img
+        loadedURL = wantURL
     }
 }
 
