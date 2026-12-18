@@ -1586,11 +1586,11 @@ final class AppState: ObservableObject {
               let data = d["data"] as? [String: Any],
               let raw = data["localPlaylists"] as? [[String: Any]],
               let json = try? JSONSerialization.data(withJSONObject: raw),
-              let cloud = try? JSONDecoder().decode([LocalPlaylist].self, from: json)
+              let rawCloud = try? JSONDecoder().decode([LocalPlaylist].self, from: json)
         else { cloudPulled = true; return }
         cloudPulled = true
-        guard !cloud.isEmpty else { return }
-        let cloud = Self.cleanLocalPlaylists(cloud)
+        guard !rawCloud.isEmpty else { return }
+        let cloud = Self.cleanLocalPlaylists(rawCloud)
         let localEmpty = localPlaylists.allSatisfy { $0.songs.isEmpty }
         if localEmpty {
             localPlaylists = cloud
