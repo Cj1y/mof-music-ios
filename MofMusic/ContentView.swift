@@ -2133,6 +2133,7 @@ struct PlayerView: View {
 
                     if showLyrics {
                         LyricsView(minimal: minimal,
+                                   screenHeight: geo.size.height,
                                    anchorY: lyricAnchorY(geo, landscape: false),
                                    immersive: immersive,
                                    onInteract: { pokeImmersive() },
@@ -2477,6 +2478,7 @@ struct PlayerView: View {
 
                     VStack(spacing: 6) {
                         LyricsView(minimal: minimal, landscape: true,
+                                       screenHeight: geo.size.height,
                                        anchorY: lyricAnchorY(geo, landscape: true),
                                        immersive: immersive,
                                        onInteract: { pokeImmersive() },
@@ -2827,11 +2829,13 @@ struct LyricsView: View {
     @EnvironmentObject var clock: PlaybackClock
     var minimal: Bool = false
     var landscape: Bool = false
+    var screenHeight: CGFloat = 852
     var anchorY: CGFloat = 0.5
     var immersive: Bool = false
     var onInteract: () -> Void = {}
     var onBlankTap: () -> Void = {}
     @State private var lastInteract = Date.distantPast
+    @State private var viewportHeight: CGFloat = 0
     var body: some View {
         if player.lyrics.isEmpty {
             VStack { Spacer(); Text("暂无歌词").foregroundStyle(.white.opacity(0.62)); Spacer() }
@@ -2866,7 +2870,14 @@ struct LyricsView: View {
                                     }
                                 }
                                 .foregroundStyle(active ? .white : .white.opacity(0.52))
-                                .opacity(fade(index: i))
+                                // 虚化照网页：按行在可视区的位置淡，
+                                // 手动滚动时字滚到上下边自己变淡，
+                                // 只变淡不用模糊（模糊会漏色边）
+                                .modifier(LyricFadeModifier(
+                                    anchorY: anchorY,
+                                    screenHeight: screenHeight,
+                                    viewportHeight: viewportHeight,
+                                    fallbackOpacity: fade(index: i)))
                                 .contentShape(Rectangle())
                                 .onTapGesture {
                                     if !immersive { onInteract() }
@@ -2890,12 +2901,20 @@ struct LyricsView: View {
                             .onTapGesture { onBlankTap() }
                     }
                 }
+                .coordinateSpace(name: "lyricScroll")
+                .background {
+                    GeometryReader { g in
+                        Color.clear
+                            .onAppear { viewportHeight = g.size.height }
+                            .onChange(of: g.size.height) { viewportHeight = $0 }
+                    }
+                }
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 10)
                         .onChanged { _ in
-                            // 滑动歌词算操作，重新计时（节流，别每帧建任务）
-                            guard !immersive,
-                                  Date().timeIntervalSince(lastInteract) > 1 else { return }
+                            // 滑动歌词算操作：没沉浸重新计时，
+                            // 沉浸时滑动直接唤醒（照网页）
+                            guard Date().timeIntervalSince(lastInteract) > 1 else { return }
                             lastInteract = Date()
                             onInteract()
                         }
@@ -2936,5 +2955,32 @@ struct LyricsView: View {
         let d = min(1.0, Double(lines) * 62.0 / 298.0)
         let p = index > cur ? pow(d, 1.7) * 0.97 : pow(d, 1.2)
         return max(0, 1 - p)
+    }
+}
+
+
+/// 歌词虚化：按行中心离锚点（屏高 46%）的距离变淡，
+/// 淡出距离 = 屏高 35%，下方 pow(d,1.7)*0.97、上方 pow(d,1.2)，
+/// 和网页 updateLyricFade 一样。只改 opacity，不用 blur。
+/// iOS 17+ 用 visualEffect 跟滚动位置走，不刷状态、不卡列表；
+/// 旧系统退回按行距淡。
+struct LyricFadeModifier: ViewModifier {
+    let anchorY: CGFloat
+    let screenHeight: CGFloat
+    let viewportHeight: CGFloat
+    let fallbackOpacity: Double
+    func body(content: Content) -> some View {
+        if #available(iOS 17.0, *), viewportHeight > 0 {
+            content.visualEffect { effect, proxy in
+                let center = proxy.frame(in: .named("lyricScroll")).midY
+                let anchor = viewportHeight * anchorY
+                let half = max(screenHeight * 0.35, 1)
+                let d = min(1.0, Double(abs(center - anchor) / half))
+                let p = center > anchor ? pow(d, 1.7) * 0.97 : pow(d, 1.2)
+                return effect.opacity(max(0, 1 - p))
+            }
+        } else {
+            content.opacity(fallbackOpacity)
+        }
     }
 }
