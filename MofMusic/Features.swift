@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import AppIntents
+import NaturalLanguage
 
 // MARK: - 艺人页（照网页最新版）
 //
@@ -8,6 +9,60 @@ import AppIntents
 // 名字下方不写“艺人”小字；“专辑”横排 + 右上角四方块展开；
 // “全部歌曲”后面写 N 首，全部拿全、热门在前。
 // 加载时先摆已知头像名字 + 骨架行，不摆空框。
+
+
+/// 头图下沿渐变（艺人/专辑共用，照网页）：下半段轻轻压暗让
+/// 白名字易读，底边多档平滑化进页面底色，到底正好是底色，
+/// 和下方内容之间没有横线、没有硬边。以前一档黑 .55 直接跳
+/// 到底色 .96，下半段生硬发白、底边一条线。
+struct HeroFade: View {
+    var body: some View {
+        ZStack {
+            // 轻压暗：顶部一点（返回钮易读），中间透出原图，
+            // 名字一带压到 .32，往下慢慢松开
+            LinearGradient(
+                stops: [.init(color: .black.opacity(0.18), location: 0),
+                        .init(color: .clear, location: 0.28),
+                        .init(color: .clear, location: 0.52),
+                        .init(color: .black.opacity(0.14), location: 0.68),
+                        .init(color: .black.opacity(0.32), location: 0.80),
+                        .init(color: .black.opacity(0.26), location: 0.90),
+                        .init(color: .black.opacity(0.10), location: 0.97),
+                        .init(color: .clear, location: 1)],
+                startPoint: .top, endPoint: .bottom)
+            // 化进底色：多档缓入，最后一档正好整份底色，
+            // 接下方页面不留边
+            LinearGradient(
+                stops: [.init(color: G.bg.opacity(0), location: 0.70),
+                        .init(color: G.bg.opacity(0.08), location: 0.78),
+                        .init(color: G.bg.opacity(0.22), location: 0.85),
+                        .init(color: G.bg.opacity(0.45), location: 0.91),
+                        .init(color: G.bg.opacity(0.72), location: 0.96),
+                        .init(color: G.bg, location: 1)],
+                startPoint: .top, endPoint: .bottom)
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// 下拉头图拉伸填充（艺人/专辑共用）：往下拉时头图顶边钉在
+/// 屏顶、整图等比放大填满拉出来的那截，底边还和下面内容接上，
+/// 上方不再露黑块、没有硬边分割线。封面没出来时底下垫渐变，
+/// 也是渐变过渡，不是黑块。
+struct StretchyHero<Content: View>: View {
+    let width: CGFloat
+    let height: CGFloat
+    @ViewBuilder var content: (CGFloat) -> Content
+    var body: some View {
+        GeometryReader { proxy in
+            let stretch = max(0, proxy.frame(in: .global).minY)
+            content(height + stretch)
+                .frame(width: width, height: height + stretch)
+                .offset(y: -stretch)
+        }
+        .frame(width: width, height: height)
+    }
+}
 
 struct ArtistPageView: View {
     let artist: ArtistInfo
@@ -31,22 +86,26 @@ struct ArtistPageView: View {
     var body: some View {
         GeometryReader { geo in
             let landscape = geo.size.width > geo.size.height
+            let heroH = landscape ? geo.size.height * 0.72 : geo.size.width * 1.02
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     // 头图：封面铺满宽、高约半屏，下半段渐变压暗，
-                    // 名字和播放按钮压在下半段（照网页：名字下移）
+                    // 名字和播放按钮压在下半段（照网页：名字下移）；
+                    // 下拉时头图拉伸填充到屏顶，不露黑块
+                    StretchyHero(width: geo.size.width, height: heroH) { h in
                     ZStack(alignment: .bottomLeading) {
+                        LinearGradient(colors: [G.cardSoft, G.bg],
+                                       startPoint: .top, endPoint: .bottom)
+                            .frame(width: geo.size.width, height: h)
                         CoverImage(url: cover, size: geo.size.width,
                                    cornerRadius: 0, onDark: true)
-                            .frame(width: geo.size.width,
-                                   height: landscape ? geo.size.height * 0.72
-                                                     : geo.size.width * 1.02)
+                            .frame(width: geo.size.width, height: heroH)
                             .clipped()
-                        LinearGradient(
-                            stops: [.init(color: .clear, location: 0.42),
-                                    .init(color: .black.opacity(0.55), location: 0.82),
-                                    .init(color: G.bg.opacity(0.96), location: 1)],
-                            startPoint: .top, endPoint: .bottom)
+                            .scaleEffect(h / heroH, anchor: .top)
+                            .frame(width: geo.size.width, height: h, alignment: .top)
+                            .clipped()
+                        HeroFade()
+                            .frame(width: geo.size.width, height: h)
                         VStack(alignment: .leading, spacing: 12) {
                             Text(artist.name)
                                 .font(.system(size: 34, weight: .heavy))
@@ -71,9 +130,9 @@ struct ArtistPageView: View {
                         .padding(.horizontal, 16)
                         .padding(.bottom, 18)
                     }
-                    .frame(width: geo.size.width,
-                           height: landscape ? geo.size.height * 0.72
-                                             : geo.size.width * 1.02)
+                    .frame(width: geo.size.width, height: h)
+                    .clipped()
+                    }
 
                     if !albums.isEmpty {
                         HStack(alignment: .center) {
@@ -199,7 +258,8 @@ struct ArtistPageView: View {
             if cover.isEmpty { cover = cached.cover }
             loaded = true
         }
-        let fresh = await API.artistDetail(id: artist.id)
+        let fresh = await API.artistDetail(id: artist.id, name: artist.name,
+                                           alias: artist.alias)
         if !fresh.songs.isEmpty {
             if fresh.songs != songs { songs = fresh.songs }
             if cover.isEmpty { cover = fresh.cover }
@@ -254,9 +314,10 @@ struct AlbumGridView: View {
                                         .lineLimit(2)
                                         .multilineTextAlignment(.leading)
                                         .frame(width: cell, height: 38, alignment: .topLeading)
-                                    Text(album.yearText.isEmpty
-                                         ? "\(album.count) 首"
-                                         : "\(album.yearText) · \(album.count) 首")
+                                    Text([album.yearText,
+                                          album.count > 0 ? "\(album.count) 首" : ""]
+                                            .filter { !$0.isEmpty }
+                                            .joined(separator: " · "))
                                         .font(.system(size: 12))
                                         .foregroundStyle(G.inkFaint)
                                 }
@@ -281,26 +342,36 @@ struct AlbumDetailView: View {
     @Binding var showPlayer: Bool
     @EnvironmentObject var player: Player
     @State private var songs: [Song] = []
-    @State private var artistName = ""
+    @State private var artistName: String
     @State private var loaded = false
+
+    init(album: AlbumInfo, showPlayer: Binding<Bool>) {
+        self.album = album
+        self._showPlayer = showPlayer
+        self._artistName = State(initialValue: album.artist ?? "")
+    }
 
     var body: some View {
         GeometryReader { geo in
             let landscape = geo.size.width > geo.size.height
+            let heroH = landscape ? geo.size.height * 0.72 : geo.size.width * 1.02
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
+                    // 下拉时头图拉伸填充到屏顶，不露黑块（同艺人页）
+                    StretchyHero(width: geo.size.width, height: heroH) { h in
                     ZStack(alignment: .bottomLeading) {
+                        LinearGradient(colors: [G.cardSoft, G.bg],
+                                       startPoint: .top, endPoint: .bottom)
+                            .frame(width: geo.size.width, height: h)
                         CoverImage(url: album.cover, size: geo.size.width,
                                    cornerRadius: 0, onDark: true)
-                            .frame(width: geo.size.width,
-                                   height: landscape ? geo.size.height * 0.72
-                                                     : geo.size.width * 1.02)
+                            .frame(width: geo.size.width, height: heroH)
                             .clipped()
-                        LinearGradient(
-                            stops: [.init(color: .clear, location: 0.42),
-                                    .init(color: .black.opacity(0.55), location: 0.82),
-                                    .init(color: G.bg.opacity(0.96), location: 1)],
-                            startPoint: .top, endPoint: .bottom)
+                            .scaleEffect(h / heroH, anchor: .top)
+                            .frame(width: geo.size.width, height: h, alignment: .top)
+                            .clipped()
+                        HeroFade()
+                            .frame(width: geo.size.width, height: h)
                         VStack(alignment: .leading, spacing: 8) {
                             Text(album.name)
                                 .font(.system(size: 30, weight: .heavy))
@@ -332,9 +403,9 @@ struct AlbumDetailView: View {
                         .padding(.horizontal, 16)
                         .padding(.bottom, 18)
                     }
-                    .frame(width: geo.size.width,
-                           height: landscape ? geo.size.height * 0.72
-                                             : geo.size.width * 1.02)
+                    .frame(width: geo.size.width, height: h)
+                    .clipped()
+                    }
 
                     Group {
                         if !songs.isEmpty {
@@ -420,12 +491,13 @@ struct AlbumDetailView: View {
     }
 
     private func load() async {
-        let key = "album-\(album.id)"
+        // 缓存按来源分开：QQ 专辑和网易云专辑数字 id 可能撞
+        let key = "album-\(album.source ?? "netease")-\(album.remoteId ?? String(album.id))"
         if songs.isEmpty, let cached = await PlaylistCache.load(key) {
             songs = cached.songs
             loaded = true
         }
-        let fresh = await API.albumSongs(id: album.id)
+        let fresh = await API.albumSongs(album: album)
         if !fresh.songs.isEmpty {
             songs = fresh.songs
             PlaylistCache.save(key: key, name: fresh.name, cover: fresh.cover,
@@ -446,6 +518,88 @@ struct AlbumDetailView: View {
 // 白色遮罩；封面走本地缓存不闪不乱跳；点封面立刻播放并打开
 // 播放页、停在封面页。
 
+
+/// 瀑布的真滚动层：底栏折叠是系统行为，只认内容里真滚动的
+/// 手势。瀑布以前自绘拖动，系统看不见滚动，底栏不折叠。
+/// 这里垫一层看不见的系统滚动视图，手指拖墙就是拖它，
+/// 滚动量喂给瀑布；系统照图二折叠底栏、迷你胶囊居中，
+/// 往回滑/点底栏展开。老系统没有折叠，继续自绘拖动。
+private final class WaterfallProxyScrollView: UIScrollView {
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard window != nil else { return }
+        attachPanToHost()
+    }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        attachPanToHost()
+    }
+    /// 拖动手势挪到墙所在的宿主视图上：手指拖封面墙，
+    /// 系统滚动层跟着滚，底栏才知道在滚动。
+    private func attachPanToHost() {
+        var host: UIView? = superview
+        var v = superview
+        while let cur = v {
+            if NSStringFromClass(type(of: cur)).contains("Hosting") {
+                host = cur
+                break
+            }
+            v = cur.superview
+        }
+        guard let host, panGestureRecognizer.view !== host else { return }
+        host.addGestureRecognizer(panGestureRecognizer)
+    }
+}
+
+private struct WaterfallScrollProxy: UIViewRepresentable {
+    let offset: CGFloat
+    var onOffset: (CGFloat) -> Void
+    static let center: CGFloat = 200_000
+
+    final class Coordinator: NSObject, UIScrollViewDelegate {
+        var onOffset: (CGFloat) -> Void = { _ in }
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            onOffset(scrollView.contentOffset.y - WaterfallScrollProxy.center)
+        }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeUIView(context: Context) -> WaterfallProxyScrollView {
+        let view = WaterfallProxyScrollView()
+        view.backgroundColor = .clear
+        view.isOpaque = false
+        view.showsVerticalScrollIndicator = false
+        view.showsHorizontalScrollIndicator = false
+        view.alwaysBounceVertical = true
+        view.contentSize = CGSize(width: 1,
+                                  height: Self.center * 2)
+        view.contentOffset = CGPoint(x: 0,
+                                     y: Self.center + offset)
+        view.accessibilityElementsHidden = true
+        context.coordinator.onOffset = onOffset
+        view.delegate = context.coordinator
+        return view
+    }
+    func updateUIView(_ view: WaterfallProxyScrollView,
+                      context: Context) {
+        context.coordinator.onOffset = onOffset
+        // 转屏时 offset 按锚点换算过，滚动层要跟上，
+        // 不然下一次拖动从旧位置跳回去。平时 offset 就是
+        // 滚动层喂回来的，差值近 0，不会和拖动打架；
+        // 同步触发的回调值和 offset 相同，外层守卫挡住不回环。
+        let target = Self.center + offset
+        if abs(view.contentOffset.y - target) > 0.5 {
+            view.contentOffset = CGPoint(x: 0, y: target)
+        }
+    }
+    static func dismantleUIView(_ view: WaterfallProxyScrollView,
+                                coordinator: Coordinator) {
+        // 拖动手势摘下来，不留在宿主上继续滚隐藏的墙
+        view.panGestureRecognizer.view?
+            .removeGestureRecognizer(view.panGestureRecognizer)
+        view.delegate = nil
+    }
+}
+
 struct WaterfallView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
@@ -457,6 +611,15 @@ struct WaterfallView: View {
     @State private var velocity: CGFloat = 0
     @State private var inertiaTask: Task<Void, Never>?
     @State private var lastPrefetchRow = 0
+    @State private var lastSize: CGSize = .zero
+
+    /// iOS 26+ 用真滚动层喂系统折叠底栏；老系统自绘拖动
+    private var usesSystemScroll: Bool {
+#if compiler(>=6.2)
+        if #available(iOS 26.0, *) { return true }
+#endif
+        return false
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -464,18 +627,30 @@ struct WaterfallView: View {
             let h = max(geo.size.height, 1)
             let cell = max(w / 4, 1)
             // 尺寸为 0 时 h/cell 是无穷大，Int() 直接崩，先钳住。
-            // 屏幕外上下各多备 10 行：倾斜后下方不留空，
-            // 往下滑新行直接在，不等现画。
-            let rows = min(max(Int(ceil(h / cell)) + 10, 1), 48)
+            // 屏幕外多备几行：倾斜后下方不留空，新行在屏外就
+            // 摆好图，滑进来不闪。备太多行每帧重画几十格拖帧率。
+            let rows = min(max(Int(ceil(h / cell)) + 8, 1), 40)
             ZStack {
                 Color.black.ignoresSafeArea()
+                if usesSystemScroll {
+                    // 看不见的真滚动层垫在墙下，拖墙即滚它，
+                    // 系统底栏照图二折叠/展开
+                    WaterfallScrollProxy(offset: offset) { new in
+                        if abs(new - offset) > 0.01 {
+                            offset = new
+                            dragStart = new
+                        }
+                    }
+                    .frame(width: w, height: h)
+                }
                 if songs.isEmpty {
                     Text(state.isSynced ? "暂无封面" : "同步歌单后，这里会出现封面")
                         .font(.system(size: 15))
                         .foregroundStyle(.white.opacity(0.7))
                 } else {
-                    // 墙上下各多出 22% 屏高，倾斜后上下都不露边
-                    TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { _ in
+                    // 墙上下各多出 22% 屏高，倾斜后上下都不露边。
+                    // 不限帧率间隔：跟着屏幕刷新走，120Hz 屏就是 120 帧
+                    TimelineView(.animation) { _ in
                         HStack(alignment: .top, spacing: 0) {
                             ForEach(0..<4, id: \.self) { col in
                                 column(col, cell: cell, rows: rows, height: h)
@@ -515,27 +690,67 @@ struct WaterfallView: View {
                             velocity = 0
                         }
                         startInertia()
-                    }
+                    },
+                including: usesSystemScroll ? .none : .all
             )
             .onAppear {
+                lastSize = geo.size
                 record(offset)
                 // 墙上封面提前进缓存，滑到哪图都在：
-                // 先备前 160 首（约 40 行），滑着再往前备。
+                // 先备前 240 首（60 行），滑着再往前备。
                 Task { await API.prefetchPlayURLs(Array(songs.prefix(12))) }
-                prefetchCovers(start: 0, count: 160, cell: cell)
+                prefetchCovers(start: 0, count: 240, cell: cell)
             }
             // 单参数 onChange：两参数版是 iOS 17 API，部署目标 16 编不过
             .onChange(of: offset) { newValue in
-                // 每滑过 4 行，提前备后面 160 首封面
+                record(newValue)
+                // 每滑过 2 行就往滑动方向提前备 240 首，
+                // 快滑时图也赶在格子进屏之前解好
                 let row = Int(newValue / cell)
-                if abs(row - lastPrefetchRow) >= 4 {
+                if abs(row - lastPrefetchRow) >= 2 {
+                    let forward = row >= lastPrefetchRow
                     lastPrefetchRow = row
-                    prefetchCovers(start: max(row, 0) * 4,
-                                   count: 160, cell: cell)
+                    prefetchCovers(start: (forward ? row : row - 60) * 4,
+                                   count: 240, cell: cell)
                 }
+            }
+            // 横竖屏切换跟随：尺寸一变就按锚点换算位置，
+            // 转屏动画中间的每一档尺寸都换算，锚点行号全程
+            // 不变，来回转不跳、不重置、不漂移
+            .onChange(of: geo.size) { newSize in
+                followResize(from: lastSize, to: newSize)
+                lastSize = newSize
             }
         }
         .ignoresSafeArea()
+    }
+
+    /// 照网页：位置按格子数记不按像素记。锚点以最右边一列
+    /// 为准——竖屏取第 4.2 格处（右列错位 0.30 格，中心正好
+    /// 落在第 5 行），横屏把同一行放到屏幕中间。墙上下各多
+    /// 出 0.22 屏高，锚点换算要把这截算进去。历史位置、
+    /// 拖动起点、惯性速度同比例换算，列依次跟随不断档。
+    private func followResize(from old: CGSize, to new: CGSize) {
+        guard old.width > 0, old.height > 0,
+              new.width > 0, new.height > 0 else { return }
+        let oldCell = old.width / 4
+        let newCell = new.width / 4
+        guard abs(oldCell - newCell) > 0.01
+                || abs(old.height - new.height) > 0.5 else { return }
+        let anchorOld = old.width > old.height
+            ? old.height * 0.5 : oldCell * 4.2
+        let anchorNew = new.width > new.height
+            ? new.height * 0.5 : newCell * 4.2
+        // 锚点处右列的行号（带小数），转屏前后保持同一个：
+        // 行号 = (锚点 + 0.22 屏高 + offset) / 格子，照网页公式
+        let q = (anchorOld + old.height * 0.22 + offset) / oldCell
+        let newOffset = q * newCell - anchorNew - new.height * 0.22
+        let ratio = newCell / oldCell
+        let shift = newOffset - offset * ratio
+        history = history.map { ($0.0, $0.1 * ratio + shift) }
+        dragStart = dragStart * ratio + shift
+        velocity *= ratio
+        offset = newOffset
     }
 
     private func record(_ value: CGFloat) {
@@ -544,18 +759,25 @@ struct WaterfallView: View {
     }
 
     /// 提前把后面封面下好进内存+磁盘，和 CoverImage 同一条路：
-    /// 本地有就解码进内存，没有才下并存磁盘。6 路并行，不抢滑动。
+    /// 本地有就解码进内存，没有才下并存磁盘。8 路并行。
+    /// 解码到格子显示尺寸（×3）就够清，不解 600 大图：
+    /// 内存装得下几百张不互相顶掉，滑动时也不现解码。
+    /// 和格子共用同一份在途任务，同一张图不下两遍、解两遍。
     private func prefetchCovers(start: Int, count: Int, cell: CGFloat) {
         guard !songs.isEmpty else { return }
         let n = songs.count
-        let list = (0..<count).map { songs[(start + $0) % n] }
-        let maxPixel = min(max(cell * 3, 600), 900)
+        var seen = Set<String>()
+        let list = (0..<count).compactMap { i -> Song? in
+            let song = songs[((start + i) % n + n) % n]
+            return seen.insert(song.cover).inserted ? song : nil
+        }
+        let maxPixel = min(max((cell - 8) * 3, 320), 900)
         let disk = AppState.shared.coverCache
-        Task.detached(priority: .utility) {
+        Task.detached(priority: .medium) {
             await withTaskGroup(of: Void.self) { group in
                 var running = 0
                 for song in list {
-                    if running >= 6 {
+                    if running >= 8 {
                         await group.next()
                         running -= 1
                     }
@@ -568,29 +790,40 @@ struct WaterfallView: View {
                                                      pixels: maxPixel))
                         else { return }
                         let key = CoverMemory.normalize(raw)
-                        if CoverMemory.cache.object(
-                            forKey: key as NSString) != nil { return }
-                        let diskKey = "cover:" + key
-                        var data = disk.data(for: diskKey)
-                        if data == nil {
-                            var req = URLRequest(url: url)
-                            req.setValue(API.ua, forHTTPHeaderField: "User-Agent")
-                            data = try? await URLSession.shared.data(for: req).0
-                            if let data,
-                               let img = downsampledImage(data: data,
-                                                          maxPixel: 1200),
-                               let jpg = img.jpegData(compressionQuality: 0.9) {
-                                disk.store(data: jpg, for: diskKey)
-                            }
+                        if let hit = CoverMemory.cache.object(
+                            forKey: key as NSString),
+                           hit.size.width * hit.scale >= maxPixel * 0.9 {
+                            return
                         }
-                        guard let data,
-                              let decoded = downsampledImage(
-                                data: data, maxPixel: maxPixel)
-                        else { return }
-                        let cost = Int(decoded.size.width
-                                       * decoded.size.height * 4)
-                        CoverMemory.cache.setObject(
-                            decoded, forKey: key as NSString, cost: cost)
+                        _ = await CoverMemory.task(for: key) {
+                            await Task.detached(priority: .medium)
+                            { () -> UIImage? in
+                                let diskKey = "cover:" + key
+                                var data = disk.data(for: diskKey)
+                                if data == nil {
+                                    var req = URLRequest(url: url)
+                                    req.setValue(API.ua,
+                                                 forHTTPHeaderField: "User-Agent")
+                                    if let (rawData, resp) = try? await
+                                        URLSession.shared.data(for: req),
+                                       (resp as? HTTPURLResponse)?
+                                        .statusCode == 200,
+                                       let img = downsampledImage(
+                                        data: rawData, maxPixel: 900),
+                                       let jpg = img.jpegData(
+                                        compressionQuality: 0.9) {
+                                        data = jpg
+                                        disk.store(data: jpg, for: diskKey)
+                                    }
+                                }
+                                guard let data,
+                                      let decoded = downsampledImage(
+                                        data: data, maxPixel: maxPixel)
+                                else { return nil }
+                                CoverMemory.store(decoded, key: key)
+                                return decoded
+                            }.value
+                        }.value
                     }
                 }
             }
@@ -621,12 +854,14 @@ struct WaterfallView: View {
     private func startInertia() {
         inertiaTask?.cancel()
         inertiaTask = Task { @MainActor in
+            // 120Hz 步进：velocity 是每 60 帧的位移，拆成两步走，
+            // 衰减也拆半，滑行距离和手感不变、帧率翻倍
             while !Task.isCancelled, abs(velocity) > 0.15 {
-                offset += velocity
+                offset += velocity * 0.5
                 dragStart = offset
                 record(offset)
-                velocity *= 0.94
-                try? await Task.sleep(nanoseconds: 16_000_000)
+                velocity *= 0.9695
+                try? await Task.sleep(nanoseconds: 8_333_333)
             }
         }
     }
@@ -638,30 +873,17 @@ struct WaterfallView: View {
         let base = colOff / cell + CGFloat(col) * 0.10
         let firstRow = Int(floor(base)) - 1
         VStack(spacing: 0) {
-            ForEach(0..<rows, id: \.self) { r in
-                let row = firstRow + r
+            // 格子认绝对行号，不认位置：滑过一行时已有格子带着
+            // 自己的图一起走，只新建进屏外那一行。以前认位置，
+            // 每滑一行整列格子全换歌、全重载，黑格闪、图迟到。
+            ForEach(firstRow..<(firstRow + rows), id: \.self) { row in
                 let idx = songIndex(col: col, row: row)
-                let song = songs[idx]
-                ZStack {
-                    CoverImage(url: song.cover, size: cell - 8,
-                               cornerRadius: (cell - 8) * 0.18, onDark: true)
-                    // 封面内周围轻微白色遮罩：中心透明、边缘白 0.28
-                    RadialGradient(
-                        stops: [.init(color: .clear, location: 0.58),
-                                .init(color: .white.opacity(0.28), location: 1)],
-                        center: .center, startRadius: 0, endRadius: cell * 0.72)
-                        .frame(width: cell - 8, height: cell - 8)
-                        .clipShape(RoundedRectangle(cornerRadius: (cell - 8) * 0.18,
-                                                    style: .continuous))
-                        .allowsHitTesting(false)
-                }
-                .frame(width: cell, height: cell)
-                .contentShape(Rectangle())
-                .onTapGesture {
+                WaterfallCell(cover: songs[idx].cover, cell: cell, idx: idx) {
                     // 点封面立刻播放，队列换成墙上这份，停在封面页
                     player.play(songs: songs, startAt: idx)
                     showPlayer = true
                 }
+                .equatable()
             }
         }
         .offset(y: -(base - CGFloat(firstRow)) * cell)
@@ -673,6 +895,39 @@ struct WaterfallView: View {
         let n = songs.count
         let raw = row * 4 + col
         return ((raw % n) + n) % n
+    }
+}
+
+/// 瀑布一格。等值判断只看封面/尺寸/序号：滑动时墙每帧重排位置，
+/// 格子内容没变就不重画，120 帧只动位置、不重建几十个格子。
+private struct WaterfallCell: View, Equatable {
+    let cover: String
+    let cell: CGFloat
+    let idx: Int
+    let onTap: () -> Void
+    static func == (a: WaterfallCell, b: WaterfallCell) -> Bool {
+        a.cover == b.cover && a.cell == b.cell && a.idx == b.idx
+    }
+    var body: some View {
+        ZStack {
+            // 解码到显示尺寸×3 就够清，不拿 600 大图拖内存和帧率；
+            // 已缓存直接摆，新图下好才换上，不闪空、不串图
+            CoverImage(url: cover, size: cell - 8,
+                       cornerRadius: (cell - 8) * 0.18, onDark: true,
+                       minPixel: (cell - 8) * 3)
+            // 封面内周围轻微白色遮罩：中心透明、边缘白 0.28
+            RadialGradient(
+                stops: [.init(color: .clear, location: 0.58),
+                        .init(color: .white.opacity(0.28), location: 1)],
+                center: .center, startRadius: 0, endRadius: cell * 0.72)
+                .frame(width: cell - 8, height: cell - 8)
+                .clipShape(RoundedRectangle(cornerRadius: (cell - 8) * 0.18,
+                                            style: .continuous))
+                .allowsHitTesting(false)
+        }
+        .frame(width: cell, height: cell)
+        .contentShape(Rectangle())
+        .onTapGesture { onTap() }
     }
 }
 
@@ -956,6 +1211,10 @@ struct MontagePlayerView: View {
     var onClose: () -> Void = {}
     @State private var bgColor = Color(red: 0.91, green: 0, blue: 0.05)  // #E8000D
     @State private var darkText = true
+    // clock 0.5 秒才跳一次，逐词蹦出要靠锚点往前推时间，
+    // 不然几个词挤在同一拍一起蹦（网页是逐帧跟唱）。
+    @State private var anchorTime: Double = 0
+    @State private var anchorDate = Date()
 
     private var currentLine: LyricLine? {
         player.lyrics.last { $0.time <= clock.time }
@@ -969,46 +1228,232 @@ struct MontagePlayerView: View {
         return player.lyrics[i + 1].time
     }
 
-    /// 按词语拆：英文按单词，中文两三字一蹦（常见词尾粘连）
-    static func splitWords(_ text: String) -> [String] {
-        var words: [String] = []
-        var buf = ""
-        func flush() { if !buf.isEmpty { words.append(buf); buf = "" } }
-        for ch in text {
-            if ch == " " { flush(); continue }
-            if ch.isASCII {
-                buf.append(ch)
-            } else {
-                if buf.last?.isASCII == true { flush() }
-                buf.append(ch)
-                // 两三字一词：攒到 3 字，或 2 字且下一字是新词头时断
-                if buf.count >= 3 { flush() }
+    // MARK: 拆词（照网页 redSegment + redMergeToks）
+    //
+    // 先用系统分词（和网页 Intl.Segmenter 同源），分不出来
+    // 用网页那份词表兜底，再按网页规矩并碎词。旧版三字一刀
+    // 切，全是三四字同档大小，看着就是整句一样大居中。
+
+    struct Tok {
+        var text: String
+        var index: Int   // 在原句里的字位置，逐字时间靠它对
+    }
+
+    private static let dict: Set<String> = Set(
+        ("跨越 四季 为了 找到 喜欢 夜空 最亮 少年 维持 烦恼 漫长 季节 我们 你们 他们 她们 自己 慢慢 走散 能不能 一首歌 时间 可爱 女人 月亮 代表 朋友 一生 一起 那些 日子 不再 一句话 一辈子 红尘 来去 一场 天涯 何处 芳草 只想 在一起 不一样 后来 总算 学会 如何 可惜 早已 消失 人海 积蓄 漂洋 过海 愿意 忘记 姓名 就算 一秒 停留 世界 不可惜 爱情 梦想 心里 眼里 天空 大海 远方 故事 曾经 现在 明天 昨天 今天 永远 幸福 快乐 悲伤 眼泪 微笑 拥抱 温暖 孤单 寂寞 思念 等待 离开 回来 出现 消失 变成 知道 明白 相信 希望 觉得 以为 还是 或者 因为 所以 但是 如果 虽然 已经 正在 可以 应该 需要 想要 能够 不能 不要 没有 不是 什么 怎么 为什么 哪里 这里 那里 时候 地方 样子 声音 阳光 月光 星星 云朵 雨水 雪花 春天 夏日 秋天 冬天 清晨 黄昏 夜晚 凌晨 城市 街道 房间 窗外 门口 路口 车站 机场 海边 山顶 河边 桥上 灯火 人群 少女 孩子 母亲 父亲 老师 学生 歌手 演员 英雄 青春 年华 岁月 时光 记忆 回忆 往事 前尘 旧梦 新歌 老歌 情歌 旋律 节奏 歌声 舞台 掌声 鲜花 玫瑰 百合 牡丹 梅花 桃花 樱花 枫叶 落叶 飞鸟 蝴蝶 蜜蜂 蜻蜓 猫咪 小狗 骏马 雄鹰 鲸鱼 海豚 彩虹 闪电 雷声 风雨 雪山 草原 沙漠 森林 湖泊 岛屿 港湾 码头 灯塔 帆船 火车 飞机 汽车 单车 地铁 咖啡 奶茶 啤酒 红酒 蛋糕 糖果 巧克力 草莓 西瓜 苹果 香蕉 葡萄 柠檬 蜂蜜 牛奶 面包 米饭 面条 饺子 包子 火锅 烧烤 中国 一个 流泪 独自 天亮 心太软")
+            .split(separator: " ").map(String.init))
+
+    private static func isCJK(_ ch: Character) -> Bool {
+        ch.unicodeScalars.first.map { (0x4E00...0x9FFF).contains($0.value) } ?? false
+    }
+    private static func isWordChar(_ ch: Character) -> Bool {
+        ch.isLetter || ch.isNumber
+    }
+
+    /// 词表兜底拆词（照网页 redSegFallback）
+    private static func dictSegment(_ text: String) -> [Tok] {
+        let chars = Array(text)
+        var out: [Tok] = []
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if ch.isASCII && isWordChar(ch) {
+                var j = i + 1
+                while j < chars.count,
+                      (chars[j].isASCII && isWordChar(chars[j]))
+                        || chars[j] == "'" || chars[j] == "’" || chars[j] == "-" {
+                    j += 1
+                }
+                out.append(Tok(text: String(chars[i..<j]), index: i))
+                i = j
+                continue
+            }
+            if isCJK(ch) {
+                var hit = ""
+                var n = min(4, chars.count - i)
+                while n >= 2 {
+                    let w = String(chars[i..<(i + n)])
+                    if dict.contains(w) { hit = w; break }
+                    n -= 1
+                }
+                if !hit.isEmpty {
+                    out.append(Tok(text: hit, index: i))
+                    i += hit.count
+                } else {
+                    out.append(Tok(text: String(ch), index: i))
+                    i += 1
+                }
+                continue
+            }
+            i += 1
+        }
+        return out
+    }
+
+    /// 系统分词（照网页 Segmenter 优先）；分不碎就退词表
+    private static func segment(_ text: String) -> [Tok] {
+        let tokenizer = NLTokenizer(unit: .word)
+        tokenizer.string = text
+        tokenizer.setLanguage(.simplifiedChinese)
+        var out: [Tok] = []
+        for range in tokenizer.tokens(for: text.startIndex..<text.endIndex) {
+            let piece = String(text[range])
+            guard piece.contains(where: { isWordChar($0) }) else { continue }
+            let idx = text.distance(from: text.startIndex, to: range.lowerBound)
+            out.append(Tok(text: piece, index: idx))
+        }
+        let cjkCount = text.filter { isCJK($0) }.count
+        if out.count <= 1 && cjkCount > 4 { return dictSegment(text) }
+        return out.isEmpty ? dictSegment(text) : out
+    }
+
+    /// 并碎词（照网页 redMergeToks：代词组拆开、单字实词并、
+    /// 助词贴回、只/最/不/没 贴向后、介词贴代词）
+    private static func mergeToks(_ toks: [Tok]) -> [Tok] {
+        var arr: [Tok] = []
+        for tk in toks {
+            let t = Array(tk.text)
+            if t.count == 2, "我你他她".contains(t[0]),
+               "我你他她它在为和跟对给".contains(t[1]) {
+                arr.append(Tok(text: String(t[0]), index: tk.index))
+                arr.append(Tok(text: String(t[1]), index: tk.index + 1))
+                continue
+            }
+            if t.count >= 3, "我你他她".contains(t[0]),
+               "我你他她它".contains(t[t.count - 1]), t[t.count - 1] != "们" {
+                arr.append(Tok(text: String(t[0]), index: tk.index))
+                arr.append(Tok(text: String(t[1..<(t.count - 1)]),
+                               index: tk.index + 1))
+                arr.append(Tok(text: String(t[t.count - 1]),
+                               index: tk.index + t.count - 1))
+                continue
+            }
+            arr.append(tk)
+        }
+        let keep = "我你他她它谁能会要想愿敢肯就也都还又再才很太真更最只不没别在为和与跟对从到把被让给向往朝是有的了着地得呢吗吧啊呀哦嗯里中上下前后内外"
+        var out: [Tok] = []
+        var i = 0
+        while i < arr.count {
+            let a = arr[i]
+            if i + 1 < arr.count {
+                let b = arr[i + 1]
+                if a.text.count == 1, b.text.count == 1,
+                   let ac = a.text.first, let bc = b.text.first,
+                   isCJK(ac), isCJK(bc),
+                   !keep.contains(ac), !keep.contains(bc) {
+                    out.append(Tok(text: a.text + b.text, index: a.index))
+                    i += 2
+                    continue
+                }
+            }
+            out.append(a)
+            i += 1
+        }
+        arr = out
+        out = []
+        for tk in arr {
+            if tk.text.count == 1, var prev = out.last {
+                let t = tk.text
+                let tc = Array(t)[0]
+                if "了着过地得的里中".contains(tc),
+                   (!"我你他她它".contains(prev.text) || prev.text.count > 1) {
+                    prev.text += t
+                    out[out.count - 1] = prev
+                    continue
+                }
+                if !keep.contains(tc), prev.text.count == 2,
+                   let first = prev.text.first, "一这那每哪".contains(first) {
+                    prev.text += t
+                    out[out.count - 1] = prev
+                    continue
+                }
+                if !keep.contains(tc), let last = prev.text.last,
+                   "太很更最真".contains(last), prev.text.count <= 3 {
+                    prev.text += t
+                    out[out.count - 1] = prev
+                    continue
+                }
+                if !keep.contains(tc),
+                   (prev.text == "怎么" || prev.text == "什么") {
+                    prev.text += t
+                    out[out.count - 1] = prev
+                    continue
+                }
+            }
+            out.append(tk)
+        }
+        arr = out
+        out = []
+        i = 0
+        while i < arr.count {
+            let a = arr[i]
+            if i + 1 < arr.count {
+                let b = arr[i + 1]
+                if a.text.count == 1, let ac = a.text.first,
+                   "只最不没".contains(ac),
+                   a.text.count + b.text.count <= 4,
+                   let bc = b.text.first, isCJK(bc) {
+                    out.append(Tok(text: a.text + b.text, index: a.index))
+                    i += 2
+                    continue
+                }
+                if a.text.count == 1, let ac = a.text.first,
+                   "为和对跟给".contains(ac),
+                   ["我", "你", "他", "她", "它",
+                    "我们", "你们", "他们", "她们"].contains(b.text) {
+                    out.append(Tok(text: a.text + b.text, index: a.index))
+                    i += 2
+                    continue
+                }
+            }
+            out.append(a)
+            i += 1
+        }
+        return out
+    }
+
+    static func tokens(_ text: String) -> [Tok] {
+        let toks = mergeToks(segment(text))
+        if !toks.isEmpty { return toks }
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        return trimmed.isEmpty ? [] : [Tok(text: trimmed, index: 0)]
+    }
+
+    /// 每词蹦出时间：有逐字时间取词组首字时间；
+    /// 没有把一句时间按词长分给每个词（照网页 redTokens）
+    private func tokenTimes(_ toks: [Tok], line: LyricLine?,
+                            start: Double, span: Double) -> [Double] {
+        guard let line else { return toks.map { _ in -1 } }  // 前奏歌名全显
+        if line.words.count > 1 {
+            var offs: [Int] = []
+            var full = 0
+            for w in line.words { offs.append(full); full += w.text.count }
+            return toks.map { tk in
+                var t = start
+                for (j, off) in offs.enumerated() {
+                    if off <= tk.index { t = line.words[j].start } else { break }
+                }
+                return t
             }
         }
-        flush()
-        // 把单字粘到前一个词尾（了/的/能/你 这类不单独蹦太碎）
-        var merged: [String] = []
-        for w in words {
-            if w.count == 1, let last = merged.last, last.count < 4,
-               !"我你他她它".contains(w) {
-                merged[merged.count - 1] = last + w
-            } else {
-                merged.append(w)
-            }
+        let total = max(toks.reduce(0) { $0 + max(1, $1.text.count) }, 1)
+        var acc = 0
+        return toks.map { tk in
+            defer { acc += max(1, tk.text.count) }
+            return start + span * Double(acc) / Double(total)
         }
-        return merged.isEmpty ? [text] : merged
     }
 
     var body: some View {
         GeometryReader { geo in
             let line = currentLine
             let text = line?.text ?? player.current?.title ?? ""
-            let words = Self.splitWords(text)
+            let toks = Self.tokens(text)
             let start = line?.time ?? 0
             let span = min(max(lineEnd - start, 0.8), 9)
             ZStack(alignment: .bottomLeading) {
                 bgColor.ignoresSafeArea()
-                // 网页同款极轻明暗：中间微亮、边缘微暗
+                // 网页同款极轻明暗：中间微亮、边缘微暗 + 轻暗角
                 RadialGradient(
                     colors: [.white.opacity(0.10), .clear,
                              .black.opacity(0.10)],
@@ -1016,17 +1461,28 @@ struct MontagePlayerView: View {
                     startRadius: 0,
                     endRadius: max(geo.size.width, geo.size.height) * 0.75)
                     .ignoresSafeArea()
-                // 词横着散开铺满全屏（照网页 flex 满宽换行），
-                // 不是一列竖排挤在中间；整句塞进安全边距不出屏
-                wordBlock(words: words, line: line, start: start,
+                RadialGradient(
+                    colors: [.clear, .black.opacity(0.16)],
+                    center: .center,
+                    startRadius: min(geo.size.width, geo.size.height) * 0.55,
+                    endRadius: max(geo.size.width, geo.size.height) * 0.72)
+                    .ignoresSafeArea()
+                wordBlock(toks: toks, line: line, start: start,
                           span: span, geo: geo)
                     .frame(width: geo.size.width, height: geo.size.height)
                 if let song = player.current {
-                    Text("\(song.title) — \(song.artist)")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(darkText ? Color.black.opacity(0.75)
-                                                  : Color.white.opacity(0.8))
-                        .padding(.leading, 28).padding(.bottom, 22)
+                    Text("\(song.title) — \(song.artist)".uppercased())
+                        .font(.system(size: 13, weight: .heavy))
+                        .tracking(1.8)
+                        .foregroundStyle(darkText
+                            ? Color.black.opacity(0.72)
+                            : Color.white.opacity(0.78))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: geo.size.width * 0.6,
+                               alignment: .leading)
+                        .padding(.leading, geo.size.width * 0.05)
+                        .padding(.bottom, geo.size.height * 0.045)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
@@ -1044,73 +1500,23 @@ struct MontagePlayerView: View {
                     }
             )
             .task(id: player.current?.key ?? "") { await loadColor() }
+            .onChange(of: clock.time) { newTime in
+                anchorTime = newTime
+                anchorDate = Date()
+            }
+            .onChange(of: player.isPlaying) { _ in
+                anchorTime = clock.time
+                anchorDate = Date()
+            }
+            .onAppear {
+                anchorTime = clock.time
+                anchorDate = Date()
+            }
         }
         .ignoresSafeArea()
     }
 
-    @ViewBuilder
-    private func wordBlock(words: [String], line: LyricLine?,
-                           start: Double, span: Double,
-                           geo: GeometryProxy) -> some View {
-        let vh = geo.size.height / 100
-        let seq = line?.seq ?? 0
-        // 每句对齐轮换：左/右/居中（照网页 idx%3）
-        let align: MontageFlowLayout.Align = {
-            switch seq % 3 {
-            case 1: return .trailing
-            case 2: return .center
-            default: return .leading
-            }
-        }()
-        let times = wordTimes(words: words, line: line, start: start, span: span)
-        // 先估整句排满宽后的总高，长句整体缩小塞进屏内（照网页镜头 fit）
-        let fitScale = montageFitScale(words: words, seq: seq, geo: geo)
-        // 镜头小幅游走：慢慢平移+轻转，幅度留在边距空隙里不出屏
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
-            let t = ctx.date.timeIntervalSinceReferenceDate
-            let camX = sin(t * 0.23 + Double(seq)) * min(10, geo.size.width * 0.012)
-            let camY = cos(t * 0.19 + Double(seq) * 0.7) * min(6, geo.size.height * 0.015)
-            let camR = sin(t * 0.15 + Double(seq)) * 0.7
-            MontageFlowLayout(align: align,
-                              spacingX: vh * 3.4, spacingY: vh * 0.8) {
-                ForEach(Array(words.enumerated()), id: \.offset) { i, word in
-                    let shown = clock.time >= times[i]
-                    let h1 = montageHash(seq * 37 + i * 11 + 3)
-                    let h2 = montageHash(seq * 53 + i * 17 + 7)
-                    Text(word.uppercased())
-                        .font(.system(size: wordSize(word, h1: h1, h2: h2, vh: vh),
-                                      weight: .black))
-                        .tracking(-0.5)
-                        .foregroundStyle(darkText
-                            ? Color(red: 0.02, green: 0.02, blue: 0.02)
-                            : Color(red: 0.96, green: 0.96, blue: 0.97))
-                        .lineLimit(1)
-                        .fixedSize()
-                        .offset(y: shown ? (h2 - 0.5) * 5 * vh : 26)
-                        .rotationEffect(.degrees((h1 - 0.5) * 3))
-                        .opacity(shown ? 1 : 0)
-                        .scaleEffect(shown ? 1 : 0.55)
-                        .animation(.timingCurve(0.16, 1.35, 0.3, 1,
-                                                duration: 0.34),
-                                   value: shown)
-                }
-            }
-            .padding(.horizontal, geo.size.width * 0.05)
-            .padding(.vertical, geo.size.height * 0.04)
-            .frame(width: geo.size.width, height: geo.size.height)
-            .scaleEffect(fitScale)
-            .rotationEffect(.degrees(camR))
-            .offset(x: camX, y: camY)
-        }
-    }
-
-    private func montageHash(_ n: Int) -> Double {
-        let x = sin(Double(n) * 127.1 + 311.7) * 43758.5453
-        return x - floor(x)
-    }
-
-    /// 词大小照网页 vh 分档 + 哈希错落：重点短词巨大，
-    /// 不是每词一样大排一列。
+    /// 词大小照网页 vh 分档 + 哈希错落：重点短词巨大
     private func wordSize(_ word: String, h1: Double, h2: Double,
                           vh: CGFloat) -> CGFloat {
         let len = word.count
@@ -1120,73 +1526,152 @@ struct MontagePlayerView: View {
         return vh * CGFloat(6 + h2 * 2.5)
     }
 
-    /// 估算满宽换行后的总高，超屏就整体缩小（整句永远在屏内）
-    private func montageFitScale(words: [String], seq: Int,
-                                 geo: GeometryProxy) -> CGFloat {
+    private func montageHash(_ n: Int) -> Double {
+        let x = sin(Double(n) * 127.1 + 311.7) * 43758.5453
+        return x - floor(x)
+    }
+
+    /// 量整句包围盒（真字体量宽 + 上下错位 + 过冲余量），
+    /// 镜头缩放/游走都收进安全边距，整句永远在屏内（照网页）
+    private func measure(toks: [Tok], seq: Int, geo: GeometryProxy)
+        -> (bboxW: CGFloat, bboxH: CGFloat, safeW: CGFloat, safeH: CGFloat) {
         let vh = geo.size.height / 100
-        let maxW = geo.size.width * 0.9
+        let mx = max(30, geo.size.width * 0.05)
+        let safeW = geo.size.width - mx * 2
+        let safeH = geo.size.height
+            - max(16, geo.size.height * 0.05)
+            - max(36, geo.size.height * 0.10)
+        let spacingX = vh * 2.2
+        let spacingY = vh * 0.6
         var rowW: CGFloat = 0
         var rowH: CGFloat = 0
+        var bboxW: CGFloat = 0
         var totalH: CGFloat = 0
-        for (i, word) in words.enumerated() {
+        for (i, tk) in toks.enumerated() {
             let h1 = montageHash(seq * 37 + i * 11 + 3)
             let h2 = montageHash(seq * 53 + i * 17 + 7)
-            let size = wordSize(word, h1: h1, h2: h2, vh: vh)
-            let weighted = word.reduce(CGFloat(0)) {
-                $0 + ($1.isASCII ? 0.58 : 1.0)
-            }
-            let w = size * weighted
-            let h = size * 1.18 + 5 * vh   // 含上下错位余量
-            if rowW > 0 && rowW + vh * 3.4 + w > maxW {
-                totalH += rowH + vh * 0.8
+            let size = wordSize(tk.text, h1: h1, h2: h2, vh: vh)
+            let wide = tk.text.count >= 4 && tk.text.count <= 7 && h2 > 0.72
+            let font = UIFont.systemFont(ofSize: size, weight: .black)
+            var w = (tk.text.uppercased() as NSString)
+                .size(withAttributes: [.font: font]).width
+            if wide { w += size * 0.42 * CGFloat(tk.text.count) }
+            // 行高 .98 + 上下错位 dy 全程 + 蹦出过冲 1.07
+            let h = (size * 0.98 + abs(h2 - 0.5) * 5 * vh) * 1.07
+            if rowW > 0 && rowW + spacingX + w > safeW {
+                bboxW = max(bboxW, rowW)
+                totalH += rowH + spacingY
                 rowW = w
                 rowH = h
             } else {
-                rowW += (rowW > 0 ? vh * 3.4 : 0) + w
+                rowW += (rowW > 0 ? spacingX : 0) + w
                 rowH = max(rowH, h)
             }
         }
+        bboxW = max(bboxW, rowW)
         totalH += rowH
-        let availH = geo.size.height * 0.92
-        guard totalH > availH, totalH > 0 else { return 1 }
-        return availH / totalH
+        return (max(bboxW, 1), max(totalH, 1), safeW, safeH)
     }
 
-    private func wordTimes(words: [String], line: LyricLine?,
-                           start: Double, span: Double) -> [Double] {
-        if let line, line.words.count > 1 {
-            // 逐字时间：词组时间取首字时间
-            var out: [Double] = []
-            var charIndex = 0
-            let chars = Array(line.text)
-            for w in words {
-                let wi = min(charIndex, line.words.count - 1)
-                out.append(line.words[wi].start)
-                charIndex += w.count
-                _ = chars
+    @ViewBuilder
+    private func wordBlock(toks: [Tok], line: LyricLine?,
+                           start: Double, span: Double,
+                           geo: GeometryProxy) -> some View {
+        let vh = geo.size.height / 100
+        let seq = line?.seq ?? 0
+        // 每句对齐轮换：左/右/居中（照网页 idx%3，前奏居中）
+        let align: MontageFlowLayout.Align = {
+            guard line != nil else { return .center }
+            switch seq % 3 {
+            case 1: return .trailing
+            case 2: return .center
+            default: return .leading
             }
-            return out
-        }
-        let total = max(words.reduce(0) { $0 + $1.count }, 1)
-        var t = start
-        return words.map { w in
-            defer { t += span * Double(w.count) / Double(total) }
-            return t
+        }()
+        let times = tokenTimes(toks, line: line, start: start, span: span)
+        let m = measure(toks: toks, seq: seq, geo: geo)
+        // 逐帧跟唱 + 镜头：句内进度推近、横移、轻转，
+        // 幅度按剩余空隙收窄，整句不出安全边距（照网页 redCamTarget）
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { ctx in
+            let now = player.isPlaying
+                ? anchorTime + ctx.date.timeIntervalSince(anchorDate)
+                : clock.time
+            let p: Double = {
+                guard line != nil else {
+                    let first = player.lyrics.first?.time ?? 4
+                    return min(1, max(0, now / max(1, first)))
+                }
+                return min(1, max(0, (now - start) / max(span, 0.01)))
+            }()
+            let dir: Double = seq % 2 == 1 ? -1 : 1
+            let camR = dir * (0.35 - p * 0.7)
+            let rad = camR * .pi / 180
+            let bwR = m.bboxW * abs(cos(rad)) + m.bboxH * abs(sin(rad))
+            let bhR = m.bboxW * abs(sin(rad)) + m.bboxH * abs(cos(rad))
+            let fitS = min(m.safeW / bwR, m.safeH / bhR)
+            let wantS = 1.015 + p * 0.04 + (seq % 3 == 0 ? 0.012 : 0)
+            let camS = min(CGFloat(wantS), fitS * CGFloat(0.97 + 0.03 * p))
+            let slackX = max(0, (m.safeW - camS * bwR) / 2)
+            let slackY = max(0, (m.safeH - camS * bhR) / 2)
+            let camX = min(max(dir * (0.8 - p * 1.6) / 100 * geo.size.width,
+                               -slackX * 0.8), slackX * 0.8)
+            let camY = min(max((0.5 - p) * 1.2 / 100 * geo.size.height,
+                               -slackY * 0.8), slackY * 0.8)
+            MontageFlowLayout(align: align,
+                              spacingX: vh * 2.2, spacingY: vh * 0.6) {
+                ForEach(Array(toks.enumerated()), id: \.offset) { i, tk in
+                    let shown = now + 0.05 >= times[i]
+                    let h1 = montageHash(seq * 37 + i * 11 + 3)
+                    let h2 = montageHash(seq * 53 + i * 17 + 7)
+                    let size = wordSize(tk.text, h1: h1, h2: h2, vh: vh)
+                    let wide = tk.text.count >= 4 && tk.text.count <= 7
+                        && h2 > 0.72
+                    Text(tk.text.uppercased())
+                        .font(.system(size: size, weight: .black))
+                        .tracking(wide ? size * 0.42 : -size * 0.015)
+                        .foregroundStyle(darkText
+                            ? Color(red: 0.02, green: 0.02, blue: 0.02)
+                            : Color(red: 0.96, green: 0.96, blue: 0.97))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .offset(y: (h2 - 0.5) * 5 * vh)
+                        .rotationEffect(.degrees((h1 - 0.5) * 3),
+                                        anchor: UnitPoint(x: 0.5, y: 0.6))
+                        .opacity(shown ? 1 : 0)
+                        .scaleEffect(shown ? 1 : 0.55,
+                                     anchor: UnitPoint(x: 0.5, y: 0.6))
+                        .animation(.timingCurve(0.16, 1.35, 0.3, 1,
+                                                duration: 0.34),
+                                   value: shown)
+                }
+            }
+            .padding(.horizontal, max(30, geo.size.width * 0.05))
+            .frame(width: geo.size.width, height: geo.size.height)
+            .scaleEffect(camS)
+            .rotationEffect(.degrees(camR))
+            .offset(x: camX, y: camY)
         }
     }
 
     private func loadColor() async {
         guard let song = player.current, !song.cover.isEmpty,
-              let url = API.webURL(song.cover) else { return }
+              let url = API.webURL(song.cover) else {
+            withAnimation(.easeInOut(duration: 0.65)) {
+                bgColor = Color(red: 0.91, green: 0, blue: 0.05)
+                darkText = true
+            }
+            return
+        }
         let key = "cover:" + CoverMemory.normalize(song.cover)
         let disk = AppState.shared.coverCache
         let data = await Task.detached(priority: .utility) { () -> Data? in
             if let d = disk.data(for: key) { return d }
             return try? await URLSession.shared.data(from: url).0
         }.value
-        guard let data, let img = downsampledImage(data: data, maxPixel: 48),
+        guard player.current?.key == song.key,
+              let data, let img = downsampledImage(data: data, maxPixel: 48),
               let cg = img.cgImage else { return }
-        // 24×24 采样取主色，面积为主、鲜艳加权
+        // 24×24 采样取主色，面积为主、鲜艳略加权（照网页 redDominant）
         let w = 24, h = 24
         var pixels = [UInt8](repeating: 0, count: w * h * 4)
         guard let ctx = CGContext(data: &pixels, width: w, height: h,
@@ -1195,25 +1680,32 @@ struct MontagePlayerView: View {
                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return }
         ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
-        var buckets: [Int: (r: Double, g: Double, b: Double, score: Double)] = [:]
+        var buckets: [Int: (n: Double, r: Double, g: Double, b: Double)] = [:]
         for i in 0..<(w * h) {
-            let r = Double(pixels[i * 4]) / 255
-            let g = Double(pixels[i * 4 + 1]) / 255
-            let b = Double(pixels[i * 4 + 2]) / 255
-            let key2 = (Int(r * 7) << 6) | (Int(g * 7) << 3) | Int(b * 7)
-            let vivid = max(r, g, b) - min(r, g, b)
+            if pixels[i * 4 + 3] < 200 { continue }
+            let r = Double(pixels[i * 4])
+            let g = Double(pixels[i * 4 + 1])
+            let b = Double(pixels[i * 4 + 2])
+            let key2 = (Int(r) >> 5) << 6 | (Int(g) >> 5) << 3 | (Int(b) >> 5)
             var e = buckets[key2] ?? (0, 0, 0, 0)
-            e.r += r; e.g += g; e.b += b; e.score += 1 + vivid * 2
+            e.n += 1; e.r += r; e.g += g; e.b += b
             buckets[key2] = e
         }
-        guard let best = buckets.values.max(by: { $0.score < $1.score }) else { return }
-        let n = max(best.score, 1)
-        let r = min(best.r / n * 1.15, 1), g = min(best.g / n * 1.15, 1)
-        let b = min(best.b / n * 1.15, 1)
+        var best: (r: Double, g: Double, b: Double)?
+        var bestScore = -1.0
+        for e in buckets.values {
+            let r = e.r / e.n, g = e.g / e.n, b = e.b / e.n
+            let mx = max(r, g, b), mn = min(r, g, b)
+            let sat = mx > 0 ? (mx - mn) / mx : 0
+            let score = e.n * (0.72 + 0.55 * sat)
+            if score > bestScore { bestScore = score; best = (r, g, b) }
+        }
+        guard let best else { return }
+        let r = best.r / 255, g = best.g / 255, b = best.b / 255
         // 相对亮度 > 0.179 用黑字，否则白字
         func lin(_ c: Double) -> Double { c <= 0.03928 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4) }
         let lum = 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
-        withAnimation(.easeInOut(duration: 0.6)) {
+        withAnimation(.easeInOut(duration: 0.65)) {
             bgColor = Color(red: r, green: g, blue: b)
             darkText = lum > 0.179
         }
@@ -1252,7 +1744,8 @@ extension AppState {
         guard let i = localPlaylists.firstIndex(where: { $0.id == playlistId }),
               !name.trimmingCharacters(in: .whitespaces).isEmpty else { return }
         localPlaylists[i].name = name.trimmingCharacters(in: .whitespaces)
-        persist(); pushCloud()
+        localPlaylists[i].nameAt = Date().timeIntervalSince1970
+        persist(); pushCloud(allowEmpty: true)
     }
     func exportText(playlistId: String? = nil) -> String {
         let lists = playlistId == nil ? localPlaylists
@@ -1531,8 +2024,7 @@ struct LocalPlaylistDetailView: View {
     @State private var selecting = false
     @State private var picked: Set<String> = []
     @State private var confirmDelete = false
-    @State private var showRename = false
-    @State private var renameText = ""
+    @State private var showEdit = false
     @State private var showExport = false
 
     private var playlist: LocalPlaylist? {
@@ -1546,8 +2038,9 @@ struct LocalPlaylistDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 16) {
+                    // 自定义封面优先；没自定义用歌单内第一首（和歌单页同一首，不按排序换）
                     LocalCoverImage(playlistId: playlistId,
-                                    fallbackURL: songs.first?.cover ?? "", size: 92)
+                                    fallbackURL: playlist?.songs.first?.cover ?? "", size: 92)
                     VStack(alignment: .leading, spacing: 8) {
                         Text(playlist?.name ?? "Mof歌单")
                             .font(.title3.bold()).foregroundStyle(G.ink).lineLimit(2)
@@ -1647,10 +2140,9 @@ struct LocalPlaylistDetailView: View {
                 Button { selecting = true; picked = [] } label: {
                     Label("批量删除", systemImage: "trash")
                 }
-                Button {
-                    renameText = playlist?.name ?? ""
-                    showRename = true
-                } label: { Label("改名", systemImage: "pencil") }
+                Button { showEdit = true } label: {
+                    Label("编辑", systemImage: "pencil")
+                }
                 Button { showExport = true } label: {
                     Label("导出歌单", systemImage: "square.and.arrow.up")
                 }
@@ -1660,10 +2152,14 @@ struct LocalPlaylistDetailView: View {
             }
             .accessibilityLabel("更多")
         }
-        .alert("改名", isPresented: $showRename) {
-            TextField("歌单名", text: $renameText)
-            Button("取消", role: .cancel) {}
-            Button("确定") { state.renamePlaylist(playlistId: playlistId, name: renameText) }
+        .sheet(isPresented: $showEdit) {
+            // 编辑和新建同一页：大封面选图、标题输入、X/勾
+            NewPlaylistSheet(editingId: playlistId,
+                             initialName: playlist?.name ?? "",
+                             fallbackCover: playlist?.songs.first?.cover ?? "")
+                .environmentObject(state)
+                .environmentObject(state.player)
+                .environmentObject(state.player.clock)
         }
         .confirmationDialog("删除选中的 \(picked.count) 首？",
                             isPresented: $confirmDelete, titleVisibility: .visible) {

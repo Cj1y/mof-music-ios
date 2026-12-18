@@ -215,6 +215,10 @@ struct LocalPlaylist: Codable, Identifiable, Hashable {
     var sortMode: String? = nil
     var sortAt: Double? = nil
     var neImported: Bool? = nil
+    // 改名时间：云端合并时认新名字，旧云端名不盖回来；
+    // 自定义封面存本机文件（PlaylistCoverStore），不进这份数据，
+    // 同步/加歌/删歌都不碰它，自定义封面永远优先于第一首歌封面
+    var nameAt: Double? = nil
 }
 
 struct AlbumInfo: Codable, Identifiable, Hashable {
@@ -223,6 +227,11 @@ struct AlbumInfo: Codable, Identifiable, Hashable {
     var cover: String
     var count: Int
     var publishTime: Double
+    // 来源平台和平台自己的编号：网易云用数字 id，QQ 用 albumMID。
+    // 可选字段，旧缓存里没有也能解，不会把已缓存专辑弄丢。
+    var source: String? = nil
+    var remoteId: String? = nil
+    var artist: String? = nil
     var yearText: String {
         guard publishTime > 0 else { return "" }
         let d = Date(timeIntervalSince1970: publishTime / 1000)
@@ -339,8 +348,8 @@ enum API {
             }
             if source == "kuwo" {
                 guard let rid = d["rid"] as? String, !rid.isEmpty else { return nil }
-                let title = (d["title"] as? String) ?? (d["song"] as? String) ?? ""
-                let artist = (d["artist"] as? String) ?? (d["singer"] as? String) ?? ""
+                let title = cleanKuwoText((d["title"] as? String) ?? (d["song"] as? String) ?? "")
+                let artist = cleanKuwoText((d["artist"] as? String) ?? (d["singer"] as? String) ?? "")
                 var dur = (d["duration"] as? NSNumber)?.intValue ?? 0
                 if dur == 0, let t = (d["time"] as? NSNumber)?.intValue { dur = t * 1000 }
                 return Song(key: "kuwo:\(rid)", title: title, artist: artist,
@@ -355,6 +364,16 @@ enum API {
                         cover: d["cover"] as? String ?? "", source: "netease",
                         remoteId: String(id))
         }.filter { !$0.title.isEmpty }
+    }
+
+    /// 酷我回来的字带实体和转义：&apos; 是撇号，\\& 是歌手分隔，
+    /// 不清洗歌手就对不上、标题也难看
+    static func cleanKuwoText(_ t: String) -> String {
+        t.replacingOccurrences(of: "\\&", with: " / ")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .trimmingCharacters(in: .whitespaces)
     }
 
     static func search(_ q: String, source: String, offset: Int = 0) async -> [Song] {
@@ -459,22 +478,307 @@ enum API {
                 parseSongs(d?["songs"], source: "netease"))
     }
 
-    static func artistSongs(id: Int64) async -> (name: String, cover: String, songs: [Song]) {
-        let r = await artistDetail(id: id)
+    /// 直连平台公开接口（QQ 歌手歌/专辑）：原生没有跨域限制，
+    /// 手机直接拿，不走本站中转。拿不到回 nil，上层用搜索兜底。
+    static func externalJSON(_ urlString: String, referer: String,
+                             body: [String: Any]? = nil) async -> [String: Any]? {
+        guard let url = URL(string: urlString) else { return nil }
+        var req = URLRequest(url: url)
+        req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        req.setValue(referer, forHTTPHeaderField: "Referer")
+        req.timeoutInterval = 12
+        if let body {
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        }
+        guard let (data, _) = try? await URLSession.shared.data(for: req) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    /// 歌手字段拆成一个个名字：合作曲「徐明浩 / GALI」拆开逐个认，
+    /// 只认整名对上的，不认 Galil、Gali33 这种名字像的别人
+    static func artistTokens(_ s: String) -> [String] {
+        var t = s.replacingOccurrences(of: "\\&", with: "/")
+        for sep in [" feat. ", " feat ", " ft. ", " featuring "] {
+            t = t.replacingOccurrences(of: sep, with: "/", options: .caseInsensitive)
+        }
+        return t.components(separatedBy: CharacterSet(charactersIn: "/&、,，;；+"))
+            .map { normalizeName($0) }
+            .filter { !$0.isEmpty }
+    }
+
+    static func isSameArtist(_ song: Song, names: Set<String>) -> Bool {
+        !names.isEmpty && !Set(artistTokens(song.artist)).intersection(names).isEmpty
+    }
+
+    /// 版本标记一致才算同一首：原版不认 Live/Remix/DJ/翻唱/伴奏那版
+    static func versionMatches(_ a: String, _ b: String) -> Bool {
+        let bad = ["dj", "live", "翻唱", "cover", "伴奏", "remix", "盗版",
+                   "pirated", "bootleg", "unofficial", "ktv", "演唱会"]
+        let at = a.lowercased(), bt = b.lowercased()
+        for x in bad where at.contains(x) != bt.contains(x) { return false }
+        func version(_ t: String) -> String {
+            guard let i = t.firstIndex(where: { "（([".contains($0) }) else { return "" }
+            return normalizeName(String(t[i...]))
+        }
+        let av = version(a), bv = version(b)
+        if !av.isEmpty || !bv.isEmpty {
+            for k in ["live", "remix", "伴奏", "翻唱", "cover", "dj", "sped", "slowed"]
+            where av.contains(k) != bv.contains(k) { return false }
+        }
+        return true
+    }
+
+    /// 三平台歌曲合并去重：网易云热门顺序当底，QQ/酷我独有的歌
+    /// 插到前 30 首后面（不埋到几百首末尾找不到）。同歌认法：
+    /// 歌名本体一致 + 版本标记一致 + 歌手整名对上 + 时长差 ≤6 秒
+    /// （短歌名 ≤4 秒）；一边没时长时歌名歌手版本都对上才算同歌。
+    /// 重复的那首不重复摆，只把缺的封面/时长补到留下的那首上。
+    static func mergeArtistSongs(base: [Song], extras: [Song]) -> [Song] {
+        var merged = base
+        var unique: [Song] = []
+        var seenKeys = Set(base.map { $0.key })
+        // 按歌名本体建索引，几百首底单不用每首全扫一遍
+        var byTitle: [String: [Int]] = [:]
+        for (i, song) in merged.enumerated() {
+            byTitle[cleanTitle(song.title), default: []].append(i)
+        }
+        func isDup(_ s: Song, of e: Song) -> Bool {
+            guard cleanTitle(e.title) == cleanTitle(s.title),
+                  versionMatches(e.title, s.title),
+                  !Set(artistTokens(e.artist)).intersection(artistTokens(s.artist)).isEmpty
+            else { return false }
+            if e.durationMs > 0 && s.durationMs > 0 {
+                let limit = cleanTitle(s.title).count <= 2 ? 4000 : 6000
+                if abs(e.durationMs - s.durationMs) > limit { return false }
+            }
+            return true
+        }
+        for s in extras {
+            if !seenKeys.insert(s.key).inserted { continue }
+            if let idxs = byTitle[cleanTitle(s.title)],
+               let i = idxs.first(where: { isDup(s, of: merged[$0]) }) {
+                if merged[i].cover.isEmpty { merged[i].cover = s.cover }
+                if merged[i].durationMs == 0 { merged[i].durationMs = s.durationMs }
+                continue
+            }
+            if let i = unique.firstIndex(where: { isDup(s, of: $0) }) {
+                if unique[i].cover.isEmpty { unique[i].cover = s.cover }
+                if unique[i].durationMs == 0 { unique[i].durationMs = s.durationMs }
+                continue
+            }
+            unique.append(s)
+        }
+        if unique.isEmpty { return merged }
+        merged.insert(contentsOf: unique, at: min(30, merged.count))
+        return merged
+    }
+
+    /// 专辑合并：同名专辑只摆一张（缺的封面/首数/日期互相补），
+    /// 最新发布在最前，没日期的排后面
+    static func mergeAlbums(base: [AlbumInfo], extras: [AlbumInfo]) -> [AlbumInfo] {
+        var out = base
+        for a in extras where !a.name.isEmpty {
+            if let i = out.firstIndex(where: {
+                normalizeName($0.name) == normalizeName(a.name)
+            }) {
+                if out[i].cover.isEmpty { out[i].cover = a.cover }
+                if out[i].count == 0 { out[i].count = a.count }
+                if out[i].publishTime == 0 { out[i].publishTime = a.publishTime }
+            } else {
+                out.append(a)
+            }
+        }
+        return out.sorted { x, y in
+            if x.publishTime != y.publishTime { return x.publishTime > y.publishTime }
+            return false
+        }
+    }
+
+    /// QQ 这位歌手的歌和专辑：先联想找歌手（整名对上才认，
+    /// 不认名字像的），认准 singerMid 后直连拿歌手歌单（热门序，
+    /// 前 180 首）和专辑列表（最新在前，前 90 张）。
+    /// 找不到歌手就退回 QQ 搜索、只留整名对上的歌。
+    static func qqArtist(name: String, alias: String,
+                         names: Set<String>) async -> (songs: [Song], albums: [AlbumInfo]) {
+        if name.isEmpty { return ([], []) }
+        var singerMid = ""
+        for q in [name, alias] where !q.isEmpty && singerMid.isEmpty {
+            let d = await externalJSON(
+                "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=\(enc(q))&format=json",
+                referer: "https://y.qq.com/")
+            let singers = (((d?["data"] as? [String: Any])?["singer"] as? [String: Any])?["itemlist"]
+                as? [[String: Any]]) ?? []
+            if let hit = singers.first(where: {
+                names.contains(normalizeName($0["name"] as? String ?? ""))
+            }), let mid = hit["mid"] as? String, !mid.isEmpty {
+                singerMid = mid
+            }
+        }
+        guard !singerMid.isEmpty else {
+            let hits = await search(name, source: "qq").filter { isSameArtist($0, names: names) }
+            return (hits, [])
+        }
+        async let songsTask = qqSingerSongs(mid: singerMid, names: names)
+        async let albumsTask = qqSingerAlbums(mid: singerMid)
+        let songs = await songsTask
+        let albums = await albumsTask
+        return (songs, albums)
+    }
+
+    private static func qqSingerSongs(mid: String, names: Set<String>) async -> [Song] {
+        let pages: [[Song]] = await withTaskGroup(of: (Int, [Song]).self) { group in
+            for (slot, begin) in [0, 60, 120].enumerated() {
+                group.addTask {
+                    let body: [String: Any] = [
+                        "comm": ["ct": 24, "cv": 0],
+                        "req_0": ["module": "musichall.song_list_server",
+                                  "method": "GetSingerSongList",
+                                  "param": ["singerMid": mid, "begin": begin,
+                                            "num": 60, "order": 1]],
+                    ]
+                    let d = await externalJSON("https://u.y.qq.com/cgi-bin/musicu.fcg",
+                                               referer: "https://y.qq.com/", body: body)
+                    let list = (((d?["req_0"] as? [String: Any])?["data"] as? [String: Any])?["songList"]
+                        as? [[String: Any]]) ?? []
+                    let songs = list.compactMap { row -> Song? in
+                        guard let info = row["songInfo"] as? [String: Any],
+                              let songMid = info["mid"] as? String, !songMid.isEmpty
+                        else { return nil }
+                        let singers = (info["singer"] as? [[String: Any]]) ?? []
+                        let artist = singers.compactMap { $0["name"] as? String }
+                            .filter { !$0.isEmpty }.joined(separator: " / ")
+                        let albumMid = (info["album"] as? [String: Any])?["mid"] as? String ?? ""
+                        return Song(
+                            key: "qq:\(songMid)",
+                            title: (info["name"] as? String) ?? (info["title"] as? String) ?? "",
+                            artist: artist,
+                            durationMs: ((info["interval"] as? NSNumber)?.intValue ?? 0) * 1000,
+                            cover: albumMid.isEmpty ? ""
+                                : "https://y.gtimg.cn/music/photo_new/T002R500x500M000\(albumMid).jpg",
+                            source: "qq", remoteId: songMid)
+                    }.filter { !$0.title.isEmpty && isSameArtist($0, names: names) }
+                    return (slot, songs)
+                }
+            }
+            var slots = Array(repeating: [Song](), count: 3)
+            for await (slot, songs) in group { slots[slot] = songs }
+            return slots
+        }
+        var out: [Song] = []
+        var seen = Set<String>()
+        for page in pages {
+            for song in page where seen.insert(song.key).inserted { out.append(song) }
+        }
+        return out
+    }
+
+    private static func qqSingerAlbums(mid: String) async -> [AlbumInfo] {
+        let pages: [[AlbumInfo]] = await withTaskGroup(of: (Int, [AlbumInfo]).self) { group in
+            for (slot, begin) in [0, 30, 60].enumerated() {
+                group.addTask {
+                    let d = await externalJSON(
+                        "https://c.y.qq.com/v8/fcg-bin/fcg_v8_singer_album.fcg?singermid=\(mid)&order=time&begin=\(begin)&num=30&format=json",
+                        referer: "https://y.qq.com/")
+                    let list = ((d?["data"] as? [String: Any])?["list"] as? [[String: Any]]) ?? []
+                    let fmt = DateFormatter()
+                    fmt.dateFormat = "yyyy-MM-dd"
+                    fmt.locale = Locale(identifier: "en_US_POSIX")
+                    let albums = list.compactMap { a -> AlbumInfo? in
+                        guard let albumMid = a["albumMID"] as? String, !albumMid.isEmpty,
+                              let albumName = a["albumName"] as? String, !albumName.isEmpty
+                        else { return nil }
+                        // 只留这位歌手真参与的专辑（合作专辑也算）
+                        let singers = (a["singers"] as? [[String: Any]]) ?? []
+                        if !singers.isEmpty,
+                           !singers.contains(where: { ($0["singer_mid"] as? String) == mid }) {
+                            return nil
+                        }
+                        let pub = (a["pubTime"] as? String).flatMap { fmt.date(from: $0) }
+                        return AlbumInfo(
+                            id: Int64(a["albumID"] as? String ?? "") ?? 0,
+                            name: albumName,
+                            cover: "https://y.gtimg.cn/music/photo_new/T002R500x500M000\(albumMid).jpg",
+                            count: 0,
+                            publishTime: pub.map { $0.timeIntervalSince1970 * 1000 } ?? 0,
+                            source: "qq", remoteId: albumMid,
+                            artist: a["singerName"] as? String ?? "")
+                    }
+                    return (slot, albums)
+                }
+            }
+            var slots = Array(repeating: [AlbumInfo](), count: 3)
+            for await (slot, albums) in group { slots[slot] = albums }
+            return slots
+        }
+        var out: [AlbumInfo] = []
+        var seen = Set<String>()
+        for page in pages {
+            for album in page where seen.insert(album.remoteId ?? album.name).inserted {
+                out.append(album)
+            }
+        }
+        return out
+    }
+
+    /// 酷我这位歌手的歌：酷我没有能直连的歌手页接口，走酷我搜索
+    /// 拿，只留歌手整名对上的（合作曲拆开认），名字像的别人不要
+    static func kuwoArtistSongs(name: String, alias: String,
+                                names: Set<String>) async -> [Song] {
+        if name.isEmpty { return [] }
+        var queries = [name]
+        if !alias.isEmpty && normalizeName(alias) != normalizeName(name) {
+            queries.append(alias)
+        }
+        var out: [Song] = []
+        var seen = Set<String>()
+        for q in queries {
+            for song in await search(q, source: "kuwo")
+            where isSameArtist(song, names: names) && seen.insert(song.key).inserted {
+                out.append(song)
+            }
+        }
+        return out
+    }
+
+    static func artistSongs(id: Int64, name: String = "",
+                            alias: String = "") async -> (name: String, cover: String, songs: [Song]) {
+        let r = await artistDetail(id: id, name: name, alias: alias)
         return (r.name, r.cover, r.songs)
     }
 
-    /// 艺人全部歌曲（热门在前、分页拿全）+ 专辑（最新在前），照网页接口
-    static func artistDetail(id: Int64) async -> (name: String, cover: String, songs: [Song], albums: [AlbumInfo]) {
+    /// 艺人页三平台一起接：网易云全部歌曲（热门在前、分页拿全）
+    /// + QQ 歌手歌/专辑 + 酷我搜索认准同艺人的歌，三路一起拿，
+    /// 合并去重不重复摆，专辑合并最新在前。点哪首都是原平台的歌，
+    /// 播不了再走严格同歌兜底，不换翻唱。
+    static func artistDetail(id: Int64, name: String = "",
+                             alias: String = "") async -> (name: String, cover: String, songs: [Song], albums: [AlbumInfo]) {
+        let names = Set([name, alias].map { normalizeName($0) }.filter { !$0.isEmpty })
+        async let neTask = neteaseArtistDetail(id: id)
+        async let qqTask = qqArtist(name: name, alias: alias, names: names)
+        async let kwTask = kuwoArtistSongs(name: name, alias: alias, names: names)
+        let ne = await neTask
+        let qq = await qqTask
+        let kw = await kwTask
+        let songs = mergeArtistSongs(base: ne.songs, extras: qq.songs + kw)
+        let albums = mergeAlbums(base: ne.albums, extras: qq.albums)
+        return (ne.name.isEmpty ? name : ne.name, ne.cover, songs, albums)
+    }
+
+    /// 网易云艺人全部歌曲 + 专辑，照网页接口
+    private static func neteaseArtistDetail(id: Int64) async -> (name: String, cover: String, songs: [Song], albums: [AlbumInfo]) {
         let d = await get("/api/artist?id=\(id)")
+        let artistName = d?["name"] as? String ?? ""
         let albums = ((d?["albums"] as? [[String: Any]]) ?? []).compactMap { a -> AlbumInfo? in
             guard let aid = (a["id"] as? NSNumber)?.int64Value else { return nil }
             return AlbumInfo(id: aid, name: a["name"] as? String ?? "",
                              cover: a["cover"] as? String ?? "",
                              count: (a["count"] as? NSNumber)?.intValue ?? 0,
-                             publishTime: (a["publishTime"] as? NSNumber)?.doubleValue ?? 0)
+                             publishTime: (a["publishTime"] as? NSNumber)?.doubleValue ?? 0,
+                             source: "netease", remoteId: String(aid), artist: artistName)
         }
-        return (d?["name"] as? String ?? "", d?["cover"] as? String ?? "",
+        return (artistName, d?["cover"] as? String ?? "",
                 parseSongs(d?["songs"], source: "netease"), albums)
     }
 
@@ -484,6 +788,43 @@ enum API {
                 d?["artist"] as? String ?? "",
                 (d?["publishTime"] as? NSNumber)?.doubleValue ?? 0,
                 parseSongs(d?["songs"], source: "netease"))
+    }
+
+    /// 专辑详情按来源拿：QQ 专辑直连 QQ 拿整张，网易云照旧。
+    /// 点歌队列整张换成该专辑，歌都是原平台的，播不了严格同歌兜底。
+    static func albumSongs(album: AlbumInfo) async -> (name: String, cover: String, artist: String, publishTime: Double, songs: [Song]) {
+        if album.source == "qq", let mid = album.remoteId, !mid.isEmpty {
+            let d = await externalJSON(
+                "https://c.y.qq.com/v8/fcg-bin/fcg_v8_album_info_cp.fcg?albummid=\(mid)&format=json",
+                referer: "https://y.qq.com/")
+            let data = (d?["data"] as? [String: Any]) ?? [:]
+            let list = (data["list"] as? [[String: Any]]) ?? []
+            let songs = list.compactMap { row -> Song? in
+                guard let songMid = row["songmid"] as? String, !songMid.isEmpty
+                else { return nil }
+                let singers = (row["singer"] as? [[String: Any]]) ?? []
+                let artist = singers.compactMap { $0["name"] as? String }
+                    .filter { !$0.isEmpty }.joined(separator: " / ")
+                let albumMid = row["albummid"] as? String ?? mid
+                return Song(
+                    key: "qq:\(songMid)",
+                    title: row["songname"] as? String ?? "",
+                    artist: artist,
+                    durationMs: ((row["interval"] as? NSNumber)?.intValue ?? 0) * 1000,
+                    cover: "https://y.gtimg.cn/music/photo_new/T002R500x500M000\(albumMid).jpg",
+                    source: "qq", remoteId: songMid)
+            }.filter { !$0.title.isEmpty }
+            let fmt = DateFormatter()
+            fmt.dateFormat = "yyyy-MM-dd"
+            fmt.locale = Locale(identifier: "en_US_POSIX")
+            let pub = (data["aDate"] as? String).flatMap { fmt.date(from: $0) }
+            return (data["name"] as? String ?? album.name,
+                    album.cover,
+                    data["singername"] as? String ?? album.artist ?? "",
+                    pub.map { $0.timeIntervalSince1970 * 1000 } ?? album.publishTime,
+                    songs)
+        }
+        return await albumSongs(id: album.id)
     }
 
     static func syncUser(uid: String) async -> (nickname: String, avatar: String, playlists: [PlaylistInfo])? {
@@ -595,24 +936,15 @@ enum API {
         guard mine.contains(where: { m in theirs.contains { t in
             t == m || t.contains(m) || m.contains(t)
         } }) else { return false }
-        let bad = ["dj", "live", "翻唱", "cover", "伴奏", "remix", "盗版",
-                   "pirated", "bootleg", "unofficial", "ktv", "演唱会"]
-        let ct = c.title.lowercased(), st = song.title.lowercased()
-        for b in bad where ct.contains(b) != st.contains(b) { return false }
-        // 版本标记（括号里那截）也要一致：原版不认 (Live)/(Remix) 那版
-        func version(_ t: String) -> String {
-            guard let i = t.firstIndex(where: { "（([".contains($0) }) else { return "" }
-            return normalizeName(String(t[i...]))
-        }
-        let cv = version(c.title), sv = version(song.title)
-        if !cv.isEmpty || !sv.isEmpty {
-            let keys = ["live", "remix", "伴奏", "翻唱", "cover", "dj", "sped", "slowed"]
-            for k in keys where cv.contains(k) != sv.contains(k) { return false }
-        }
+        guard versionMatches(c.title, song.title) else { return false }
         if song.durationMs > 0 && c.durationMs > 0 {
             let limit = title.count <= 2 ? 4000 : 6000
             if abs(song.durationMs - c.durationMs) > limit { return false }
-        } else { return false }
+        } else {
+            // 一边没时长（QQ 搜索歌常是 0）：全名一字不差才认，
+            // 歌名本体像、括号版本不同的不认，不拿翻唱/另一版顶
+            guard normalizeName(c.title) == normalizeName(song.title) else { return false }
+        }
         return true
     }
 
@@ -1061,6 +1393,17 @@ func downsampledImage(data: Data, maxPixel: CGFloat) -> UIImage? {
     return UIImage(cgImage: cg)
 }
 
+/// 只读图片头里的像素宽，不解码。以前判断缓存图够不够大要整张
+/// 解一遍 1200，瀑布滑动时几十个格子一起解，帧率被拖垮还闪。
+func imagePixelWidth(data: Data) -> CGFloat? {
+    guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+          let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil)
+            as? [CFString: Any],
+          let w = props[kCGImagePropertyPixelWidth] as? NSNumber
+    else { return nil }
+    return CGFloat(w.doubleValue)
+}
+
 // MARK: - 播放器
 
 enum PlayMode: String, CaseIterable {
@@ -1474,6 +1817,9 @@ final class AppState: ObservableObject {
     @Published var lyricLeft: Bool = true       // 歌词居左默认开；封面页歌词常开、无开关
     @Published var autoDownload: Bool = true    // 音频下载：播过的歌自动下载到本地，默认开
     @Published var toast: String = ""
+    // 自定义歌单封面换了就 +1，列表/详情的封面图跟着重读本机文件，
+    // 不然编辑保存后还摆旧图（歌单 id 没变，task 不会自己重跑）
+    @Published var playlistCoverVersion: Int = 0
 
     init() {
         load()
@@ -1613,7 +1959,20 @@ final class AppState: ObservableObject {
         let cloud = Self.cleanLocalPlaylists(rawCloud)
         let localEmpty = localPlaylists.allSatisfy { $0.songs.isEmpty }
         if localEmpty {
-            localPlaylists = cloud
+            // 整份恢复云端，但本地刚改过的新名字（nameAt 更新）不被旧云端名盖掉，
+            // 本地新建的空歌单也留着，不因为恢复云端就消失
+            var restored = cloud
+            for l in localPlaylists {
+                if let i = restored.firstIndex(where: { $0.id == l.id }) {
+                    if (l.nameAt ?? 0) > (restored[i].nameAt ?? 0) {
+                        restored[i].name = l.name
+                        restored[i].nameAt = l.nameAt
+                    }
+                } else {
+                    restored.append(l)
+                }
+            }
+            localPlaylists = Self.cleanLocalPlaylists(restored)
             save()
             return
         }
@@ -1622,6 +1981,10 @@ final class AppState: ObservableObject {
             if let i = merged.firstIndex(where: { $0.id == c.id }) {
                 let have = Set(merged[i].songs.map { $0.key })
                 merged[i].songs += c.songs.filter { !have.contains($0.key) }
+                if (c.nameAt ?? 0) > (merged[i].nameAt ?? 0) {
+                    merged[i].name = c.name
+                    merged[i].nameAt = c.nameAt
+                }
                 if merged[i].sortMode == nil { merged[i].sortMode = c.sortMode }
                 if merged[i].sortAt == nil { merged[i].sortAt = c.sortAt }
                 if merged[i].neImported == nil { merged[i].neImported = c.neImported }
@@ -1637,10 +2000,12 @@ final class AppState: ObservableObject {
     }
 
     private var pushTask: Task<Void, Never>?
-    func pushCloud() {
+    func pushCloud(allowEmpty: Bool = false) {
         // 没拉过云端之前不推：本地空/旧的那份推上去会把云端冲掉
         guard !uid.isEmpty, cloudPulled else { return }
-        guard !localPlaylists.allSatisfy({ $0.songs.isEmpty }) else { return }
+        // 空歌单一般不推（防冲掉云端歌）；改名/编辑是她明确操作，
+        // allowEmpty 放行，不然 0 首歌单改了名永远同步不到云端
+        guard allowEmpty || !localPlaylists.allSatisfy({ $0.songs.isEmpty }) else { return }
         pushTask?.cancel()
         // 调用时就固定 UID 和歌单快照：登出重绑不会把旧歌单推到新 UID
         let snapUID = uid, snapName = nickname, snapAvatar = avatar
