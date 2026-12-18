@@ -589,6 +589,7 @@ struct MiniPlayer: View {
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.white.opacity(0.35), lineWidth: 0.5))
             .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
             .onTapGesture { showPlayer = true }
         }
