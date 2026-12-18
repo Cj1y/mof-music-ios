@@ -411,6 +411,7 @@ struct ContentView: View {
     @State private var showPlayer = false
     @State private var tab = 0
     var body: some View {
+        ZStack {
         Group {
             if #available(iOS 18.0, *) {
                 modernTabs
@@ -432,10 +433,15 @@ struct ContentView: View {
         .environmentObject(state)
         .environmentObject(state.player)
         .environmentObject(state.player.clock)
-        // 播放页全屏显示，不用 sheet（sheet 顶部会露出一条后面的页面、带圆角卡片感）
-        .fullScreenCover(isPresented: $showPlayer) {
-            PlayerView().environmentObject(state).environmentObject(state.player)
+        // 播放页全屏盖在上面，不用系统 fullScreenCover 自带动画：
+        // 打开/关闭照 Apple Music，封面从迷你封面位飞入、飞回，
+        // 页面淡入淡出，动画全自己管，干净不拖。
+        if showPlayer {
+            PlayerView(onDismiss: { showPlayer = false })
+                .environmentObject(state).environmentObject(state.player)
                 .environmentObject(state.player.clock)
+                .zIndex(10)
+        }
         }
         .overlay(alignment: .top) {
             if !state.toast.isEmpty {
@@ -530,6 +536,7 @@ struct DockView: View {
 }
 
 struct MiniPlayer: View {
+    @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
     @Binding var showPlayer: Bool
     /// 在系统槽位里时玻璃底是系统给的，自己不再垫一层；
@@ -539,6 +546,16 @@ struct MiniPlayer: View {
         if let song = player.current {
             HStack(spacing: 8) {
                 CoverImage(url: song.cover, size: 32)
+                    // 量迷你封面真位置给播放页飞入/回落用
+                    .background {
+                        GeometryReader { g in
+                            Color.clear
+                                .onAppear { state.miniCoverFrame = g.frame(in: .global) }
+                                .onChange(of: g.frame(in: .global)) {
+                                    state.miniCoverFrame = $0
+                                }
+                        }
+                    }
                 VStack(alignment: .leading, spacing: 1) {
                     Text(song.title).font(.system(size: 15, weight: .medium))
                         .foregroundStyle(G.ink).lineLimit(1)
@@ -714,34 +731,26 @@ struct CoverImage: View {
         let img = await CoverMemory.task(for: memKey) {
             // 正在看的格子优先解，别排在预备队列后面迟到弹出
             await Task.detached(priority: .userInitiated) { () -> UIImage? in
-                var data = disk.data(for: key)
-                // 旧缓存可能是小图（140/300）压的：不够大就重新
-                // 下大图换掉，不然一直糊；下不到先用旧的，不闪空。
-                // 只读图头判大小，不整张解码（滑动时几十格一起解拖帧）
-                let diskTooSmall: Bool = {
-                    guard let data else { return true }
-                    guard let w = imagePixelWidth(data: data)
-                    else { return false }
-                    return w < min(maxPixel, 600) * 0.9
-                }()
-                if data == nil || diskTooSmall {
-                    var req = URLRequest(url: u)
-                    req.setValue(API.ua, forHTTPHeaderField: "User-Agent")
-                    if let (raw, resp) = try? await URLSession.shared.data(for: req),
-                       (resp as? HTTPURLResponse)?.statusCode == 200,
-                       let img = downsampledImage(data: raw, maxPixel: 1200),
-                       let jpg = img.jpegData(compressionQuality: 0.9) {
-                        // 存 1200 以内的大图，不存几 MB 原图；
-                        // 坏图/404 页不存
-                        data = jpg
-                        disk.store(data: jpg, for: key)
-                    }
+                // 本地有就直接用本地，不重下、不等网络：
+                // 以前本地是小图就先等网络下大图，图迟迟不出来，
+                // 而且存的时候本地已有又不给换，等于每次都白等一遍
+                if let data = disk.data(for: key),
+                   let decoded = downsampledImage(data: data, maxPixel: maxPixel) {
+                    CoverMemory.store(decoded, key: memKey)
+                    return decoded
                 }
-                guard let data, let decoded = downsampledImage(data: data, maxPixel: maxPixel)
-                else {
-                    disk.remove(key)   // 坏缓存删掉，下次重新下
-                    return nil
-                }
+                // 本地没有/坏了才下；坏缓存删掉再下
+                disk.remove(key)
+                var req = URLRequest(url: u)
+                req.setValue(API.ua, forHTTPHeaderField: "User-Agent")
+                guard let (raw, resp) = try? await URLSession.shared.data(for: req),
+                      (resp as? HTTPURLResponse)?.statusCode == 200,
+                      let img = downsampledImage(data: raw, maxPixel: 1200),
+                      let jpg = img.jpegData(compressionQuality: 0.9),
+                      let decoded = downsampledImage(data: jpg, maxPixel: maxPixel)
+                else { return nil }
+                // 存 1200 以内的大图，不存几 MB 原图；坏图/404 页不存
+                disk.store(data: jpg, for: key)
                 CoverMemory.store(decoded, key: memKey)
                 return decoded
             }.value
@@ -2453,10 +2462,27 @@ struct SheetTopCornerRadius: ViewModifier {
     }
 }
 
+/// 封面页点按带位置（全屏坐标）：双击判定要分近处/远处第二下。
+/// iOS 17+ 用系统 SpatialTapGesture；老系统拿不到位置，
+/// 传 nil，判定按近处算（双击收藏照常，远处区分不了）。
+struct CoverTapModifier: ViewModifier {
+    var action: (CGPoint?) -> Void
+    func body(content: Content) -> some View {
+        if #available(iOS 17.0, *) {
+            content.gesture(
+                SpatialTapGesture(coordinateSpace: .global)
+                    .onEnded { action($0.location) })
+        } else {
+            content.onTapGesture { action(nil) }
+        }
+    }
+}
+
 struct PlayerView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
-    @Environment(\.dismiss) private var dismiss
+    /// 关闭动画放完才回调把播放页撤掉（不用系统 dismiss 动画）
+    var onDismiss: () -> Void = {}
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showLyrics = false
     @State private var showQueue = false
@@ -2467,25 +2493,145 @@ struct PlayerView: View {
     @State private var wakeSwallowDrag = false
     @State private var landscapeNow = false
     @State private var screenHeight: CGFloat = 0
+    @State private var screenWidth: CGFloat = 0
+    @State private var safeTop: CGFloat = 0
     @State private var closing = false
+    // 双击封面收藏照网页：单击先等 260ms 双击窗口，
+    // 近处第二下收藏/取消不切歌词，远处第二下立刻切歌词，
+    // 没等到第二下等满才切歌词页。
+    @State private var coverTapTask: Task<Void, Never>? = nil
+    @State private var coverTapPoint: CGPoint? = nil
+    @State private var coverTapSongKey: String? = nil
+    @State private var favPopOn: Bool? = nil
+    @State private var favPopScale: CGFloat = 0.35
+    @State private var favPopOpacity: Double = 0
+    @State private var favPopTask: Task<Void, Never>? = nil
+    // 打开/关闭封面飞入回落（照 Apple Music）：飞的封面是
+    // 独立一层，起点/终点一头是迷你封面真位置、一头是播放页
+    // 封面位；飞的时候真封面藏起来，不出现两张。
+    @State private var pageOpacity: Double = 0
+    @State private var flyVisible = false
+    @State private var flyAtPlayer = false
+    @State private var flyStartOffsetY: CGFloat = 0
+    private var coverHiddenForFly: Bool { flyVisible }
+    /// 背景遮罩透明度：下拉跟手同步淡，底下页面整个关闭
+    /// 过程都露得出来，不等退完才消失、没有黑屏挡。
+    /// 松手取消时 dragDown 回 0，遮罩同步恢复。
+    private var backdropOpacity: Double {
+        max(0, 1 - Double(dragDown) / 200 * 0.95)
+    }
 
-    /// 关闭播放页：整页（内容+背景遮罩）一起滑出屏底，
-    /// 再无动画移除。遮罩不往屏外延伸，关完不残留黑块，
-    /// 反复打开关闭不叠。经典/极简、封面/歌词、空间/蒙太奇共用。
+    /// 播放页封面位（飞入终点/回落起点），按样式算死。
+    private var playerCoverFrame: CGRect {
+        let w = max(screenWidth, 1), h = max(screenHeight, 1)
+        if landscapeNow {
+            if minimal {
+                return CGRect(x: 0, y: 0, width: h, height: h)
+            }
+            let insetL = max(56, 22 + safeTop)
+            let leftW = max((w - insetL * 2 - 22) * 0.46, 0)
+            let side = min(300, w * 0.44, max(h - 132, 120))
+            return CGRect(x: insetL + leftW / 2 - side / 2,
+                          y: h / 2 + 23 - side / 2,
+                          width: side, height: side)
+        }
+        if minimal {
+            let top = safeTop + min(max(h * 0.065, 26), 60)
+            return CGRect(x: 0, y: top, width: w, height: w)
+        }
+        let baseSide = min(272, w * 0.72)
+        let immSide = min(228, w * 0.60)
+        let side = immersive ? immSide : baseSide
+        let areaH = max(h - 216, 1)
+        let centerY = immersive ? 14 + immSide / 2 : (areaH - 64) / 2
+        return CGRect(x: w / 2 - side / 2,
+                      y: safeTop + 10 + 44 + centerY - side / 2,
+                      width: side, height: side)
+    }
+    /// 迷你封面位：量到的真位置；没量到才按胶囊位置估。
+    private var miniCoverFrame: CGRect {
+        let f = state.miniCoverFrame
+        if f.width > 0, f.minX >= 0, f.maxX <= max(screenWidth, f.maxX),
+           f.minY > 0, f.maxY <= max(screenHeight, f.maxY) + 1 {
+            return f
+        }
+        return CGRect(x: 28, y: max(screenHeight - 134, 0),
+                      width: 32, height: 32)
+    }
+    /// 打开：页面淡入，封面从迷你位放大飞到播放页封面位，
+    /// 到了才换真封面。干净一气呵成，不拖。
+    private func openAnimation() {
+        guard !reduceMotion, player.current != nil else {
+            pageOpacity = 1
+            return
+        }
+        flyStartOffsetY = 0
+        flyAtPlayer = false
+        flyVisible = true
+        pageOpacity = 0
+        dragDown = 24
+        DispatchQueue.main.async {
+            withAnimation(.timingCurve(0.32, 0.72, 0.24, 1, duration: 0.34)) {
+                pageOpacity = 1
+                dragDown = 0
+                flyAtPlayer = true
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.36) {
+                flyVisible = false
+            }
+        }
+    }
+    /// 关闭：封面缩小飞回迷你封面位，页面和遮罩同时淡出
+    /// 下退，底下页面同步露出来、迷你封面接上，不整页
+    /// 拖出屏底、没有黑遮罩拖尾。放完立刻撤页，
+    /// 底下迷你封面正好接上。经典/极简、封面/歌词、
+    /// 空间/蒙太奇共用。
     private func closePlayer() {
         guard !closing else { return }
+        cancelCoverTapPending()
         closing = true
         immersiveTask?.cancel()
         immersiveTask = nil
-        let target = (screenHeight > 0 ? screenHeight : 1000) + 40
-        withAnimation(.easeIn(duration: 0.30)) {
-            dragDown = target
-            coverDragX = 0
+        if reduceMotion || player.current == nil {
+            withAnimation(.easeOut(duration: 0.18)) { pageOpacity = 0 }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.19) {
+                onDismiss()
+            }
+            return
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) {
-            var t = Transaction()
-            t.disablesAnimations = true
-            withTransaction(t) { dismiss() }
+        flyStartOffsetY = dragDown
+        flyAtPlayer = true
+        flyVisible = true
+        DispatchQueue.main.async {
+            withAnimation(.timingCurve(0.32, 0.72, 0.24, 1, duration: 0.30)) {
+                pageOpacity = 0
+                dragDown += 72
+                coverDragX = 0
+                flyAtPlayer = false
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.31) {
+                onDismiss()
+            }
+        }
+    }
+    /// 飞的封面层：固定按播放页封面尺寸画，靠缩放+位置飞，
+    /// 不改尺寸重解码。圆角随缩放一起变小。
+    @ViewBuilder
+    private var flyingCover: some View {
+        if flyVisible, let song = player.current {
+            let target = playerCoverFrame
+            let mini = miniCoverFrame
+            let scale = flyAtPlayer
+                ? 1 : max(mini.width / max(target.width, 1), 0.01)
+            let center = flyAtPlayer
+                ? CGPoint(x: target.midX, y: target.midY + flyStartOffsetY)
+                : CGPoint(x: mini.midX, y: mini.midY)
+            CoverImage(url: song.cover, size: target.width,
+                       cornerRadius: minimal && !landscapeNow ? 0 : 20,
+                       onDark: true)
+                .scaleEffect(scale)
+                .position(center)
+                .allowsHitTesting(false)
         }
     }
 
@@ -2526,6 +2672,107 @@ struct PlayerView: View {
 
     private var hasTranslation: Bool { player.lyrics.contains { !$0.translation.isEmpty } }
 
+    private func cancelCoverTapPending() {
+        coverTapTask?.cancel()
+        coverTapTask = nil
+        coverTapPoint = nil
+        coverTapSongKey = nil
+    }
+
+    /// 封面页点按（经典/极简竖屏共用，含极简封面歌词那几行）。
+    /// 沉浸时点空白立刻唤醒，不等双击、不收藏（照网页；
+    /// 点歌词字跳转由歌词层自己接，不进这里）。
+    private func handleCoverTap(at point: CGPoint?) {
+        if immersive {
+            cancelCoverTapPending()
+            wakeImmersive()
+            return
+        }
+        guard !closing, !showLyrics, !landscapeNow,
+              let song = player.current else {
+            cancelCoverTapPending()
+            return
+        }
+        pokeImmersive()
+        if coverTapTask != nil {
+            // 窗口内第二下：近处（横竖都差 <56，照网页）且
+            // 同一首才是真双击收藏；远处或换了歌不算双击，
+            // 立刻按单击切歌词，不再多等。
+            let near: Bool
+            if let point, let first = coverTapPoint {
+                near = abs(point.x - first.x) < 56
+                    && abs(point.y - first.y) < 56
+            } else {
+                near = true
+            }
+            let sameSong = coverTapSongKey == song.key
+            cancelCoverTapPending()
+            if near, sameSong {
+                doubleTapFavorite(song)
+            } else {
+                showLyrics = true
+            }
+            return
+        }
+        coverTapPoint = point
+        coverTapSongKey = song.key
+        coverTapTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 260_000_000)
+            guard !Task.isCancelled else { return }
+            coverTapTask = nil
+            coverTapPoint = nil
+            let key = coverTapSongKey
+            coverTapSongKey = nil
+            // 等的这一小会儿里关页/切歌/滑起来/进沉浸/转横屏，
+            // 就不切歌词了（照网页）
+            guard !closing, !showLyrics, !immersive, !landscapeNow,
+                  dragDown == 0, coverDragX == 0,
+                  player.current?.key == key else { return }
+            showLyrics = true
+        }
+    }
+
+    /// 双击收藏/取消 + 爱心弹出照网页 favPop：
+    /// 屏高 42% 处 88 爱心，收藏了实心、取消了镂空，
+    /// .72s 弹入上浮淡出，播完摘掉不重播。
+    private func doubleTapFavorite(_ song: Song) {
+        let wasOn = state.isFavorite(song)
+        state.toggleFavorite(song)
+        guard !reduceMotion else { return }
+        favPopTask?.cancel()
+        favPopOn = !wasOn
+        favPopScale = 0.35
+        favPopOpacity = 0
+        withAnimation(.timingCurve(0.3, 1.4, 0.36, 1, duration: 0.36)) {
+            favPopScale = 1.12
+            favPopOpacity = 1
+        }
+        favPopTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 360_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.36)) {
+                favPopScale = 1.04
+                favPopOpacity = 0
+            }
+            try? await Task.sleep(nanoseconds: 380_000_000)
+            guard !Task.isCancelled else { return }
+            favPopOn = nil
+        }
+    }
+
+    @ViewBuilder
+    private var favPopOverlay: some View {
+        if let on = favPopOn {
+            WebHeartIcon(on: on, size: 88)
+                .foregroundStyle(.white)
+                .shadow(color: .black.opacity(0.28), radius: 12, y: 10)
+                .scaleEffect(favPopScale)
+                .opacity(favPopOpacity)
+                .position(x: screenWidth / 2, y: screenHeight * 0.42)
+                .allowsHitTesting(false)
+        }
+    }
+
     /// 播放页整页 .ignoresSafeArea() 全屏，GeometryReader 报的安全区
     /// 全是 0，照它排版“译”就压到状态栏电量上。改读窗口的真
     /// 安全区（转屏后 body 重算，读到的就是当前方向的），和 geo
@@ -2546,8 +2793,11 @@ struct PlayerView: View {
         GeometryReader { geo in
             let landscape = geo.size.width > geo.size.height
             ZStack {
-                // 背景遮罩在下面 .background 里（往上延伸一截，
-                // 收起往下拉时和播放页一起跟手下移，不露白边）
+                // 背景遮罩是整页最底一层，和内容一起跟手下移，
+                // 同时按下拉距离同步淡出：顶上露出的和遮罩
+                // 透出的都是底下页面，整个关闭过程不黑屏。
+                playerBackdrop
+                    .opacity(backdropOpacity)
                 if minimal, !landscape, !showLyrics, let song = player.current, !song.cover.isEmpty {
                     // 极简清晰封面：贴边铺满宽，上下渐隐融进虚化背景，无硬边
                     CoverImage(url: song.cover, size: geo.size.width, cornerRadius: 0, onDark: true)
@@ -2576,6 +2826,7 @@ struct PlayerView: View {
                         .offset(x: coverDragX,
                                 y: geo.safeAreaInsets.top
                                    + min(max(geo.size.height * 0.065, 26), 60))
+                        .opacity(coverHiddenForFly ? 0 : 1)
                         .allowsHitTesting(false)
                 }
 
@@ -2640,24 +2891,20 @@ struct PlayerView: View {
                             // 歌词贴歌名上方：不再按封面底锚定（那样
                             // 歌词在中下、下面空一大截）。上方整块是
                             // 点封面进歌词页的区域，歌词底边离底部
-                            // 控件组 14，离歌名顶约 23；长句换行
+                            // 控件组 26，离歌名顶约 35（刚挪太低，
+                            // 再略上移 12）；长句换行
                             // 往上长、完整显示，短句恢复两行，底边
                             // 位置不变。沉浸藏歌名时歌词原地不动。
                             Color.clear
                                 .frame(maxHeight: .infinity)
                                 .contentShape(Rectangle())
-                                .onTapGesture {
-                                    if immersive { wakeImmersive() }
-                                    else { pokeImmersive(); showLyrics = true }
-                                }
+                                .modifier(CoverTapModifier { handleCoverTap(at: $0) })
                             CoverLyrics(minimal: true, screenHeight: geo.size.height,
                                         screenWidth: geo.size.width,
                                         immersive: immersive,
                                         onInteract: { pokeImmersive() },
-                                        onCoverTap: {
-                                            pokeImmersive(); showLyrics = true
-                                        })
-                                .padding(.bottom, 14)
+                                        onCoverTap: { handleCoverTap(at: $0) })
+                                .padding(.bottom, 26)
                         } else {
                             // 经典封面页平时只有封面，没有歌词。沉浸动画
                             // 照网页 FLIP：布局尺寸不动，封面只用缩放+
@@ -2718,6 +2965,7 @@ struct PlayerView: View {
                                               y: coverCenterY)
                                     // 点封面由外层整块接，封面本身不
                                     // 抢点，沉浸歌词第一行才点得到字
+                                    .opacity(coverHiddenForFly ? 0 : 1)
                                     .allowsHitTesting(false)
                                     // 进：立刻缩小上移 540ms；出：等
                                     // 歌词退完（200ms）才放大回落，
@@ -2735,10 +2983,7 @@ struct PlayerView: View {
                             }
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .contentShape(Rectangle())
-                            .onTapGesture {
-                                if immersive { wakeImmersive() }
-                                else { pokeImmersive(); showLyrics = true }
-                            }
+                            .modifier(CoverTapModifier { handleCoverTap(at: $0) })
                         }
                     } else {
                         Spacer()
@@ -2795,6 +3040,7 @@ struct PlayerView: View {
                                 HStack(spacing: 10) {
                                     if let song = player.current {
                                         Button {
+                                            cancelCoverTapPending()
                                             pokeImmersive()
                                             state.toggleFavorite(song)
                                         } label: {
@@ -2878,16 +3124,23 @@ struct PlayerView: View {
             .onAppear {
                 landscapeNow = landscape
                 screenHeight = geo.size.height
+                screenWidth = geo.size.width
+                safeTop = safeInsets(geo).top
+                openAnimation()
             }
             .onChange(of: geo.size.height) { screenHeight = $0 }
+            .onChange(of: geo.size.width) { screenWidth = $0 }
             // 播放页屏内：整页钳在屏幕里，封面/歌词/背景都不出边不被切
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
         }
         .ignoresSafeArea()
-        .background { playerBackdrop }
         .onAppear { scheduleImmersive() }
         .onDisappear {
+            cancelCoverTapPending()
+            favPopTask?.cancel()
+            favPopTask = nil
+            favPopOn = nil
             immersiveTask?.cancel()
             immersiveTask = nil
             immersive = false
@@ -2895,6 +3148,8 @@ struct PlayerView: View {
             dragDown = 0
             coverDragX = 0
             closing = false
+            flyVisible = false
+            pageOpacity = 0
         }
         .onChange(of: showQueue) { open in
             // 播放列表开着不进沉浸；关掉重新计时
@@ -2911,6 +3166,9 @@ struct PlayerView: View {
         // 歌词页不挂这个手势，免得和歌词滚动打架；点空白回封面页再滑。
         // 沉浸时第一次滑只唤醒，这一下不切歌、不开列表、不关页（照网页）。
         .offset(y: dragDown)
+        .opacity(pageOpacity)
+        .overlay { flyingCover }
+        .overlay { favPopOverlay }
         .gesture(
             DragGesture(minimumDistance: 24)
                 .onChanged { v in
@@ -2922,6 +3180,9 @@ struct PlayerView: View {
                         return
                     }
                     if !wakeSwallowDrag {
+                        // 滑起来了（切歌/下滑收起）就取消等双击，
+                        // 松手那下不切歌词（照网页 coverSuppressClick）
+                        cancelCoverTapPending()
                         scheduleImmersive()
                         let dx = v.translation.width
                         let dy = v.translation.height
@@ -2947,7 +3208,7 @@ struct PlayerView: View {
                         // 左滑下一首、右滑上一首（上一首不看播了几秒）
                         pokeImmersive()
                         if dx < 0 { player.next() } else { player.previous(force: true) }
-                        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                        withAnimation(.easeOut(duration: 0.18)) {
                             coverDragX = 0
                             dragDown = 0
                         }
@@ -2956,10 +3217,11 @@ struct PlayerView: View {
                         coverDragX = 0
                         dragDown = 0
                         showQueue = true
-                    } else if dy > 90, abs(dy) > abs(dx) {
+                    } else if (dy > 80 || v.predictedEndTranslation.height > 220),
+                              abs(dy) > abs(dx) {
                         closePlayer()
                     } else {
-                        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                        withAnimation(.easeOut(duration: 0.18)) {
                             dragDown = 0
                             coverDragX = 0
                         }
@@ -2969,13 +3231,19 @@ struct PlayerView: View {
         )
         .sheet(isPresented: $showQueue) {
             NavigationStack {
-                VStack(spacing: 0) {
-                    ScrollView {
-                        SongCardList(songs: player.queue, showPlayer: .constant(false),
-                                     onTapIndex: { i in player.jump(to: i); showQueue = false })
-                            .padding(.horizontal, 16).padding(.top, 12)
-                    }
-                    // 播放模式在播放列表底部（照网页），播放页控件栏不放模式键
+                // 列表铺满整页，底部模式按钮悬浮玻璃盖在上面：
+                // 歌曲滚到按钮后面、透过玻璃看得见，不在按钮
+                // 上方截断。列表底留够空，最后一首能滚到按钮上方。
+                ScrollView {
+                    SongCardList(songs: player.queue, showPlayer: .constant(false),
+                                 onTapIndex: { i in player.jump(to: i); showQueue = false })
+                        .padding(.horizontal, 16).padding(.top, 12)
+                        .padding(.bottom, 84)
+                }
+                .background(G.bg)
+                .overlay(alignment: .bottom) {
+                    // 播放模式在播放列表底部悬浮（照网页位置），
+                    // 系统真玻璃，播放页控件栏不放模式键
                     Button { player.cycleMode() } label: {
                         Text(player.mode.rawValue)
                             .font(.system(size: 15, weight: .semibold))
@@ -2983,9 +3251,8 @@ struct PlayerView: View {
                             .frame(maxWidth: .infinity).frame(height: 48)
                     }
                     .systemGlassButton()
-                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .padding(.horizontal, 16).padding(.bottom, 10)
                 }
-                .background(G.bg)
                 .navigationTitle("播放列表").navigationBarTitleDisplayMode(.inline)
             }
             .environmentObject(state).environmentObject(player)
@@ -3039,9 +3306,9 @@ struct PlayerView: View {
     }
 
     /// 播放页背景遮罩：底色 + 封面虚化 + 渐变，正好一屏高。
-    /// 和播放页一起跟手往下，上面露出的是底下的页面；
-    /// 不往屏外延伸，关闭滑出后黑块不残留。经典/极简、
-    /// 封面/歌词页共用。
+    /// 整页最底一层，和内容一起跟手往下、按下拉同步淡出，
+    /// 底下页面整个关闭过程都看得见；不往屏外延伸，
+    /// 关闭后黑块不残留。经典/极简、封面/歌词页共用。
     @ViewBuilder
     private var playerBackdrop: some View {
         GeometryReader { g in
@@ -3071,7 +3338,9 @@ struct PlayerView: View {
             .clipped()
             .allowsHitTesting(false)
         }
-        .ignoresSafeArea()
+        // 不 ignoresSafeArea 往屏外扩：扩出去的那截下拉时
+        // 还盖在顶上，就是之前背后黑屏的来源。正好一屏，
+        // 跟整页一起走、一起淡。
     }
 
     @ViewBuilder
@@ -3096,20 +3365,28 @@ struct PlayerView: View {
     private func minimalLandscapePlayer(_ geo: GeometryProxy) -> some View {
         let w = geo.size.width
         let h = geo.size.height
-        let insetL = max(56, 22 + geo.safeAreaInsets.leading)
-        let insetR = max(56, 22 + geo.safeAreaInsets.trailing)
-        let bottomPad = 2 + max(geo.safeAreaInsets.bottom, 18)
+        // 整页 ignoresSafeArea，geo 报的安全区是 0，必须读窗口
+        // 真安全区，不然左右留边算少、右列往屏外偏。
+        let safe = safeInsets(geo)
+        let insetL = max(56, 22 + safe.leading)
+        let insetR = max(56, 22 + safe.trailing)
+        let bottomPad = 2 + max(safe.bottom, 18)
         // 网页网格：列 0.92fr/1.08fr、列距 22；行 歌词1fr/歌名38/
-        // 进度40、行距 6、顶距 6+安全区、底距 bottomPad
+        // 进度40、行距 6、顶距 6+安全区、底距 bottomPad。
+        // 右列宽度算死：右缘钉在 w-insetR，歌词/歌名宽度都
+        // 从这个右缘往回减，长句只能在列内换行，不许出屏。
         let innerW = max(w - insetL - insetR - 22, 0)
         let leftW = innerW * 0.46
         let rightX = insetL + leftW + 22
-        let rightW = max(innerW - leftW, 0)
+        let rightW = max(w - insetR - rightX, 0)
+        let lyricsX = rightX + 14
+        let lyricsW = max(min(rightW - 26, w - insetR - 12 - lyricsX), 0)
         let progressTop = h - bottomPad - 40
         let titleTop = progressTop - 6 - 38
-        let lyricsTop = 6 + geo.safeAreaInsets.top
-        // 下一句底边离歌名行留 14，不贴着歌名
-        let lyricsBottom = titleTop - 14
+        let lyricsTop = 6 + safe.top
+        // 下一句底边离歌名行留 26，和竖屏一样略上移 12，
+        // 不贴着歌名
+        let lyricsBottom = titleTop - 26
         ZStack(alignment: .topLeading) {
             if let song = player.current {
                 CoverImage(url: song.cover, size: h, cornerRadius: 0, onDark: true)
@@ -3126,6 +3403,7 @@ struct PlayerView: View {
                             .init(color: .clear, location: 1),
                         ], startPoint: .leading, endPoint: .trailing)
                     }
+                    .opacity(coverHiddenForFly ? 0 : 1)
                     .allowsHitTesting(false)
             }
             // 左半屏空白：点按唤醒/重新计时，左右滑切歌走外层手势
@@ -3137,17 +3415,18 @@ struct PlayerView: View {
                 }
             // 歌词：右列左距 14、右距 12，整块贴歌词区底边，
             // 当前句+下一句完整显示，长句换行不截断
-            MinimalLandscapeLyrics(width: max(rightW - 26, 0),
+            MinimalLandscapeLyrics(width: lyricsW,
                                    height: max(lyricsBottom - lyricsTop, 0),
                                    immersive: immersive,
                                    onBlankTap: {
                                        if immersive { wakeImmersive() }
                                        else { pokeImmersive() }
                                    })
-                .frame(width: max(rightW - 26, 0),
+                .frame(width: lyricsW,
                        height: max(lyricsBottom - lyricsTop, 0),
                        alignment: .bottomLeading)
-                .offset(x: rightX + 14, y: lyricsTop)
+                .clipped()
+                .offset(x: lyricsX, y: lyricsTop)
             // 歌名行：左距 18、给右下播放键留 88，行高 38，
             // 歌名 18/行高20、歌手 13/行高16
             HStack(alignment: .center, spacing: 6) {
@@ -3158,8 +3437,11 @@ struct PlayerView: View {
                         .foregroundStyle(.white.opacity(0.72))
                 }
             }
-            .frame(width: max(rightW - 18 - 88, 0), height: 38,
-                   alignment: .leading)
+            // 歌名右缘离播放键盒左缘至少留 16，不压控件
+            .frame(width: max(min(rightW - 18 - 88,
+                                  w - 16 - 56 - 16 - (rightX + 18)), 0),
+                   height: 38, alignment: .leading)
+            .clipped()
             .offset(x: rightX + 18, y: titleTop)
             .opacity(immersive ? 0 : 1)
             .allowsHitTesting(!immersive)
@@ -3204,7 +3486,11 @@ struct PlayerView: View {
             .buttonStyle(.plain)
             .offset(x: w - 16 - 56, y: h - 34 - 56)
         }
-        .frame(width: w, height: h)
+        // 必须钉左上：子视图全是 offset，ZStack 本身只有最宽
+        // 子视图那么宽，frame 默认居中会把整块往右推两百多，
+        // 右边歌词就截断出屏（真机截图就是这个）。
+        .frame(width: w, height: h, alignment: .topLeading)
+        .clipped()
     }
 
     @ViewBuilder
@@ -3250,6 +3536,7 @@ struct PlayerView: View {
                             // 中心落在左半屏上下正中（照网页）
                             CoverImage(url: song.cover, size: side,
                                        cornerRadius: 20, onDark: true)
+                                .opacity(coverHiddenForFly ? 0 : 1)
                                 .offset(x: coverDragX, y: 23 - geo.safeAreaInsets.top / 2)
                         } else {
                             Color.clear
@@ -3496,10 +3783,11 @@ struct WrapWidthLayout: Layout {
     }
 }
 
-/// 极简横屏歌词：上一句淡着在上面，当前句 26 粗体白、
-/// 下一句 19 白 .52，整块贴歌词区底边（歌名行上方），
-/// 当前+下一句完整显示。长句在右列宽度里换行不截断，
-/// 太长就逐档缩字号（26→23→20）保证当前+下一句都放得下，
+/// 极简横屏歌词：当前句 26 粗体白、下一句 19 白 .52，
+/// 整块贴歌词区底边（歌名行上方）。和竖屏同一规矩：
+/// 按 26 号在右列宽度里量当前句换行行数，超过 2 行只显示
+/// 当前一句，不超过 2 行显示当前+下一句两句。长句换行不截断，
+/// 放不下才逐档缩字号（26→23→20→18），
 /// 不靠整列滚动锚点，当前句不会被滚出屏只剩虚化一行。
 /// 译文 .60em 跟在每句下面。点字跳转，点空白唤醒/计时。
 struct MinimalLandscapeLyrics: View {
@@ -3509,14 +3797,18 @@ struct MinimalLandscapeLyrics: View {
     var height: CGFloat
     var immersive: Bool = false
     var onBlankTap: () -> Void = {}
-    private func weightedLength(_ text: String) -> Double {
-        text.reduce(0) { $0 + ($1.isASCII ? 0.55 : 1) }
-    }
+    /// 用真字体量换行行数，不按字数估：英文词、标点宽度
+    /// 和中文不一样，估算会把 2 行误判成 3 行（或反过来）。
     private func estLines(_ text: String, size: CGFloat) -> Int {
-        max(Int(ceil(weightedLength(text) * Double(size)
-                     / Double(max(width, 1)))), 1)
+        let font = UIFont.systemFont(ofSize: size, weight: .heavy)
+        let rect = (text as NSString).boundingRect(
+            with: CGSize(width: max(width, 1),
+                         height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font], context: nil)
+        return max(Int(ceil(rect.height / font.lineHeight - 0.01)), 1)
     }
-    /// 当前句字号：26 起，估算整块（上+当前+下+译文）超高就缩
+    /// 当前句字号：26 起，整块（当前+下一句+译文）超高就缩
     private func currentSize(cur: LyricLine, next: LyricLine?) -> CGFloat {
         for size: CGFloat in [26, 23, 20, 18] {
             var total = CGFloat(estLines(cur.text, size: size)) * size * 1.35
@@ -3533,8 +3825,6 @@ struct MinimalLandscapeLyrics: View {
                         * 19 * 0.60 * 1.35
                 }
             }
-            // 上一句占一行 19 + 句距 16，放不下先去掉上一句
-            // （见 body 的 showPrev），这里只保证当前+下一句
             if total <= height { return size }
         }
         return 18
@@ -3559,20 +3849,15 @@ struct MinimalLandscapeLyrics: View {
                 let cur = player.lyrics[curIdx]
                 let next = curIdx + 1 < player.lyrics.count
                     ? player.lyrics[curIdx + 1] : nil
-                let size = currentSize(cur: cur, next: next)
-                // 上一句只有整块放得下才显示，挤不下先保当前+下一句
-                let blockH = CGFloat(estLines(cur.text, size: size)) * size * 1.35
-                    + (next.map { 16 + CGFloat(estLines($0.text, size: 19)) * 19 * 1.35 } ?? 0)
-                let showPrev = idx != nil && curIdx > 0
-                    && blockH + 16 + 19 * 1.35 <= height
+                // 和竖屏一致：当前句在 26 号下超过 2 行只显示一句，
+                // 不超过 2 行显示当前+下一句。只量当前句原文，
+                // 译文不算进这 2 行。
+                let hideNext = estLines(cur.text, size: 26) > 2
+                let size = currentSize(cur: cur, next: hideNext ? nil : next)
                 VStack(alignment: .leading, spacing: 16) {
-                    if showPrev {
-                        lineView(player.lyrics[curIdx - 1], size: 19,
-                                 opacity: 0.35, active: false)
-                    }
                     lineView(cur, size: size,
                              opacity: idx == nil ? 0.52 : 1, active: idx != nil)
-                    if let next {
+                    if !hideNext, let next {
                         lineView(next, size: 19, opacity: 0.52, active: false)
                     }
                 }
@@ -3588,14 +3873,18 @@ struct MinimalLandscapeLyrics: View {
                           opacity: Double, active: Bool) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             if active, line.words.count > 1 {
+                // 每行宽度写死等于右列宽，长句只能列内换行，
+                // 不靠父级提议宽度，逐字/普通/译文都一样
                 WordLyricText(line: line, size: size, weight: .heavy,
                               alignment: .leading)
+                    .frame(width: width, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 Text(line.text)
                     .font(.system(size: size, weight: .heavy))
                     .foregroundStyle(.white.opacity(opacity))
                     .multilineTextAlignment(.leading)
+                    .frame(width: width, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if player.showTranslation, !line.translation.isEmpty {
@@ -3603,6 +3892,7 @@ struct MinimalLandscapeLyrics: View {
                     .font(.system(size: size * 0.60, weight: .semibold))
                     .foregroundStyle(.white.opacity(active ? opacity * 0.88 : opacity * 0.55))
                     .multilineTextAlignment(.leading)
+                    .frame(width: width, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -3615,8 +3905,9 @@ struct MinimalLandscapeLyrics: View {
 /// 极简封面页歌词：平时就显示当前句 + 下一句（经典封面页平时
 /// 没有歌词，沉浸后才出，见 ImmersiveLyrics）。
 /// 字号 clamp(22, 屏高3.2%, 28)，长句小一号、再长再小一号；
-/// 当前句长到要换行就只展示这一句、换行完整显示不截断，
-/// 下一句变短（当前句一行放得下）再恢复当前+下一句两行。
+/// 和横屏同一规矩：量当前句在实际字号下的换行行数，
+/// 超过 2 行只展示这一句、换行完整显示不截断，
+/// 不超过 2 行就展示当前+下一句两句。
 /// 句距 clamp(14, 屏高2.2%, 22)，下一句同大白 .48，
 /// 译文 .48em，左右 22。沉浸时点字跳转不唤醒，平时点歌词进歌词页。
 struct CoverLyrics: View {
@@ -3628,7 +3919,7 @@ struct CoverLyrics: View {
     var screenWidth: CGFloat = 393
     var immersive: Bool = false
     var onInteract: () -> Void = {}
-    var onCoverTap: () -> Void = {}
+    var onCoverTap: (CGPoint?) -> Void = { _ in }
     private func weightedLength(_ text: String) -> Double {
         text.reduce(0) { $0 + ($1.isASCII ? 0.55 : 1) }
     }
@@ -3640,17 +3931,18 @@ struct CoverLyrics: View {
         if n > 26 { return min(max(screenHeight * 0.027, 20), 25) }
         return min(max(screenHeight * 0.032, 22), 28)
     }
-    /// 估这一句在可用宽（屏宽-左右 22）里要折几行（含译文）
-    private func estimatedLines(_ line: LyricLine) -> Int {
+    /// 用真字体量当前句原文在可用宽（屏宽-左右 22）、
+    /// 实际字号下折几行。只量原文，译文不算进 2 行规矩；
+    /// 不按字数估，英文词和标点宽度估不准。
+    private func measuredLines(_ line: LyricLine) -> Int {
         let size = fontSize(for: line.text, translation: line.translation)
-        let avail = max(screenWidth - 44, 1)
-        var lines = Int(ceil(weightedLength(line.text) * Double(size)
-                             / Double(avail)))
-        if player.showTranslation && !line.translation.isEmpty {
-            lines += Int(ceil(weightedLength(line.translation)
-                              * Double(size * 0.48) / Double(avail)))
-        }
-        return max(lines, 1)
+        let font = UIFont.systemFont(ofSize: size, weight: .heavy)
+        let rect = (line.text as NSString).boundingRect(
+            with: CGSize(width: max(screenWidth - 44, 1),
+                         height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font], context: nil)
+        return max(Int(ceil(rect.height / font.lineHeight - 0.01)), 1)
     }
     var body: some View {
         let idx = player.lyrics.lastIndex { $0.time <= clock.time }
@@ -3658,12 +3950,9 @@ struct CoverLyrics: View {
                spacing: min(max(screenHeight * 0.022, 14), 22)) {
             if let idx {
                 let cur = player.lyrics[idx]
-                // 当前句要换行就只展示这一句，完整显示；
-                // 当前句一行放得下就恢复两行
-                let hideNext = estimatedLines(cur) >= 2
-                    || (idx + 1 < player.lyrics.count
-                        && estimatedLines(cur)
-                           + estimatedLines(player.lyrics[idx + 1]) >= 4)
+                // 当前句超过 2 行只展示这一句，完整显示；
+                // 不超过 2 行展示当前+下一句（和横屏一致）
+                let hideNext = measuredLines(cur) > 2
                 lineView(cur, active: true)
                 if !hideNext, idx + 1 < player.lyrics.count {
                     lineView(player.lyrics[idx + 1], active: false)
@@ -3693,13 +3982,13 @@ struct CoverLyrics: View {
                 }
             }
             .contentShape(Rectangle())
-            .onTapGesture {
+            .modifier(CoverTapModifier { point in
                 if immersive {
                     player.seek(to: line.time)
                 } else {
-                    onCoverTap()
+                    onCoverTap(point)
                 }
-            }
+            })
         }
     }
 }

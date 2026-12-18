@@ -513,8 +513,9 @@ struct AlbumDetailView: View {
 //
 // 整屏黑底封面墙，4 列（横屏也 4 列只是放大），正视近大远小
 // 3D 倾斜，一框一封面一首歌。只能上下滑，手指上推封面往上、
-// 不反向；滑动第 1 列先动、2/3/4 依次跟随（间隔 40ms，读历史
-// 位置），停止也依次停；每列错位 0.10 格；每张封面内周围轻微
+// 不反向；滑动第 1 列先动、2/3/4 依次跟随，甩动后惯性滑行
+// 自然减速、各列依次慢慢缓停，不一起急停；每列错位 0.10 格；
+// 每张封面内周围轻微
 // 白色遮罩；封面走本地缓存不闪不乱跳；点封面立刻播放并打开
 // 播放页、停在封面页。
 
@@ -553,13 +554,36 @@ private final class WaterfallProxyScrollView: UIScrollView {
 
 private struct WaterfallScrollProxy: UIViewRepresentable {
     let offset: CGFloat
+    /// 只有转屏这种外部换算才递增。平时 offset 是滚动层自己
+    /// 喂回来的回声，绝不能再写回去：快滑时状态比滚动层慢
+    /// 一拍，写回旧位置等于每帧刹车，惯性滑行被掐断急停。
+    let syncToken: Int
     var onOffset: (CGFloat) -> Void
     static let center: CGFloat = 200_000
 
     final class Coordinator: NSObject, UIScrollViewDelegate {
         var onOffset: (CGFloat) -> Void = { _ in }
+        var lastToken = 0
+        var pending: (offset: CGFloat, token: Int)?
+        weak var scrollView: UIScrollView?
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             onOffset(scrollView.contentOffset.y - WaterfallScrollProxy.center)
+        }
+        func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+            applyPending()
+        }
+        func scrollViewDidEndDragging(_ scrollView: UIScrollView,
+                                      willDecelerate decelerate: Bool) {
+            if !decelerate { applyPending() }
+        }
+        /// 转屏换算若赶上滑行，先记下，滑停了再同步，
+        /// 不中途拽住滚动层。
+        func applyPending() {
+            guard let pending, let scrollView else { return }
+            self.pending = nil
+            lastToken = pending.token
+            scrollView.contentOffset = CGPoint(
+                x: 0, y: WaterfallScrollProxy.center + pending.offset)
         }
     }
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -570,25 +594,34 @@ private struct WaterfallScrollProxy: UIViewRepresentable {
         view.showsVerticalScrollIndicator = false
         view.showsHorizontalScrollIndicator = false
         view.alwaysBounceVertical = true
+        // 系统正常减速：甩动后长距离自然滑行、慢慢停，
+        // 不用快速减速档（那档滑一小截就急停）
+        view.decelerationRate = .normal
         view.contentSize = CGSize(width: 1,
                                   height: Self.center * 2)
         view.contentOffset = CGPoint(x: 0,
                                      y: Self.center + offset)
         view.accessibilityElementsHidden = true
         context.coordinator.onOffset = onOffset
+        context.coordinator.lastToken = syncToken
+        context.coordinator.scrollView = view
         view.delegate = context.coordinator
         return view
     }
     func updateUIView(_ view: WaterfallProxyScrollView,
                       context: Context) {
         context.coordinator.onOffset = onOffset
-        // 转屏时 offset 按锚点换算过，滚动层要跟上，
-        // 不然下一次拖动从旧位置跳回去。平时 offset 就是
-        // 滚动层喂回来的，差值近 0，不会和拖动打架；
-        // 同步触发的回调值和 offset 相同，外层守卫挡住不回环。
-        let target = Self.center + offset
-        if abs(view.contentOffset.y - target) > 0.5 {
-            view.contentOffset = CGPoint(x: 0, y: target)
+        context.coordinator.scrollView = view
+        // 只在转屏换算（syncToken 变了）时才把位置写回滚动层，
+        // 不然下一次拖动从旧位置跳回去。拖动/滑行中先记下，
+        // 停稳再同步，绝不中途写回旧位置掐断惯性。
+        guard syncToken != context.coordinator.lastToken else { return }
+        if view.isTracking || view.isDragging || view.isDecelerating {
+            context.coordinator.pending = (offset, syncToken)
+        } else {
+            context.coordinator.pending = nil
+            context.coordinator.lastToken = syncToken
+            view.contentOffset = CGPoint(x: 0, y: Self.center + offset)
         }
     }
     static func dismantleUIView(_ view: WaterfallProxyScrollView,
@@ -600,11 +633,95 @@ private struct WaterfallScrollProxy: UIViewRepresentable {
     }
 }
 
+/// 瀑布各列的缓停：主位置（手指/系统惯性）是目标，第 1 列
+/// 直接跟，第 2/3/4 列各用一根临界阻尼弹簧追目标，越靠后
+/// 弹簧越软。拖动时依次跟随；松手滑行时各列带着自己的速度
+/// 依次减速，主位置停了后面的列还慢慢滑一截才停，不会四列
+/// 一起马上停，也不会回弹。120Hz 屏按 120 帧步进。
+private final class WaterfallMotion: ObservableObject {
+    private(set) var columns: [CGFloat] = [0, 0, 0, 0]
+    private var velocities: [CGFloat] = [0, 0, 0, 0]
+    private var target: CGFloat = 0
+    private var link: CADisplayLink?
+    private var lastTime: CFTimeInterval = 0
+    /// 各列弹簧硬度：越靠后越软，停得越晚
+    private let omega: [CGFloat] = [0, 32, 24, 18]
+
+    func setTarget(_ value: CGFloat) {
+        target = value
+        start()
+    }
+    func snap(to value: CGFloat) {
+        target = value
+        columns = [value, value, value, value]
+        velocities = [0, 0, 0, 0]
+    }
+    /// 转屏换算：各列位置和速度同比例走，列间错开的距离
+    /// 不被抹掉，转完继续依次缓停，不跳不齐停
+    func transform(ratio: CGFloat, shift: CGFloat, target value: CGFloat) {
+        target = value
+        for i in columns.indices {
+            columns[i] = columns[i] * ratio + shift
+            velocities[i] *= ratio
+        }
+        start()
+    }
+    func stop() {
+        link?.invalidate()
+        link = nil
+    }
+    private func start() {
+        guard link == nil else { return }
+        lastTime = 0
+        let link = CADisplayLink(target: self,
+                                 selector: #selector(step(_:)))
+        // 跟着屏幕刷新走：120Hz 屏就是 120 帧
+        link.preferredFrameRateRange = CAFrameRateRange(
+            minimum: 80, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+    @objc private func step(_ link: CADisplayLink) {
+        let now = link.timestamp
+        let dt = lastTime == 0 ? 1.0 / 120
+            : min(max(now - lastTime, 1.0 / 240), 1.0 / 30)
+        lastTime = now
+        columns[0] = target
+        var settled = true
+        for col in 1..<4 {
+            // 临界阻尼：a = ω²(目标-位置) - 2ω·速度，
+            // 只减速不回弹；分两小步积，120 帧下稳
+            let w = omega[col]
+            for _ in 0..<2 {
+                let h = CGFloat(dt) / 2
+                let accel = w * w * (target - columns[col])
+                    - 2 * w * velocities[col]
+                velocities[col] += accel * h
+                columns[col] += velocities[col] * h
+            }
+            if abs(target - columns[col]) > 0.05
+                || abs(velocities[col]) > 1 {
+                settled = false
+            }
+        }
+        objectWillChange.send()
+        if settled {
+            for col in 1..<4 {
+                columns[col] = target
+                velocities[col] = 0
+            }
+            stop()
+        }
+    }
+}
+
 struct WaterfallView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
     @Binding var showPlayer: Bool
     let songs: [Song]
+    @StateObject private var motion = WaterfallMotion()
+    @State private var scrollSyncToken = 0
     @State private var offset: CGFloat = 0          // 当前滚动量（上推为正）
     @State private var dragStart: CGFloat = 0
     @State private var history: [(Date, CGFloat)] = []
@@ -635,7 +752,8 @@ struct WaterfallView: View {
                 if usesSystemScroll {
                     // 看不见的真滚动层垫在墙下，拖墙即滚它，
                     // 系统底栏照图二折叠/展开
-                    WaterfallScrollProxy(offset: offset) { new in
+                    WaterfallScrollProxy(offset: offset,
+                                         syncToken: scrollSyncToken) { new in
                         if abs(new - offset) > 0.01 {
                             offset = new
                             dragStart = new
@@ -649,13 +767,12 @@ struct WaterfallView: View {
                         .foregroundStyle(.white.opacity(0.7))
                 } else {
                     // 墙上下各多出 22% 屏高，倾斜后上下都不露边。
-                    // 不限帧率间隔：跟着屏幕刷新走，120Hz 屏就是 120 帧
-                    TimelineView(.animation) { _ in
-                        HStack(alignment: .top, spacing: 0) {
-                            ForEach(0..<4, id: \.self) { col in
-                                column(col, cell: cell, rows: rows, height: h)
-                                    .frame(width: cell)
-                            }
+                    // 各列位置由 WaterfallMotion 按屏幕刷新步进
+                    // （120Hz 屏 120 帧），依次跟随、依次缓停
+                    HStack(alignment: .top, spacing: 0) {
+                        ForEach(0..<4, id: \.self) { col in
+                            column(col, cell: cell, rows: rows, height: h)
+                                .frame(width: cell)
                         }
                     }
                     .frame(width: w, height: h + h * 0.44)
@@ -695,6 +812,7 @@ struct WaterfallView: View {
             )
             .onAppear {
                 lastSize = geo.size
+                motion.snap(to: offset)
                 record(offset)
                 // 墙上封面提前进缓存，滑到哪图都在：
                 // 先备前 240 首（60 行），滑着再往前备。
@@ -702,12 +820,16 @@ struct WaterfallView: View {
                 prefetchCovers(start: 0, count: 240, cell: cell)
             }
             // 单参数 onChange：两参数版是 iOS 17 API，部署目标 16 编不过
+            .onDisappear { motion.stop() }
             .onChange(of: offset) { newValue in
+                // 主位置喂给各列弹簧：拖动依次跟、滑行依次缓停
+                motion.setTarget(newValue)
                 record(newValue)
-                // 每滑过 2 行就往滑动方向提前备 240 首，
-                // 快滑时图也赶在格子进屏之前解好
+                // 每滑过 8 行就往滑动方向提前备 240 首（60 行），
+                // 快滑时图赶在格子进屏之前解好，又不每 2 行
+                // 就起一批任务抢帧、把滑行拖顿
                 let row = Int(newValue / cell)
-                if abs(row - lastPrefetchRow) >= 2 {
+                if abs(row - lastPrefetchRow) >= 8 {
                     let forward = row >= lastPrefetchRow
                     lastPrefetchRow = row
                     prefetchCovers(start: (forward ? row : row - 60) * 4,
@@ -751,6 +873,9 @@ struct WaterfallView: View {
         dragStart = dragStart * ratio + shift
         velocity *= ratio
         offset = newOffset
+        // 各列同比例换算，列间错开保留；滚动层等停稳再同步
+        motion.transform(ratio: ratio, shift: shift, target: newOffset)
+        scrollSyncToken += 1
     }
 
     private func record(_ value: CGFloat) {
@@ -830,37 +955,18 @@ struct WaterfallView: View {
         }
     }
 
-    /// 第 col 列读 40ms*col 之前的位置：第 1 列先动，2/3/4 依次跟，
-    /// 停也依次停（读历史位置，不是调跟随系数）。间隔从 80ms
-    /// 缩到 40ms 跟得更紧；两采样之间插值，60fps 下不顿不乱。
-    private func columnOffset(_ col: Int) -> CGFloat {
-        if col == 0 { return offset }
-        let target = Date().addingTimeInterval(-0.04 * Double(col))
-        guard let first = history.first else { return offset }
-        if target <= first.0 { return first.1 }
-        for i in 1..<history.count {
-            let (t1, v1) = history[i]
-            if t1 >= target {
-                let (t0, v0) = history[i - 1]
-                let span = t1.timeIntervalSince(t0)
-                guard span > 0 else { return v1 }
-                let f = CGFloat(target.timeIntervalSince(t0) / span)
-                return v0 + (v1 - v0) * f
-            }
-        }
-        return history.last?.1 ?? offset
-    }
-
     private func startInertia() {
         inertiaTask?.cancel()
         inertiaTask = Task { @MainActor in
-            // 120Hz 步进：velocity 是每 60 帧的位移，拆成两步走，
-            // 衰减也拆半，滑行距离和手感不变、帧率翻倍
-            while !Task.isCancelled, abs(velocity) > 0.15 {
+            // 120Hz 步进：velocity 是每 60 帧的位移，拆成两步走。
+            // 衰减照系统正常减速（每毫秒 0.998）：甩动后长距离
+            // 自然滑行、慢慢停。旧衰减 0.9695 半秒就刹没了，
+            // 快滑看着像急停。各列弹簧再依次缓停一截。
+            while !Task.isCancelled, abs(velocity) > 0.05 {
                 offset += velocity * 0.5
                 dragStart = offset
                 record(offset)
-                velocity *= 0.9695
+                velocity *= 0.9835
                 try? await Task.sleep(nanoseconds: 8_333_333)
             }
         }
@@ -868,7 +974,7 @@ struct WaterfallView: View {
 
     @ViewBuilder
     private func column(_ col: Int, cell: CGFloat, rows: Int, height: CGFloat) -> some View {
-        let colOff = columnOffset(col)
+        let colOff = col == 0 ? offset : motion.columns[col]
         // 每列错位 0.10 格；一框一歌，框带着歌走，滑出回收换歌
         let base = colOff / cell + CGFloat(col) * 0.10
         let firstRow = Int(floor(base)) - 1
@@ -1665,8 +1771,15 @@ struct MontagePlayerView: View {
         let key = "cover:" + CoverMemory.normalize(song.cover)
         let disk = AppState.shared.coverCache
         let data = await Task.detached(priority: .utility) { () -> Data? in
+            // 先读本地封面，断网取色也对；没有才下并存本地
             if let d = disk.data(for: key) { return d }
-            return try? await URLSession.shared.data(from: url).0
+            guard let (raw, resp) = try? await URLSession.shared.data(from: url),
+                  (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let img = downsampledImage(data: raw, maxPixel: 1200),
+                  let jpg = img.jpegData(compressionQuality: 0.9)
+            else { return nil }
+            disk.store(data: jpg, for: key)
+            return jpg
         }.value
         guard player.current?.key == song.key,
               let data, let img = downsampledImage(data: data, maxPixel: 48),

@@ -279,13 +279,13 @@ struct ArtistInfo: Codable, Identifiable, Hashable {
     var musicSize: Int
 }
 
-struct LyricWord: Hashable {
+struct LyricWord: Hashable, Codable {
     var start: Double
     var duration: Double
     var text: String
 }
 
-struct LyricLine: Identifiable, Hashable {
+struct LyricLine: Identifiable, Hashable, Codable {
     var time: Double
     var text: String
     var translation: String = ""
@@ -861,6 +861,11 @@ enum API {
     /// 不再等原源几秒拿不到才去兜底。同一首同时只拿一次，
     /// 提前拿还没完时点歌就等那一次，不重复发。
     static func resolveURL(song: Song) async -> URL? {
+        // 本地缓存了就直接用本地文件，不拿网络地址、不等网络
+        if let local = DiskCache.song.peekURL(for: song.key),
+           ((try? FileManager.default.attributesOfItem(atPath: local.path)[.size] as? NSNumber)?.int64Value ?? 0) > 50_000 {
+            return local
+        }
         if let hit = cachedPlayURL(key: song.key) { return hit }
         urlLock.lock()
         if let task = urlInflight[song.key] {
@@ -901,7 +906,10 @@ enum API {
         while i < songs.count {
             let chunk = Array(songs[i..<min(i + 3, songs.count)])
             await withTaskGroup(of: Void.self) { group in
-                for song in chunk where cachedPlayURL(key: song.key) == nil {
+                // 本地已缓存的歌不预备网络地址：白占带宽，
+                // 点下去那首反而被预备请求拖慢
+                for song in chunk where cachedPlayURL(key: song.key) == nil
+                    && DiskCache.song.peekURL(for: song.key) == nil {
                     group.addTask {
                         if await playURL(song: song) == nil {
                             _ = await resolveURL(song: song)
@@ -1022,51 +1030,99 @@ enum API {
         }
     }
 
+    // 歌词缓存：以前歌词根本没存本机，每次点开都走网络拿，
+    // 缓存歌断网播得出声却没歌词，在线也要等。现在拿过一次
+    // 就存本机（含逐字和译文），点开先读本地，不等网络。
+    private struct CachedLyrics: Codable {
+        var at: Double
+        var lines: [LyricLine]
+    }
+    private static var lyricMemory: [String: [LyricLine]] = [:]
+    private static let lyricLock = NSLock()
+
+    /// 同步读本地歌词（内存/磁盘），有就立刻摆，不等网络
+    static func cachedLyrics(song: Song) -> [LyricLine]? {
+        lyricLock.lock()
+        let mem = lyricMemory[song.key]
+        lyricLock.unlock()
+        if let mem { return mem }
+        guard let data = DiskCache.lyric.data(for: song.key),
+              let cached = try? JSONDecoder().decode(CachedLyrics.self, from: data)
+        else { return nil }
+        // 空歌词只记 7 天（怕当时是接口抽风），有歌词一直用本地
+        if cached.lines.isEmpty,
+           Date().timeIntervalSince1970 - cached.at > 7 * 86_400 {
+            return nil
+        }
+        lyricLock.lock(); lyricMemory[song.key] = cached.lines; lyricLock.unlock()
+        return cached.lines
+    }
+
+    private static func storeLyrics(_ lines: [LyricLine], song: Song) {
+        lyricLock.lock(); lyricMemory[song.key] = lines; lyricLock.unlock()
+        let cached = CachedLyrics(at: Date().timeIntervalSince1970, lines: lines)
+        if let data = try? JSONEncoder().encode(cached) {
+            // 旧的空记录要能被新歌词换掉：先删再存
+            DiskCache.lyric.remove(song.key)
+            DiskCache.lyric.store(data: data, for: song.key)
+        }
+    }
+
     static func lyrics(song: Song) async -> [LyricLine] {
+        if let local = cachedLyrics(song: song) { return local }
+        let (lines, responded) = await fetchLyrics(song: song)
+        // 接口真回了才记账：断网/接口没回不记空，免得以后永远没歌词
+        if responded || !lines.isEmpty { storeLyrics(lines, song: song) }
+        return lines
+    }
+
+    private static func fetchLyrics(song: Song) async -> ([LyricLine], Bool) {
         if song.source == "netease" {
-            if let lines = await neteaseLyrics(id: song.remoteId), !lines.isEmpty {
-                return lines
-            }
-            return []
+            let (lines, responded) = await neteaseLyrics(id: song.remoteId)
+            return (lines ?? [], responded)
         }
         // QQ/酷我：先拿自己的逐行，再去网易云严格配同一首拿逐字+译文；
         // 配不上就用逐行，不拿翻唱版顶。两路一起跑，音频不等歌词。
-        async let own: [LyricLine] = {
+        async let own: ([LyricLine], Bool) = {
             if song.source == "qq" {
                 let d = await get("/api/qq-detail?mid=\(enc(song.remoteId))")
-                return parseLRC(d?["lyric"] as? String ?? "")
+                return (parseLRC(d?["lyric"] as? String ?? ""), d != nil)
             }
-            return []
+            return ([], false)
         }()
-        async let matched: [LyricLine]? = {
+        async let matched: ([LyricLine]?, Bool) = {
             let title = cleanTitle(song.title)
             let artist = song.artist.split(separator: "/").first
                 .map { String($0).trimmingCharacters(in: .whitespaces) } ?? song.artist
             let hits = await search("\(title) \(artist)", source: "netease")
-            guard let hit = hits.first(where: { sameSong($0, as: song) }) else { return nil }
+            guard let hit = hits.first(where: { sameSong($0, as: song) })
+            else { return (nil, !hits.isEmpty) }
             return await neteaseLyrics(id: hit.remoteId)
         }()
-        if let m = await matched, !m.isEmpty { return m }
-        return await own
+        let (m, mResponded) = await matched
+        if let m, !m.isEmpty { return (m, true) }
+        let (ownLines, ownResponded) = await own
+        return (ownLines, ownResponded || mResponded)
     }
 
-    private static func neteaseLyrics(id: String) async -> [LyricLine]? {
+    private static func neteaseLyrics(id: String) async -> ([LyricLine]?, Bool) {
         let d = await get("/api/lyric?id=\(id)")
-        let lrc = d?["lyric"] as? String ?? ""
-        let tlrc = d?["tlyric"] as? String ?? ""
-        let yrc = d?["yrc"] as? String ?? ""
-        let ytlrc = d?["ytlrc"] as? String ?? ""
+        guard let d else { return (nil, false) }
+        let lrc = d["lyric"] as? String ?? ""
+        let tlrc = d["tlyric"] as? String ?? ""
+        let yrc = d["yrc"] as? String ?? ""
+        let ytlrc = d["ytlrc"] as? String ?? ""
         let yrcLines = parseYRC(yrc)
         // 有真逐字（至少 3 句、3 句不止一个字）才用逐字那份当基准
         let useYrc = yrcLines.count >= 3
             && yrcLines.filter { $0.words.count > 1 }.count >= 3
         let base = useYrc ? yrcLines : parseLRC(lrc)
-        if base.isEmpty { return nil }
+        if base.isEmpty { return (nil, true) }
         let transRaw = (useYrc && !parseLRC(ytlrc).isEmpty) ? ytlrc : tlrc
         let trans = parseLRC(transRaw)
-        if trans.isEmpty { return base }
+        if trans.isEmpty { return (base, true) }
         // 译文按时间就近对齐（两份句首差零点几秒也对得上）
-        return base.map { line in
+        let merged = base.map { line in
             var l = line
             if let t = trans.min(by: { abs($0.time - line.time) < abs($1.time - line.time) }),
                abs(t.time - line.time) < 1.2 {
@@ -1074,6 +1130,7 @@ enum API {
             }
             return l
         }
+        return (merged, true)
     }
 
     /// 逐字歌词 yrc：[句开始ms,句时长ms](字开始ms,字时长ms,0)字(…)字…
@@ -1137,6 +1194,11 @@ enum API {
 // MARK: - 本地缓存（歌曲 + 封面，超限删最久没用的）
 
 final class DiskCache {
+    /// 全 App 共用同一份实例：以前播放器、界面、接口各开一份同目录
+    /// 缓存，账本互相覆盖，文件明明在、账上却查不到，点开又走网络。
+    static let song = DiskCache(name: "SongCache")
+    static let cover = DiskCache(name: "CoverCache")
+    static let lyric = DiskCache(name: "LyricCache")
     let dir: URL
     private let indexFile: URL
     // key -> [size, lastUsed]。账本存缓存目录里的文件，每次改立刻落盘，
@@ -1209,8 +1271,15 @@ final class DiskCache {
                 let vals = try? f.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
                 let size = Double(vals?.fileSize ?? 0)
                 guard size > 0, size < 1e12 else { continue }
-                let key = byFile[f.lastPathComponent]
-                    ?? f.lastPathComponent.replacingOccurrences(of: "_", with: ":")
+                // 音频文件带扩展名（.mp3 等）：先剥掉再认账，
+                // 不然对账把 key 认成带 .mp3 的，永远查不到
+                var stem = f.lastPathComponent
+                for ext in [".mp3", ".m4a", ".aac", ".flac", ".ogg", ".wav"]
+                where stem.lowercased().hasSuffix(ext) {
+                    stem = String(stem.dropLast(ext.count))
+                }
+                let key = byFile[stem]
+                    ?? stem.replacingOccurrences(of: "_", with: ":")
                 let used = vals?.contentModificationDate?.timeIntervalSince1970
                     ?? Date().timeIntervalSince1970
                 found[key] = [size, snapshot[key]?.last ?? used]
@@ -1237,19 +1306,48 @@ final class DiskCache {
     private func fileURL(for key: String) -> URL {
         dir.appendingPathComponent(fileName(for: key))
     }
+    /// 本地真文件：无扩展名（旧版存的）和带音频扩展名的都认。
+    /// 以前只认无扩展名那一个，带扩展名/账没对上的文件明明在
+    /// 磁盘上却查不到，点开照样走网络等半天。
+    func existingFileURL(for key: String) -> URL? {
+        let base = fileURL(for: key)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: base.path) { return base }
+        for ext in ["mp3", "m4a", "aac", "flac", "ogg", "wav"] {
+            let u = base.appendingPathExtension(ext)
+            if fm.fileExists(atPath: u.path) { return u }
+        }
+        return nil
+    }
 
     func cachedURL(for key: String) -> URL? {
-        let u = fileURL(for: key)
-        guard FileManager.default.fileExists(atPath: u.path) else { return nil }
+        guard let u = existingFileURL(for: key) else { return nil }
         touch(key)
         return u
     }
 
     /// 只看有没有，不改账（列表行渲染时用，渲染里不能改数据）
     func peekURL(for key: String) -> URL? {
-        // 按文件名认：key 里有 / 和 _，转义后反推不完全可靠，
-        // 文件名对上就是本地有，直接用本地
-        locked { knownFiles.contains(fileName(for: key)) } ? fileURL(for: key) : nil
+        // 账上有或磁盘上有都算本地有：账没对上时也不能当没缓存
+        if locked({ knownFiles.contains(fileName(for: key)) }) {
+            if let u = existingFileURL(for: key) { return u }
+        }
+        return existingFileURL(for: key)
+    }
+
+    /// 把旧版无扩展名的音频文件改名带上扩展名：AVPlayer 认不出
+    /// 无扩展名文件类型时会挂着不出声，看着像缓存没用、点开卡。
+    func renameToExt(_ key: String, ext: String) -> URL? {
+        guard let cur = existingFileURL(for: key) else { return nil }
+        if cur.pathExtension.lowercased() == ext { return cur }
+        let dest = fileURL(for: key).appendingPathExtension(ext)
+        try? FileManager.default.removeItem(at: dest)
+        guard (try? FileManager.default.moveItem(at: cur, to: dest)) != nil
+        else { return cur }
+        locked {
+            knownFiles.insert(dest.lastPathComponent)
+        }
+        return dest
     }
 
     func fileSize(for key: String) -> Int64 {
@@ -1258,6 +1356,9 @@ final class DiskCache {
 
     func remove(_ key: String) {
         locked {
+            if let u = existingFileURL(for: key) {
+                try? FileManager.default.removeItem(at: u)
+            }
             try? FileManager.default.removeItem(at: fileURL(for: key))
             if let old = index.removeValue(forKey: key) {
                 totalCached -= Self.safeBytes(old.first ?? 0)
@@ -1274,8 +1375,7 @@ final class DiskCache {
 
     func store(data: Data, for key: String) {
         // 本地已有就别动、别重写：缓存了就用本地那份
-        if peekURL(for: key) != nil,
-           FileManager.default.fileExists(atPath: fileURL(for: key).path) {
+        if existingFileURL(for: key) != nil {
             touch(key)
             return
         }
@@ -1289,14 +1389,15 @@ final class DiskCache {
         }
     }
 
-    func store(fileAt src: URL, for key: String) {
-        if peekURL(for: key) != nil,
-           FileManager.default.fileExists(atPath: fileURL(for: key).path) {
+    func store(fileAt src: URL, for key: String, ext: String = "") {
+        if existingFileURL(for: key) != nil {
             try? FileManager.default.removeItem(at: src)
             touch(key)
             return
         }
-        let u = fileURL(for: key)
+        // 音频带扩展名存，AVPlayer 一眼认出类型、本地秒播
+        let u = ext.isEmpty ? fileURL(for: key)
+            : fileURL(for: key).appendingPathExtension(ext)
         try? FileManager.default.removeItem(at: u)
         guard (try? FileManager.default.moveItem(at: src, to: u)) != nil else { return }
         let size = (try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? NSNumber)?.doubleValue ?? 0
@@ -1332,7 +1433,9 @@ final class DiskCache {
             for (key, v) in sorted {
                 if total <= limitBytes { break }
                 if key == keepKey { continue }
-                try? FileManager.default.removeItem(at: fileURL(for: key))
+                if let u = existingFileURL(for: key) {
+                    try? FileManager.default.removeItem(at: u)
+                }
                 total -= Self.safeBytes(v.first ?? 0)
                 index.removeValue(forKey: key)
                 knownKeys.remove(key); knownFiles.remove(fileName(for: key))
@@ -1453,7 +1556,7 @@ final class Player: ObservableObject {
     var onSongPlayed: ((Song) -> Void)?
     var cacheLimitBytes: () -> Int64 = { 2_000_000_000 }
     var shouldAutoDownload: () -> Bool = { true }
-    let songCache = DiskCache(name: "SongCache")
+    let songCache = DiskCache.song
 
     init() {
         setupRemoteCommands()
@@ -1487,6 +1590,42 @@ final class Player: ObservableObject {
         }
     }
 
+    /// 本地缓存文件：有且够大才算数；太小的是坏文件，删掉走网络
+    /// 重新下，别拿坏缓存把歌卡死。旧版无扩展名的先认出类型改名，
+    /// AVPlayer 认不出无扩展名文件会挂着不出声。
+    private func localAudioURL(song: Song) -> URL? {
+        guard let local = songCache.cachedURL(for: song.key) else { return nil }
+        let size = (try? FileManager.default
+            .attributesOfItem(atPath: local.path)[.size] as? NSNumber)?
+            .int64Value ?? 0
+        guard size > 50_000 else {
+            songCache.remove(song.key)
+            return nil
+        }
+        if local.pathExtension.isEmpty,
+           let ext = Self.audioExt(fileAt: local) {
+            return songCache.renameToExt(song.key, ext: ext) ?? local
+        }
+        return local
+    }
+
+    /// 读文件头认音频类型（mp3/m4a/flac/ogg/wav）
+    static func audioExt(fileAt url: URL) -> String? {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? fh.close() }
+        guard let head = try? fh.read(upToCount: 12), head.count >= 4
+        else { return nil }
+        let b = [UInt8](head)
+        if b.starts(with: [0x49, 0x44, 0x33]) { return "mp3" }        // ID3
+        if b[0] == 0xFF, b[1] & 0xE0 == 0xE0 { return "mp3" }          // 帧头
+        if head.count >= 8, b[4] == 0x66, b[5] == 0x74,
+           b[6] == 0x79, b[7] == 0x70 { return "m4a" }                // ftyp
+        if b.starts(with: [0x66, 0x4C, 0x61, 0x43]) { return "flac" }  // fLaC
+        if b.starts(with: [0x4F, 0x67, 0x67, 0x53]) { return "ogg" }   // OggS
+        if b.starts(with: [0x52, 0x49, 0x46, 0x46]) { return "wav" }   // RIFF
+        return "mp3"
+    }
+
     private func startCurrent() {
         guard let song = current else { return }
         playToken += 1
@@ -1495,18 +1634,20 @@ final class Player: ObservableObject {
         message = ""
         currentTime = 0
         duration = Double(song.durationMs) / 1000
-        lyrics = []
+        // 本地歌词同步摆上，不先空着等网络
+        lyrics = API.cachedLyrics(song: song) ?? []
         onSongPlayed?(song)
+        // 本地缓存优先、同步起播：点开立刻挂本地文件，
+        // 不绕异步、不拿网络地址，断网也秒播
+        if let local = localAudioURL(song: song) {
+            mount(url: local, song: song, token: token)
+            loadLyrics(song: song, token: token)
+            prefetchNext()
+            // 音频在本地但歌词/封面还没存的，顺手补齐，下次断网全有
+            cacheCompanions(song: song)
+            return
+        }
         Task {
-            // 本地缓存优先：播过的歌断网也能播
-            if let local = songCache.cachedURL(for: song.key),
-               ((try? FileManager.default.attributesOfItem(atPath: local.path)[.size] as? NSNumber)?.int64Value ?? 0) > 50_000 {
-                guard token == playToken else { return }
-                mount(url: local, song: song, token: token)
-                loadLyrics(song: song, token: token)
-                prefetchNext()
-                return
-            }
             // 原源和严格同歌兜底两路一起拿，提前拿过的直接命中缓存
             let url = await API.resolveURL(song: song)
             guard token == playToken else { return }
@@ -1518,6 +1659,13 @@ final class Player: ObservableObject {
                 if token == playToken { next(auto: true) }
                 return
             }
+            if finalURL.isFileURL {
+                mount(url: finalURL, song: song, token: token)
+                loadLyrics(song: song, token: token)
+                prefetchNext()
+                cacheCompanions(song: song)
+                return
+            }
             mount(url: finalURL, song: song, token: token)
             loadLyrics(song: song, token: token)
             prefetchNext()
@@ -1525,7 +1673,8 @@ final class Player: ObservableObject {
         }
     }
 
-    /// 提前拿下一首的播放地址，切歌不用再等拿地址
+    /// 提前拿下一首的播放地址，切歌不用再等拿地址；
+    /// 下一首已缓存就不用拿，本地直接播
     private func prefetchNext() {
         let nextIndex: Int?
         if mode == .shuffle {
@@ -1537,36 +1686,84 @@ final class Player: ObservableObject {
         } else { nextIndex = nil }
         guard let nextIndex, queue.indices.contains(nextIndex) else { return }
         let song = queue[nextIndex]
+        guard songCache.peekURL(for: song.key) == nil else { return }
         Task { await API.prefetchPlayURLs([song]) }
     }
 
     private func loadLyrics(song: Song, token: Int) {
+        // 本地有就用本地，不发网络请求
+        if let local = API.cachedLyrics(song: song) {
+            if token == playToken { lyrics = local }
+            return
+        }
         Task {
             let lines = await API.lyrics(song: song)
             if token == playToken { lyrics = lines }
         }
     }
 
+    /// 把封面和歌词也存本机，和音频一致：缓存歌断网时
+    /// 音频、封面、歌词全本地，不缺一样。
+    private func cacheCompanions(song: Song) {
+        Task.detached(priority: .utility) {
+            if API.cachedLyrics(song: song) == nil {
+                _ = await API.lyrics(song: song)
+            }
+            guard !song.cover.isEmpty else { return }
+            let key = "cover:" + CoverMemory.normalize(song.cover)
+            guard DiskCache.cover.data(for: key) == nil,
+                  let url = API.webURL(CoverMemory.largeURL(song.cover,
+                                                             pixels: 900))
+            else { return }
+            var req = URLRequest(url: url)
+            req.setValue(API.ua, forHTTPHeaderField: "User-Agent")
+            if let (raw, resp) = try? await URLSession.shared.data(for: req),
+               (resp as? HTTPURLResponse)?.statusCode == 200,
+               let img = downsampledImage(data: raw, maxPixel: 1200),
+               let jpg = img.jpegData(compressionQuality: 0.9) {
+                DiskCache.cover.store(data: jpg, for: key)
+            }
+        }
+    }
+
     /// 播稳了再后台存整首到本地，下次断网也能播；快速切歌不存
     private func scheduleCacheDownload(song: Song, url: URL, token: Int) {
-        // 播 2 秒就开始存，切歌不取消已排队的下载（串行跑，不抢当前播放）
         let previous = cacheTask
         cacheTask = Task {
             await previous?.value
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            // 排队等过的不再多等 2 秒，不然连播几首缓存越排越后
+            if previous == nil {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
             guard !Task.isCancelled else { return }
             guard shouldAutoDownload() else { return }
-            guard songCache.cachedURL(for: song.key) == nil else { return }
-            var req = URLRequest(url: url)
-            req.setValue(API.ua, forHTTPHeaderField: "User-Agent")
-            guard let (tmp, resp) = try? await URLSession.shared.download(for: req),
-                  let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                  !(http.mimeType ?? "").contains("text/html"),
-                  ((try? FileManager.default.attributesOfItem(atPath: tmp.path)[.size] as? NSNumber)?.int64Value ?? 0) > 50_000
-            else { return }
-            songCache.store(fileAt: tmp, for: song.key)
-            songCache.prune(limitBytes: cacheLimitBytes(), keepKey: song.key)
-            objectWillChange.send()
+            guard songCache.cachedURL(for: song.key) == nil else {
+                cacheCompanions(song: song)
+                return
+            }
+            // 下载地址会过期/被拦：失败就忘掉旧地址、重新拿一次再下，
+            // 以前失败一次就永远没缓存，看着像缓存了其实没有
+            var attemptURL: URL? = url
+            for attempt in 0..<2 {
+                guard let dl = attemptURL, !dl.isFileURL else { return }
+                var req = URLRequest(url: dl)
+                req.setValue(API.ua, forHTTPHeaderField: "User-Agent")
+                if let (tmp, resp) = try? await URLSession.shared.download(for: req),
+                   let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                   !(http.mimeType ?? "").contains("text/html"),
+                   ((try? FileManager.default.attributesOfItem(atPath: tmp.path)[.size] as? NSNumber)?.int64Value ?? 0) > 50_000 {
+                    let ext = Self.audioExt(fileAt: tmp) ?? "mp3"
+                    songCache.store(fileAt: tmp, for: song.key, ext: ext)
+                    songCache.prune(limitBytes: cacheLimitBytes(), keepKey: song.key)
+                    objectWillChange.send()
+                    cacheCompanions(song: song)
+                    return
+                }
+                if attempt == 0 {
+                    API.forgetPlayURL(key: song.key)
+                    attemptURL = await API.resolveURL(song: song)
+                }
+            }
         }
     }
 
@@ -1585,6 +1782,9 @@ final class Player: ObservableObject {
             guard failed || stuck else { return }
             if !self.retriedKeys.contains(song.key) {
                 self.retriedKeys.insert(song.key)
+                // 本地文件挂了就删掉坏缓存、走网络重拿，
+                // 不然每次点开都挂同一份坏文件、卡 5 秒
+                if url.isFileURL { self.songCache.remove(song.key) }
                 API.forgetPlayURL(key: song.key)
                 self.message = "加载中"
                 self.startCurrent()
@@ -1636,6 +1836,10 @@ final class Player: ObservableObject {
                       let song = self.current else { return }
                 if !self.retriedKeys.contains(song.key) {
                     self.retriedKeys.insert(song.key)
+                    if let asset = (note.object as? AVPlayerItem)?.asset
+                        as? AVURLAsset, asset.url.isFileURL {
+                        self.songCache.remove(song.key)
+                    }
                     API.forgetPlayURL(key: song.key)
                     self.message = "加载中"
                     self.startCurrent()
@@ -1763,8 +1967,19 @@ final class Player: ObservableObject {
            let url = API.webURL(CoverMemory.largeURL(song.cover,
                                                      pixels: 900)) {
             let key = song.key
+            let coverKey = "cover:" + CoverMemory.normalize(song.cover)
             Task.detached {
-                if let (data, _) = try? await URLSession.shared.data(from: url),
+                // 锁屏封面先读本地缓存，断网也有；没有才下并存本地
+                var data = DiskCache.cover.data(for: coverKey)
+                if data == nil,
+                   let (raw, resp) = try? await URLSession.shared.data(from: url),
+                   (resp as? HTTPURLResponse)?.statusCode == 200,
+                   let img0 = downsampledImage(data: raw, maxPixel: 1200),
+                   let jpg = img0.jpegData(compressionQuality: 0.9) {
+                    DiskCache.cover.store(data: jpg, for: coverKey)
+                    data = jpg
+                }
+                if let data,
                    let img = downsampledImage(data: data, maxPixel: 900) {
                     let art = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
                     await MainActor.run { [weak self] in
@@ -1793,7 +2008,7 @@ final class Player: ObservableObject {
 final class AppState: ObservableObject {
     static let shared = AppState()
     let player = Player()
-    let coverCache = DiskCache(name: "CoverCache")
+    let coverCache = DiskCache.cover
 
     @Published var uid: String = ""
     @Published var nickname: String = ""
@@ -1820,6 +2035,10 @@ final class AppState: ObservableObject {
     // 自定义歌单封面换了就 +1，列表/详情的封面图跟着重读本机文件，
     // 不然编辑保存后还摆旧图（歌单 id 没变，task 不会自己重跑）
     @Published var playlistCoverVersion: Int = 0
+    // 迷你播放器封面在屏幕上的真位置（量出来的，不估）：
+    // 打开播放页封面从这里飞入、关闭飞回这里，照 Apple Music。
+    // 不用 @Published，量位置不触发重画。
+    var miniCoverFrame: CGRect = .zero
 
     init() {
         load()
