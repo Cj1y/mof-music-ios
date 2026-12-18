@@ -1,12 +1,13 @@
 import SwiftUI
 import AVFoundation
-import UIKit
 
 @main
 struct MofMusicApp: App {
     init() {
         Self.configureAudioSession()
-        Self.configureGlassBars()
+        // iOS 27 规范：玻璃只在导航层，标准栏自己带玻璃；
+        // 不再自绘 UITabBar/UINavigationBar 背景，那会和系统玻璃、滚动边缘效果打架。
+        // 底栏/迷你播放器是照网页液态玻璃的悬浮胶囊（见 ContentView 的 DockView）。
     }
 
     private static func configureAudioSession() {
@@ -15,25 +16,6 @@ struct MofMusicApp: App {
         } catch {
             NSLog("MofMusic: AVAudioSession 配置失败: \(error.localizedDescription)")
         }
-    }
-
-    /// 底栏 + 导航栏（返回键所在栏）用 iOS 原生玻璃质感：
-    /// 系统毛玻璃材质 + 高光边，不自己画假玻璃。
-    private static func configureGlassBars() {
-        let tab = UITabBarAppearance()
-        tab.configureWithDefaultBackground()
-        tab.backgroundEffect = UIBlurEffect(style: .systemUltraThinMaterial)
-        tab.shadowColor = UIColor.separator.withAlphaComponent(0.35)
-        UITabBar.appearance().standardAppearance = tab
-        UITabBar.appearance().scrollEdgeAppearance = tab
-
-        let nav = UINavigationBarAppearance()
-        nav.configureWithDefaultBackground()
-        nav.backgroundEffect = UIBlurEffect(style: .systemUltraThinMaterial)
-        nav.shadowColor = UIColor.separator.withAlphaComponent(0.35)
-        UINavigationBar.appearance().standardAppearance = nav
-        UINavigationBar.appearance().scrollEdgeAppearance = nav
-        UINavigationBar.appearance().compactAppearance = nav
     }
 
     var body: some Scene {

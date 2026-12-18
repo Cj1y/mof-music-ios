@@ -2,6 +2,7 @@ import Foundation
 import AVFoundation
 import MediaPlayer
 import UIKit
+import ImageIO
 
 // MARK: - 数据模型
 
@@ -46,7 +47,8 @@ struct LyricLine: Identifiable, Hashable {
     var time: Double
     var text: String
     var translation: String = ""
-    var id: Double { time }
+    var seq: Int = 0
+    var id: Int { seq }
 }
 
 // MARK: - 接口（走真站已有接口，网页版不动）
@@ -78,7 +80,17 @@ enum API {
     }
 
     static func enc(_ s: String) -> String {
-        s.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? s
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&=+")
+        return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
+    }
+
+    /// http 地址升 https（ATS 会拦 http 音频/封面），不是 http(s) 的不要
+    static func webURL(_ s: String) -> URL? {
+        var t = s.trimmingCharacters(in: .whitespaces)
+        if t.hasPrefix("http://") { t = "https://" + t.dropFirst(7) }
+        guard t.hasPrefix("https://") else { return nil }
+        return URL(string: t)
     }
 
     static func parseSongs(_ raw: Any?, source: String) -> [Song] {
@@ -237,7 +249,7 @@ enum API {
         switch song.source {
         case "qq":
             let d = await get("/api/qq-detail?mid=\(enc(song.remoteId))")
-            if let u = d?["audioUrl"] as? String, !u.isEmpty { return URL(string: u) }
+            if let u = d?["audioUrl"] as? String, !u.isEmpty { return webURL(u) }
             return nil
         case "kuwo":
             let rid = song.remoteId.replacingOccurrences(of: "MUSIC_", with: "")
@@ -251,10 +263,10 @@ enum API {
                   let dd = obj["data"] as? [String: Any],
                   let s = dd["url"] as? String, s != "None", !s.isEmpty,
                   !s.lowercased().contains(".flac") else { return nil }
-            return URL(string: s)
+            return webURL(s)
         default:
             let d = await get("/api/url?id=\(song.remoteId)")
-            if let u = d?["url"] as? String, !u.isEmpty { return URL(string: u) }
+            if let u = d?["url"] as? String, !u.isEmpty { return webURL(u) }
             return nil
         }
     }
@@ -298,7 +310,9 @@ enum API {
             if txt.isEmpty { continue }
             for t in times { out.append(LyricLine(time: t, text: txt)) }
         }
-        return out.sorted { $0.time < $1.time }
+        return out.sorted { $0.time < $1.time }.enumerated().map { i, line in
+            var l = line; l.seq = i; return l
+        }
     }
 }
 
@@ -309,6 +323,11 @@ final class DiskCache {
     private let defaultsKey: String
     // key -> [size, lastUsed]
     private var index: [String: [Double]] = [:]
+    // 封面行并发加载会同时读写 index，不加锁字典并发改会直接闪退
+    private let lock = NSLock()
+    private func locked<T>(_ body: () -> T) -> T {
+        lock.lock(); defer { lock.unlock() }; return body()
+    }
 
     init(name: String) {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -336,6 +355,24 @@ final class DiskCache {
         return u
     }
 
+    /// 只看有没有，不改账（列表行渲染时用，渲染里不能改数据）
+    func peekURL(for key: String) -> URL? {
+        let u = fileURL(for: key)
+        return FileManager.default.fileExists(atPath: u.path) ? u : nil
+    }
+
+    func fileSize(for key: String) -> Int64 {
+        locked { Int64(index[key]?.first ?? 0) }
+    }
+
+    func remove(_ key: String) {
+        locked {
+            try? FileManager.default.removeItem(at: fileURL(for: key))
+            index.removeValue(forKey: key)
+            saveLocked()
+        }
+    }
+
     func data(for key: String) -> Data? {
         guard let u = cachedURL(for: key) else { return nil }
         return try? Data(contentsOf: u)
@@ -344,8 +381,10 @@ final class DiskCache {
     func store(data: Data, for key: String) {
         let u = fileURL(for: key)
         try? data.write(to: u, options: .atomic)
-        index[key] = [Double(data.count), Date().timeIntervalSince1970]
-        save()
+        locked {
+            index[key] = [Double(data.count), Date().timeIntervalSince1970]
+            saveLocked()
+        }
     }
 
     func store(fileAt src: URL, for key: String) {
@@ -353,39 +392,47 @@ final class DiskCache {
         try? FileManager.default.removeItem(at: u)
         guard (try? FileManager.default.moveItem(at: src, to: u)) != nil else { return }
         let size = (try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? NSNumber)?.doubleValue ?? 0
-        index[key] = [size, Date().timeIntervalSince1970]
-        save()
+        locked {
+            index[key] = [size, Date().timeIntervalSince1970]
+            saveLocked()
+        }
     }
 
     private func touch(_ key: String) {
-        if var v = index[key] { v[1] = Date().timeIntervalSince1970; index[key] = v; save() }
+        locked {
+            if var v = index[key] { v[1] = Date().timeIntervalSince1970; index[key] = v; saveLocked() }
+        }
     }
 
-    var totalBytes: Int64 { index.values.reduce(0) { $0 + Int64($1.first ?? 0) } }
-    var count: Int { index.count }
+    var totalBytes: Int64 { locked { index.values.reduce(0) { $0 + Int64($1.first ?? 0) } } }
+    var count: Int { locked { index.count } }
 
     /// 超出上限：按最久没用删，keepKey（正在播）不删
     func prune(limitBytes: Int64, keepKey: String? = nil) {
-        var total = totalBytes
-        if total <= limitBytes { return }
-        let sorted = index.sorted { ($0.value.last ?? 0) < ($1.value.last ?? 0) }
-        for (key, v) in sorted {
-            if total <= limitBytes { break }
-            if key == keepKey { continue }
-            try? FileManager.default.removeItem(at: fileURL(for: key))
-            total -= Int64(v.first ?? 0)
-            index.removeValue(forKey: key)
+        locked {
+            var total = index.values.reduce(0) { $0 + Int64($1.first ?? 0) }
+            if total <= limitBytes { return }
+            let sorted = index.sorted { ($0.value.last ?? 0) < ($1.value.last ?? 0) }
+            for (key, v) in sorted {
+                if total <= limitBytes { break }
+                if key == keepKey { continue }
+                try? FileManager.default.removeItem(at: fileURL(for: key))
+                total -= Int64(v.first ?? 0)
+                index.removeValue(forKey: key)
+            }
+            saveLocked()
         }
-        save()
     }
 
     func clearAll() {
-        for key in index.keys { try? FileManager.default.removeItem(at: fileURL(for: key)) }
-        index = [:]
-        save()
+        locked {
+            for key in index.keys { try? FileManager.default.removeItem(at: fileURL(for: key)) }
+            index = [:]
+            saveLocked()
+        }
     }
 
-    private func save() {
+    private func saveLocked() {
         if let data = try? JSONEncoder().encode(index) {
             UserDefaults.standard.set(data, forKey: defaultsKey)
         }
@@ -397,6 +444,25 @@ func formatBytes(_ b: Int64) -> String {
     if b >= 1_000_000 { return String(format: "%.1f MB", Double(b) / 1_000_000) }
     if b >= 1_000 { return String(format: "%.0f KB", Double(b) / 1_000) }
     return "\(b) B"
+}
+
+/// 封面原图可能几千像素，整张解码再虚化会爆内存被系统杀（看起来像闪退）。
+/// 按需要的大小缩略解码。
+func downsampledImage(data: Data, maxPixel: CGFloat) -> UIImage? {
+    let options: [CFString: Any] = [kCGImageSourceShouldCache: false]
+    guard let src = CGImageSourceCreateWithData(data as CFData, options as CFDictionary) else {
+        return UIImage(data: data)
+    }
+    let thumbOptions: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceShouldCacheImmediately: true,
+        kCGImageSourceThumbnailMaxPixelSize: max(32, maxPixel),
+    ]
+    guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOptions as CFDictionary) else {
+        return UIImage(data: data)
+    }
+    return UIImage(cgImage: cg)
 }
 
 // MARK: - 播放器
@@ -475,7 +541,7 @@ final class Player: ObservableObject {
         onSongPlayed?(song)
         Task {
             // 本地缓存优先：播过的歌断网也能播
-            if let local = songCache.cachedURL(for: song.key) {
+            if let local = songCache.cachedURL(for: song.key), songCache.fileSize(for: song.key) > 50_000 {
                 guard token == playToken else { return }
                 mount(url: local, song: song, token: token)
                 loadLyrics(song: song, token: token)
@@ -558,7 +624,10 @@ final class Player: ObservableObject {
             var req = URLRequest(url: url)
             req.setValue(API.ua, forHTTPHeaderField: "User-Agent")
             guard let (tmp, resp) = try? await URLSession.shared.download(for: req),
-                  let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return }
+                  let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                  (http.mimeType ?? "").contains("audio") || (http.mimeType ?? "").contains("octet-stream"),
+                  ((try? FileManager.default.attributesOfItem(atPath: tmp.path)[.size] as? NSNumber)?.int64Value ?? 0) > 50_000
+            else { return }
             songCache.store(fileAt: tmp, for: song.key)
             songCache.prune(limitBytes: cacheLimitBytes(), keepKey: song.key)
             objectWillChange.send()
@@ -590,12 +659,26 @@ final class Player: ObservableObject {
                 if let d = self.avPlayer?.currentItem?.duration.seconds, d.isFinite, d > 0 {
                     self.duration = d
                 }
-                self.isPlaying = (self.avPlayer?.rate ?? 0) > 0
+                let playing = (self.avPlayer?.rate ?? 0) > 0
+                if self.isPlaying != playing { self.isPlaying = playing }
             }
         }
         endObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.handleEnded() }
+            forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main) { [weak self] note in
+            Task { @MainActor in
+                guard let self, (note.object as? AVPlayerItem) === self.avPlayer?.currentItem else { return }
+                self.handleEnded()
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime, object: nil, queue: .main) { [weak self] note in
+            Task { @MainActor in
+                guard let self, (note.object as? AVPlayerItem) === self.avPlayer?.currentItem else { return }
+                self.loading = false
+                self.isPlaying = false
+                self.message = "加载中"
+                self.next(auto: true)
+            }
         }
     }
 
@@ -656,8 +739,9 @@ final class Player: ObservableObject {
     }
 
     func seek(to seconds: Double) {
-        avPlayer?.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
-        currentTime = seconds
+        let target = seconds.isFinite ? min(max(0, seconds), max(duration, 0)) : 0
+        avPlayer?.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+        currentTime = target
         updateNowPlayingState()
     }
 
@@ -706,14 +790,17 @@ final class Player: ObservableObject {
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
         ]
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-        if !song.cover.isEmpty, let url = URL(string: song.cover) {
+        if !song.cover.isEmpty, let url = API.webURL(song.cover) {
+            let key = song.key
             Task.detached {
                 if let (data, _) = try? await URLSession.shared.data(from: url),
-                   let img = UIImage(data: data) {
+                   let img = downsampledImage(data: data, maxPixel: 600) {
                     let art = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
-                    await MainActor.run {
-                        info[MPMediaItemPropertyArtwork] = art
-                        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+                    await MainActor.run { [weak self] in
+                        guard self?.current?.key == key else { return }
+                        var now = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? info
+                        now[MPMediaItemPropertyArtwork] = art
+                        MPNowPlayingInfoCenter.default().nowPlayingInfo = now
                     }
                 }
             }
