@@ -505,7 +505,17 @@ struct WaterfallView: View {
                     }
                     .onEnded { v in
                         dragStart = offset
-                        velocity = -v.velocity.height / 60
+                        // DragGesture.Value 没有公开 velocity（旧 SDK 编不过），
+                        // 用拖动历史算松手速度，单位和原来一样：每帧位移
+                        let now = Date()
+                        if let (t0, y0) = history.last(where: {
+                            now.timeIntervalSince($0.0) >= 0.05
+                        }) {
+                            velocity = (offset - y0)
+                                / CGFloat(now.timeIntervalSince(t0)) / 60
+                        } else {
+                            velocity = 0
+                        }
                         startInertia()
                     }
             )
@@ -693,7 +703,9 @@ struct SpacePlayerView: View {
                             else if dy <= -70 { onQueue() }
                         } else {
                             // 松手惯性，慢慢停；倾斜回正
-                            var vel = -Double(v.velocity.width) * 0.004
+                            // 没有公开 velocity，用预测终点差近似松手速度
+                            var vel = -Double(v.predictedEndTranslation.width
+                                              - v.translation.width) * 0.02
                             inertiaTask?.cancel()
                             inertiaTask = Task { @MainActor in
                                 while !Task.isCancelled, abs(vel) > 0.02 {
@@ -878,7 +890,6 @@ struct MontagePlayerView: View {
             .gesture(
                 DragGesture(minimumDistance: 24)
                     .onEnded { v in
-                        dragging = false
                         let dx = v.translation.width
                         let dy = v.translation.height
                         if abs(dx) >= 46, abs(dx) > abs(dy) {
@@ -1272,7 +1283,8 @@ struct PlayLikedIntent: AppIntent {
 struct SearchPlayIntent: AppIntent {
     static var title: LocalizedStringResource = "搜歌播放"
     static var openAppWhenRun = true
-    @Parameter(title: "歌曲") var query: String
+    @Parameter(title: "歌曲", requestValueDialog: IntentDialog("想听什么歌？"))
+    var query: String
     @MainActor func perform() async throws -> some IntentResult {
         let q = query.trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty else { return .result() }
@@ -1302,7 +1314,7 @@ struct MofShortcuts: AppShortcutsProvider {
                     phrases: ["用 \(.applicationName) 播放我喜欢的音乐"],
                     shortTitle: "播放我喜欢的音乐", systemImageName: "heart.fill")
         AppShortcut(intent: SearchPlayIntent(),
-                    phrases: ["用 \(.applicationName) 播放 \(\.$query)"],
+                    phrases: ["用 \(.applicationName) 搜歌播放"],
                     shortTitle: "搜歌播放", systemImageName: "magnifyingglass")
     }
 }
