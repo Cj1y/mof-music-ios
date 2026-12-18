@@ -2182,6 +2182,8 @@ struct PlayerView: View {
                                 if immersive {
                                     ImmersiveLyrics(onInteract: { pokeImmersive() })
                                         .padding(.top, 16)
+                                        .frame(maxHeight: .infinity, alignment: .top)
+                                        .clipped()
                                 }
                             }
                             .frame(maxWidth: .infinity, maxHeight: .infinity,
@@ -2314,6 +2316,9 @@ struct PlayerView: View {
                 // 横屏封面和歌词同屏，不再分封面页/歌词页
                 if isLand { showLyrics = false }
             }
+            // 播放页屏内：整页钳在屏幕里，封面/歌词/背景都不出边不被切
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
         }
         .onAppear { scheduleImmersive() }
         .onDisappear {
@@ -2332,7 +2337,7 @@ struct PlayerView: View {
         }
         // 全屏后没有 sheet 的下滑关闭，封面页自己下滑关闭（跟手，松手过 90 关闭）。
         // 封面左右滑切歌照网页：左滑下一首、右滑上一首，封面跟手打六折
-        // 最多 ±84，松手过 46 切歌弹回；上滑过 56 呼出播放列表，页面不动。
+        // 最多 ±48 封面不出屏，松手过 46 切歌弹回；上滑过 56 呼出播放列表，页面不动。
         // 歌词页不挂这个手势，免得和歌词滚动打架；点空白回封面页再滑。
         // 沉浸时第一次滑只唤醒，这一下不切歌、不开列表、不关页（照网页）。
         .offset(y: dragDown)
@@ -2352,7 +2357,7 @@ struct PlayerView: View {
                         let dy = v.translation.height
                         if abs(dx) > abs(dy) * 1.15 {
                             // 横向：只动封面，整页不动
-                            coverDragX = min(max(dx * 0.6, -84), 84)
+                            coverDragX = min(max(dx * 0.6, -48), 48)
                             dragDown = 0
                         } else {
                             coverDragX = 0
@@ -2650,6 +2655,7 @@ struct PlayerView: View {
                     .foregroundStyle(.white.opacity(0.72)).lineLimit(1)
                     .frame(height: subLine, alignment: .leading)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
