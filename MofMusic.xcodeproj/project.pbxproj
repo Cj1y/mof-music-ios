@@ -104,6 +104,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = A00000000000000000000018 /* Build configuration list for PBXNativeTarget "MofMusic" */;
 			buildPhases = (
+				C00000000000000000000001 /* DiagTypecheck */,
 				A00000000000000000000010 /* Sources */,
 				A00000000000000000000012 /* Frameworks */,
 				A00000000000000000000011 /* Resources */,
@@ -123,6 +124,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = B0000000000000000000001C /* Build configuration list for PBXNativeTarget "MofMusicWidget" */;
 			buildPhases = (
+				C00000000000000000000002 /* DiagTypecheckWidget */,
 				B00000000000000000000019 /* Sources */,
 				B0000000000000000000001A /* Frameworks */,
 				B0000000000000000000001B /* Resources */,
@@ -222,6 +224,39 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		C00000000000000000000001 /* DiagTypecheck */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = DiagTypecheck;
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set +e\ncd \"$SRCROOT\"\nOUT=$(xcrun swiftc -typecheck -sdk \"$SDKROOT\" -target arm64-apple-ios16.1 -swift-version 5 MofMusic/MofMusicApp.swift MofMusic/ContentView.swift MofMusic/Models.swift MofMusic/Features.swift MofMusic/LyricActivityAttributes.swift MofMusic/LyricLiveActivity.swift MofMusic/QuickActions.swift 2>&1)\necho \"$OUT\" | grep -E \"error:\" | head -30 | while IFS= read -r line; do echo \"::error::$line\"; done\necho \"::warning::diag app done\"\nexit 0\n";
+		};
+		C00000000000000000000002 /* DiagTypecheckWidget */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = DiagTypecheckWidget;
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set +e\ncd \"$SRCROOT\"\nOUT=$(xcrun swiftc -typecheck -sdk \"$SDKROOT\" -target arm64-apple-ios16.1 -swift-version 5 -Xfrontend -application-extension MofMusicWidget/MofMusicWidget.swift MofMusic/LyricActivityAttributes.swift 2>&1)\necho \"$OUT\" | grep -E \"error:\" | head -30 | while IFS= read -r line; do echo \"::error::$line\"; done\necho \"::warning::diag widget done\"\nexit 0\n";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		A00000000000000000000010 /* Sources */ = {
