@@ -542,8 +542,6 @@ struct MineView: View {
     @Binding var showPlayer: Bool
     @State private var showSync = false
     @State private var showLogout = false
-    @State private var customText = ""
-    @State private var statsTick = 0
     var body: some View {
         NavigationStack {
             ScrollViewReader { proxy in
@@ -567,6 +565,57 @@ struct MineView: View {
                     .contentShape(Rectangle())
                     .onTapGesture { showSync = true }
                 }.id("top")
+                Section {
+                    NavigationLink {
+                        SettingsView()
+                    } label: { Label("设置", systemImage: "gearshape") }
+                }
+                Section {
+                    NavigationLink {
+                        SongListView(title: "最近播放", cover: state.recent.first?.cover ?? "",
+                                     songs: state.recent, showPlayer: $showPlayer)
+                    } label: { Label("最近播放", systemImage: "clock") }
+                    NavigationLink {
+                        SongListView(title: "我喜欢的音乐", cover: state.favorites.first?.cover ?? "",
+                                     songs: state.favorites, showPlayer: $showPlayer)
+                    } label: { Label("我喜欢的音乐", systemImage: "heart") }
+                }
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .principal) {
+                    TopTitle(title: "我的") {
+                        withAnimation { proxy.scrollTo("top", anchor: .top) }
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button { showSync = true } label: {
+                            Label(state.isSynced ? "同步歌单" : "同步", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                    } label: { Image(systemName: "ellipsis.circle") }
+                }
+            }
+            .sheet(isPresented: $showSync) { SyncView().environmentObject(state) }
+            .confirmationDialog("登出后只解绑 UID，已同步歌单保留。", isPresented: $showLogout) {
+                Button("登出", role: .destructive) { state.logout() }
+                Button("取消", role: .cancel) {}
+            }
+            }
+        }
+    }
+}
+
+/// 设置页：从「我的」推入，左侧系统返回（iOS 样式）。歌单页、艺人页同理推入左侧返回。
+struct SettingsView: View {
+    @EnvironmentObject var state: AppState
+    @EnvironmentObject var player: Player
+    @State private var customText = ""
+    @State private var statsTick = 0
+    var body: some View {
+        ScrollViewReader { proxy in
+            List {
+                Color.clear.frame(height: 1).listRowSeparator(.hidden).id("top")
                 Section("常用") {
                     Toggle("歌单内歌曲封面", isOn: $state.songCoverOn)
                         .onChange(of: state.songCoverOn) { _ in state.persist() }
@@ -648,37 +697,14 @@ struct MineView: View {
                     Text("播过的歌自动存本地，断网能播。超出上限自动清理最久没用的。")
                         .font(.caption).foregroundStyle(.secondary)
                 }.id(statsTick)
-                Section {
-                    NavigationLink {
-                        SongListView(title: "最近播放", cover: state.recent.first?.cover ?? "",
-                                     songs: state.recent, showPlayer: $showPlayer)
-                    } label: { Label("最近播放", systemImage: "clock") }
-                    NavigationLink {
-                        SongListView(title: "我喜欢的音乐", cover: state.favorites.first?.cover ?? "",
-                                     songs: state.favorites, showPlayer: $showPlayer)
-                    } label: { Label("我喜欢的音乐", systemImage: "heart") }
-                }
             }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .principal) {
-                    TopTitle(title: "我的") {
+                    TopTitle(title: "设置") {
                         withAnimation { proxy.scrollTo("top", anchor: .top) }
                     }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Button { showSync = true } label: {
-                            Label(state.isSynced ? "同步歌单" : "同步", systemImage: "arrow.triangle.2.circlepath")
-                        }
-                    } label: { Image(systemName: "ellipsis.circle") }
-                }
-            }
-            .sheet(isPresented: $showSync) { SyncView().environmentObject(state) }
-            .confirmationDialog("登出后只解绑 UID，已同步歌单保留。", isPresented: $showLogout) {
-                Button("登出", role: .destructive) { state.logout() }
-                Button("取消", role: .cancel) {}
-            }
             }
         }
     }
