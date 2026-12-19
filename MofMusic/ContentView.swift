@@ -3151,28 +3151,41 @@ struct PlayerView: View {
     }
     /// 挂在横屏真封面后面量位置；飞落稳那一帧 frame 可能
     /// 没变、不会再报，所以 flyVisible 变 false 时补量一次。
+    /// 量到的框不带封面自己的 offset（offset 只动画面、
+    /// 不动排版框），经典横屏封面下移了 23-安全区/2，
+    /// 量到的就比真封面高这一截：下滑松手克隆封面回弹到
+    /// 偏高位停住，撤克隆换真封面时再向下跳一截，就是
+    /// 回弹多出的那段“向上跳”。把下移量补回量到的框，
+    /// 克隆落点和真封面严丝合缝。极简只横移、不补。
     private func coverFrameReporter(expected: CGFloat,
                                     screenW: CGFloat,
-                                    screenH: CGFloat) -> some View {
+                                    screenH: CGFloat,
+                                    yOffset: CGFloat = 0) -> some View {
         GeometryReader { g in
             Color.clear
                 .onAppear {
-                    acceptMeasuredCoverFrame(g.frame(in: .global),
-                                             expected: expected,
-                                             screenW: screenW,
-                                             screenH: screenH)
+                    acceptMeasuredCoverFrame(
+                        g.frame(in: .global)
+                            .offsetBy(dx: 0, dy: yOffset),
+                        expected: expected,
+                        screenW: screenW,
+                        screenH: screenH)
                 }
                 .onChange(of: g.frame(in: .global)) {
-                    acceptMeasuredCoverFrame($0, expected: expected,
-                                             screenW: screenW,
-                                             screenH: screenH)
+                    acceptMeasuredCoverFrame(
+                        $0.offsetBy(dx: 0, dy: yOffset),
+                        expected: expected,
+                        screenW: screenW,
+                        screenH: screenH)
                 }
                 .onChange(of: flyVisible) { flying in
                     if !flying {
-                        acceptMeasuredCoverFrame(g.frame(in: .global),
-                                                 expected: expected,
-                                                 screenW: screenW,
-                                                 screenH: screenH)
+                        acceptMeasuredCoverFrame(
+                            g.frame(in: .global)
+                                .offsetBy(dx: 0, dy: yOffset),
+                            expected: expected,
+                            screenW: screenW,
+                            screenH: screenH)
                     }
                 }
         }
@@ -4631,12 +4644,15 @@ struct PlayerView: View {
                                        cornerRadius: 20, onDark: true)
                                 .opacity(coverHiddenForFly ? 0 : 1)
                                 .offset(x: coverDragX, y: 23 - safe.top / 2)
-                                // 量位置挂在 offset 后面：以前挂
-                                // 前面，量到的框比真封面高 23，
-                                // 横屏收回第一帧封面就往上跳
+                                // 量位置时把下移量补回去（见
+                                // coverFrameReporter）：不补，
+                                // 量到的框比真封面高这一截，
+                                // 回弹落偏高位、换手再跳下来
                                 .background {
-                                    coverFrameReporter(expected: side,
-                                                       screenW: w, screenH: h)
+                                    coverFrameReporter(
+                                        expected: side,
+                                        screenW: w, screenH: h,
+                                        yOffset: 23 - safe.top / 2)
                                 }
                         } else {
                             Color.clear
