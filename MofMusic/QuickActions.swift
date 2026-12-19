@@ -120,6 +120,21 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         return true
     }
 
+    /// SiriKit 媒体入口：Siri 自带「播放…」指令走这里
+    /// （INPlayMediaIntent）。注意 Siri 权限
+    /// （com.apple.developer.siri）免费 Apple ID 签不出来，
+    /// 自签时系统可能根本不把媒体指令送进来；代码和
+    /// Info.plist 先接好，付费证书签就能用，免费自签靠
+    /// App Shortcuts 的「点歌」说法（见 Features.swift）。
+    func application(
+        _ application: UIApplication,
+        handlerFor intent: INIntent) -> Any? {
+        if intent is INPlayMediaIntent {
+            return PlayMediaIntentHandler()
+        }
+        return nil
+    }
+
     /// 关键：把场景代理指到 SceneDelegate，不然长按菜单永远送不进来。
     /// 窗口仍由 SwiftUI WindowGroup 管，SceneDelegate 只收快捷项。
     func application(
@@ -179,6 +194,17 @@ final class SceneDelegate: NSObject, UIWindowSceneDelegate {
 /// Siri 把歌名/歌手/歌单名解析好送进来：没给名字或说
 /// 我喜欢就播我喜欢，给了歌名就三源搜最像的那首播。
 final class PlayMediaIntentHandler: NSObject, INPlayMediaIntentHandling {
+    func resolveMediaItems(
+        for intent: INPlayMediaIntent,
+        with completion: @escaping ([INPlayMediaMediaItemResolutionResult]) -> Void
+    ) {
+        let name = intent.mediaSearch?.mediaName ?? "我喜欢的音乐"
+        let item = INMediaItem(
+            identifier: name, title: name, type: .song,
+            artist: intent.mediaSearch?.artistName, artwork: nil)
+        completion([.success(with: item)])
+    }
+
     func handle(
         intent: INPlayMediaIntent,
         completion: @escaping (INPlayMediaIntentResponse) -> Void
@@ -188,6 +214,7 @@ final class PlayMediaIntentHandler: NSObject, INPlayMediaIntentHandling {
             .trimmingCharacters(in: .whitespaces)
         let playlist = (search?.playlistName ?? "")
             .trimmingCharacters(in: .whitespaces)
+        nonisolated(unsafe) let completion = completion
         Task { @MainActor in
             if name.isEmpty || playlist.contains("喜欢")
                 || name.contains("我喜欢") {
