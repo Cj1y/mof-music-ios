@@ -3982,6 +3982,35 @@ struct PlayerView: View {
                             }
                             .padding(.leading, 22).padding(.trailing, 12)
                             .padding(.bottom, 20)
+                            // 播放键上方安全区：宽同播放键盒 64，
+                            // 高为按钮高的 80%（51.2），紧贴按钮
+                            // 上边。点这里只切换封面页/歌词页，
+                            // 不跳歌词行、不走封面单击等双击那套；
+                            // 沉浸时照旧只唤醒。按钮和进度条在
+                            // 安全区外，照旧能按能拖。
+                            HStack {
+                                Spacer()
+                                Button {
+                                    guard !closing else { return }
+                                    cancelCoverTapPending()
+                                    if immersive { wakeImmersive() }
+                                    else {
+                                        pokeImmersive()
+                                        showLyrics.toggle()
+                                    }
+                                } label: {
+                                    Color.clear
+                                        .frame(width: 64, height: 64 * 0.8)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("切换封面页歌词页")
+                            }
+                            .padding(.trailing, 12)
+                            // 底栏高 84、按钮底距 20、按钮高 64，
+                            // 按钮顶正好在底栏顶；安全区底边钉
+                            // 按钮顶，整块往上延进歌词/封面区。
+                            .offset(y: -84)
                         }
                         .frame(height: 84)
                     } else {
