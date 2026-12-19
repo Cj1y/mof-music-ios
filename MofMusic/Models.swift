@@ -1073,10 +1073,15 @@ enum API {
     /// 提前拿还没完时点歌就等那一次；force 是看门狗换路，
     /// 不等旧那次、重新竞速。
     static func resolveURL(song: Song, force: Bool = false) async -> URL? {
-        // 本地缓存了就直接用本地文件，不拿网络地址、不等网络
+        let knownSong = await withKnownDuration(song)
+        // 本地缓存了就直接用本地文件，不拿网络地址、不等网络；
+        // 时长对不上的旧盗版缓存删掉重新拿
         if let local = DiskCache.song.peekURL(for: song.key),
            ((try? FileManager.default.attributesOfItem(atPath: local.path)[.size] as? NSNumber)?.int64Value ?? 0) > 50_000 {
-            return local
+            if cachedDurationMatches(url: local, song: knownSong) {
+                return local
+            }
+            DiskCache.song.remove(song.key)
         }
         if !force, let hit = cachedPlayURL(key: song.key) { return hit }
         urlLock.lock()
@@ -1103,11 +1108,27 @@ enum API {
         return await task.value
     }
 
+    /// QQ 搜索歌时长常是 0：兜底认歌前先拿 qq-detail 补真时长。
+    /// 《搁浅》原曲 240 秒没时长，酷我兜底路 DJ 版 151 秒
+    /// 标题剥成「搁浅」、歌手写周杰伦，没时长可比就被当正版。
+    private static func withKnownDuration(_ song: Song) async -> Song {
+        if song.durationMs != 0 || song.source != "qq" { return song }
+        let detail = await get("/api/qq-detail?mid=\(enc(song.remoteId))",
+                               timeout: 3.5)
+        var result = song
+        if let detail = detail,
+           let duration = detail["duration"] as? NSNumber {
+            result.durationMs = duration.intValue
+        }
+        return result
+    }
+
     private static func racePlayURL(song: Song) async -> URL? {
+        let knownSong = await withKnownDuration(song)
         // kind: 0 酷我路 / 1 其他路 / 2 扣满 / 3 封顶
         await withTaskGroup(of: (Int, URL?).self, returning: URL?.self) { group in
-            group.addTask { (0, await kuwoLane(song: song)) }
-            group.addTask { (1, await otherLane(song: song)) }
+            group.addTask { (0, await kuwoLane(song: knownSong)) }
+            group.addTask { (1, await otherLane(song: knownSong)) }
             group.addTask {
                 try? await Task.sleep(nanoseconds: 8_000_000_000)
                 return (3, nil)
@@ -1351,7 +1372,8 @@ enum API {
     private static func warmOne(_ song: Song) async {
         var url = await playURL(song: song)
         if url == nil, song.source != "kuwo" {
-            url = await kuwoLane(song: song)
+            let known = await withKnownDuration(song)
+            url = await kuwoLane(song: known)
             if let url { storePlayURL(url, key: song.key) }
         }
         guard let url, !url.isFileURL else { return }
@@ -1416,6 +1438,25 @@ enum API {
         let limit = title.count <= 2 ? 4000 : 6000
         if abs(song.durationMs - c.durationMs) > limit { return false }
         return true
+    }
+
+    /// 本地缓存时长和原曲对得上才用，旧盗版缓存删掉重拿。
+    /// 读不出时长就不动本地文件，别误删好缓存。
+    static func cachedDurationMatches(url: URL, song: Song) -> Bool {
+        if song.durationMs <= 0 { return true }
+        let file: AVAudioFile
+        do {
+            file = try AVAudioFile(forReading: url)
+        } catch {
+            return true
+        }
+        let rate = file.fileFormat.sampleRate
+        if rate <= 0 { return true }
+        let seconds = Double(file.length) / rate
+        if !seconds.isFinite || seconds <= 0 { return true }
+        let limit: Double = cleanTitle(song.title).count <= 2 ? 4.0 : 6.0
+        let want = Double(song.durationMs) / 1000.0
+        return abs(seconds - want) <= limit
     }
 
     static func cleanTitlePublic(_ t: String) -> String { cleanTitle(t) }
@@ -2032,6 +2073,10 @@ final class Player: ObservableObject {
             .attributesOfItem(atPath: local.path)[.size] as? NSNumber)?
             .int64Value ?? 0
         guard size > 50_000 else {
+            songCache.remove(song.key)
+            return nil
+        }
+        if !API.cachedDurationMatches(url: local, song: song) {
             songCache.remove(song.key)
             return nil
         }
