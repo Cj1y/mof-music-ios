@@ -350,10 +350,17 @@ enum API {
                 guard let rid = d["rid"] as? String, !rid.isEmpty else { return nil }
                 let title = cleanKuwoText((d["title"] as? String) ?? (d["song"] as? String) ?? "")
                 let artist = cleanKuwoText((d["artist"] as? String) ?? (d["singer"] as? String) ?? "")
-                var dur = (d["duration"] as? NSNumber)?.intValue ?? 0
-                if dur == 0, let t = (d["time"] as? NSNumber)?.intValue { dur = t * 1000 }
+                var dur = (d["duration"] as? NSNumber)?.intValue
+                    ?? Int(d["duration"] as? String ?? "") ?? 0
+                if dur == 0 {
+                    let t = (d["time"] as? NSNumber)?.intValue
+                        ?? Int(d["time"] as? String ?? "") ?? 0
+                    dur = t * 1000
+                }
+                // 正版路封面在 picture，官方兜底路在 cover，都认
+                let cover = (d["cover"] as? String) ?? (d["picture"] as? String) ?? ""
                 return Song(key: "kuwo:\(rid)", title: title, artist: artist,
-                            durationMs: dur, cover: d["cover"] as? String ?? "",
+                            durationMs: dur, cover: cover,
                             source: "kuwo", remoteId: rid)
             }
             guard let idNum = d["id"] as? NSNumber else { return nil }
@@ -380,15 +387,196 @@ enum API {
                        timeout: TimeInterval = 12) async -> [Song] {
         switch source {
         case "qq":
-            let d = await get("/api/qq-search?q=\(enc(q))", timeout: timeout)
-            return parseSongs(d?["songs"], source: "qq")
+            return await qqSearch(q, timeout: timeout)
         case "kuwo":
-            let d = await get("/api/kuwo-search?q=\(enc(q))", timeout: timeout)
-            return parseSongs(d?["songs"], source: "kuwo")
+            return await kuwoSearch(q, timeout: timeout)
         default:
             let d = await get("/api/search?q=\(enc(q))&offset=\(offset)", timeout: timeout)
             return parseSongs(d?["songs"], source: "netease")
         }
+    }
+
+    /// 盗版/另一版标记：翻唱、伴奏、片段、铃声、DJ、bootleg 等。
+    /// 搜的词里自己带了这个标记（想找 Live/DJ 版）就不滤那一项。
+    private static func isPirated(_ song: Song, query: String) -> Bool {
+        let t = song.title.lowercased()
+        let q = query.lowercased()
+        let markers = ["cover:", "cover：", "翻唱", "伴奏", "ktv", "消音",
+                       "片段", "铃声", "dj", "bootleg", "盗版", "非官方",
+                       "unofficial", "搬运", "reupload", "纯音乐", "钢琴版",
+                       "吉他版", "remix"]
+        for m in markers where t.contains(m) && !q.contains(m) { return true }
+        // 十几秒的片段/前奏不是正版整首
+        if song.durationMs > 0, song.durationMs < 45_000 { return true }
+        return false
+    }
+
+    /// 滤盗版、去重，正版整首排前面，Live/演唱会版排后面不删
+    private static func cleanSearchResults(_ songs: [Song], query: String) -> [Song] {
+        var seen = Set<String>()
+        let kept = songs.filter { song in
+            !isPirated(song, query: query) && seen.insert(song.key).inserted
+        }
+        let q = query.lowercased()
+        func liveRank(_ song: Song) -> Int {
+            let t = song.title.lowercased()
+            let live = t.contains("live") || t.contains("演唱会")
+                || t.contains("现场") || t.contains("demo")
+            return live && !q.contains("live") && !q.contains("演唱会") ? 1 : 0
+        }
+        return kept.enumerated()
+            .sorted { (liveRank($0.element), $0.offset) < (liveRank($1.element), $1.offset) }
+            .map { $0.element }
+    }
+
+    /// 酷我搜索照网页：先走正版那路（oiapi，带封面/时长/专辑，
+    /// 周杰伦搜出来全是正版整首），失败换 limit 重试，
+    /// 还空才走本站转的酷我官方搜索兜底（那路没封面、
+    /// 还混用户上传的盗版，必须滤）。
+    /// 以前原生只走官方兜底那路，所以没封面、满屏盗版。
+    private static func kuwoSearch(_ q: String, timeout: TimeInterval) async -> [Song] {
+        for limit in [30, 10] {
+            let d = await externalJSON(
+                "https://oiapi.net/api/Kuwo?msg=\(enc(q))&page=1&limit=\(limit)",
+                referer: "https://www.kuwo.cn/", timeout: min(timeout, 7))
+            let items = ((d?["data"] as? [String: Any])?["items"] as? [[String: Any]])
+                ?? (d?["data"] as? [[String: Any]]) ?? []
+            let songs = parseSongs(items, source: "kuwo")
+            if !songs.isEmpty {
+                return Array(cleanSearchResults(songs, query: q).prefix(30))
+            }
+        }
+        let d = await get("/api/kuwo-search?q=\(enc(q))", timeout: timeout)
+        let songs = Array(cleanSearchResults(parseSongs(d?["songs"], source: "kuwo"),
+                                             query: q).prefix(30))
+        return await enrichKuwoCovers(songs)
+    }
+
+    /// 酷我缺封面的按 rid 拿专辑图地址补上（官方 pic 接口回图地址）
+    private static func enrichKuwoCovers(_ songs: [Song]) async -> [Song] {
+        var songs = songs
+        let missing = songs.indices.filter { songs[$0].cover.isEmpty }
+        guard !missing.isEmpty else { return songs }
+        let filled: [(Int, String)] = await withTaskGroup(of: (Int, String).self) { group in
+            for i in missing {
+                group.addTask {
+                    let rid = songs[i].remoteId.replacingOccurrences(of: "MUSIC_", with: "")
+                    guard let url = URL(string:
+                        "https://artistpicserver.kuwo.cn/pic.web?corp=kuwo&type=rid_pic&pictype=500&size=500&rid=\(rid)")
+                    else { return (i, "") }
+                    var req = URLRequest(url: url)
+                    req.setValue(ua, forHTTPHeaderField: "User-Agent")
+                    req.timeoutInterval = 4
+                    guard let (data, _) = try? await URLSession.shared.data(for: req),
+                          let text = String(data: data, encoding: .utf8)?
+                            .trimmingCharacters(in: .whitespacesAndNewlines),
+                          text.hasPrefix("http") else { return (i, "") }
+                    return (i, text.hasPrefix("http://")
+                            ? "https://" + text.dropFirst(7) : text)
+                }
+            }
+            var out: [(Int, String)] = []
+            for await item in group { out.append(item) }
+            return out
+        }
+        for (i, cover) in filled where !cover.isEmpty { songs[i].cover = cover }
+        return songs
+    }
+
+    /// QQ 搜索照网页多路一起跑：手机直连官方全量（带封面/时长）、
+    /// 本站转联想+歌手歌单、meting（带封面）。按 mid 合并，
+    /// 缺封面/时长的从别的路补，还缺的拿 qq-detail 补，
+    /// 不再整片没封面没时长。
+    private static func qqSearch(_ q: String, timeout: TimeInterval) async -> [Song] {
+        async let directTask: [Song] = {
+            let d = await externalJSON(
+                "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?ct=24&new_json=1&p=1&n=30&w=\(enc(q))&format=json&inCharset=utf8&outCharset=utf-8",
+                referer: "https://y.qq.com/", timeout: min(timeout, 6))
+            let list = (((d?["data"] as? [String: Any])?["song"] as? [String: Any])?["list"]
+                as? [[String: Any]]) ?? []
+            return list.compactMap { it in
+                guard let mid = (it["mid"] as? String) ?? (it["songmid"] as? String),
+                      !mid.isEmpty else { return nil }
+                let albumMid = (it["album"] as? [String: Any])?["mid"] as? String ?? ""
+                return Song(key: "qq:\(mid)",
+                            title: (it["name"] as? String) ?? (it["songname"] as? String) ?? "",
+                            artist: ((it["singer"] as? [[String: Any]]) ?? [])
+                                .compactMap { $0["name"] as? String }.joined(separator: " / "),
+                            durationMs: ((it["interval"] as? NSNumber)?.intValue ?? 0) * 1000,
+                            cover: albumMid.isEmpty ? ""
+                                : "https://y.gtimg.cn/music/photo_new/T002R500x500M000\(albumMid).jpg",
+                            source: "qq", remoteId: mid)
+            }.filter { !$0.title.isEmpty }
+        }()
+        async let workerTask: [Song] = {
+            let d = await get("/api/qq-search?q=\(enc(q))", timeout: timeout)
+            return parseSongs(d?["songs"], source: "qq")
+        }()
+        async let metingTask: [Song] = {
+            let list = await externalJSONArray(
+                "https://api.qijieya.cn/meting/?type=search&id=\(enc(q))&limit=30&server=tencent",
+                referer: "https://y.qq.com/", timeout: min(timeout, 8))
+            return list.compactMap { it in
+                let url = it["url"] as? String ?? ""
+                guard let mid = URLComponents(string: url)?
+                    .queryItems?.first(where: { $0.name == "id" })?.value,
+                      !mid.isEmpty else { return nil }
+                // pic 里的 id 就是专辑 mid，直接拼官方封面
+                let pic = it["pic"] as? String ?? ""
+                let albumMid = URLComponents(string: pic)?
+                    .queryItems?.first(where: { $0.name == "id" })?.value ?? ""
+                return Song(key: "qq:\(mid)", title: it["name"] as? String ?? "",
+                            artist: it["artist"] as? String ?? "",
+                            durationMs: 0,
+                            cover: albumMid.isEmpty ? pic
+                                : "https://y.gtimg.cn/music/photo_new/T002R500x500M000\(albumMid).jpg",
+                            source: "qq", remoteId: mid)
+            }.filter { !$0.title.isEmpty }
+        }()
+        let lanes = await [directTask, workerTask, metingTask]
+        // 合并：先到的路定顺序，后面的路只补缺的封面/时长
+        var order: [String] = []
+        var byKey: [String: Song] = [:]
+        for lane in lanes {
+            for song in lane {
+                if var old = byKey[song.key] {
+                    if old.cover.isEmpty { old.cover = song.cover }
+                    if old.durationMs == 0 { old.durationMs = song.durationMs }
+                    if old.artist.isEmpty { old.artist = song.artist }
+                    byKey[song.key] = old
+                } else {
+                    byKey[song.key] = song
+                    order.append(song.key)
+                }
+            }
+        }
+        var songs = Array(cleanSearchResults(order.compactMap { byKey[$0] },
+                                             query: q).prefix(30))
+        // 还缺封面/时长的，拿 qq-detail 补（只补缺的，不换歌）
+        let missing = songs.indices.filter {
+            songs[$0].cover.isEmpty || songs[$0].durationMs == 0
+        }
+        if !missing.isEmpty {
+            let filled: [(Int, Int, String)] = await withTaskGroup(
+                of: (Int, Int, String).self) { group in
+                for i in missing {
+                    group.addTask {
+                        let d = await get("/api/qq-detail?mid=\(enc(songs[i].remoteId))",
+                                          timeout: 4)
+                        return (i, (d?["duration"] as? NSNumber)?.intValue ?? 0,
+                                d?["cover"] as? String ?? "")
+                    }
+                }
+                var out: [(Int, Int, String)] = []
+                for await item in group { out.append(item) }
+                return out
+            }
+            for (i, duration, cover) in filled {
+                if songs[i].durationMs == 0 { songs[i].durationMs = duration }
+                if songs[i].cover.isEmpty { songs[i].cover = cover }
+            }
+        }
+        return songs
     }
 
     static func searchArtists(_ q: String) async -> [ArtistInfo] {
@@ -405,9 +593,14 @@ enum API {
 
     static func searchHome(source: String) async -> (chartName: String, chart: [Song], recommend: [Song]) {
         let d = await get("/api/search-home?source=\(source)")
-        return (d?["chartName"] as? String ?? "排行",
-                parseSongs(d?["chart"], source: source),
-                parseSongs(d?["recommend"], source: source))
+        var chart = parseSongs(d?["chart"], source: source)
+        var recommend = parseSongs(d?["recommend"], source: source)
+        if source == "kuwo" {
+            // 酷我排行那路不带封面，按 rid 补
+            chart = await enrichKuwoCovers(chart)
+            recommend = await enrichKuwoCovers(recommend)
+        }
+        return (d?["chartName"] as? String ?? "排行", chart, recommend)
     }
 
     static func recommendSongs() async -> [Song] {
@@ -482,12 +675,13 @@ enum API {
     /// 直连平台公开接口（QQ 歌手歌/专辑）：原生没有跨域限制，
     /// 手机直接拿，不走本站中转。拿不到回 nil，上层用搜索兜底。
     static func externalJSON(_ urlString: String, referer: String,
-                             body: [String: Any]? = nil) async -> [String: Any]? {
+                             body: [String: Any]? = nil,
+                             timeout: TimeInterval = 12) async -> [String: Any]? {
         guard let url = URL(string: urlString) else { return nil }
         var req = URLRequest(url: url)
         req.setValue(ua, forHTTPHeaderField: "User-Agent")
         req.setValue(referer, forHTTPHeaderField: "Referer")
-        req.timeoutInterval = 12
+        req.timeoutInterval = timeout
         if let body {
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -495,6 +689,17 @@ enum API {
         }
         guard let (data, _) = try? await URLSession.shared.data(for: req) else { return nil }
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    static func externalJSONArray(_ urlString: String, referer: String,
+                                  timeout: TimeInterval = 12) async -> [[String: Any]] {
+        guard let url = URL(string: urlString) else { return [] }
+        var req = URLRequest(url: url)
+        req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        req.setValue(referer, forHTTPHeaderField: "Referer")
+        req.timeoutInterval = timeout
+        guard let (data, _) = try? await URLSession.shared.data(for: req) else { return [] }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] ?? []
     }
 
     /// 歌手字段拆成一个个名字：合作曲「徐明浩 / GALI」拆开逐个认，

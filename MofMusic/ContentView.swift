@@ -1851,7 +1851,11 @@ struct SearchView: View {
                                         onClear: {
                                             searched = false; results = []; artists = []
                                         })
+                        // 左右拉齐：整行铺满，抵掉搜索栏自带的
+                        // 左右内缩，框边和下面分段/卡片对齐
+                        .frame(maxWidth: .infinity)
                         .frame(height: 52)
+                        .padding(.horizontal, -8)
                         .padding(.top, 6)
                         // 第二栏：3 个音源。用系统分段控件，iOS 27 上
                         // 它本身就是系统真玻璃，不自己画选中胶囊
