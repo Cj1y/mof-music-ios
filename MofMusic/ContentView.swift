@@ -6236,7 +6236,6 @@ enum VoiceCommand {
             state.player.previous(force: true)
             return
         }
-#if false
         // 播放模式语音：随机 / 单曲 / 顺序
         let modeWords: [(PlayMode, [String])] = [
             (.shuffle, ["随机播放", "随机", "打开随机", "开启随机播放"]),
@@ -6248,7 +6247,6 @@ enum VoiceCommand {
             state.showToast(mode.rawValue)
             return
         }
-#endif
         // 应用内功能语音：页面、歌单、样式、收藏、进度都认
         if appCommand(cmd) { return }
         if cmd.contains("我喜欢") {
@@ -6659,6 +6657,11 @@ struct VoiceOverlay: View {
                 ZStack {
                     Color.black.opacity(0.86)
                         .ignoresSafeArea()
+                    VStack {
+                        VoiceIslandView()
+                            .padding(.top, 11)
+                        Spacer()
+                    }
                     VStack(spacing: 0) {
                         Spacer()
                         // 字的位置固定：预留三行高、顶对齐，
@@ -6824,5 +6827,50 @@ private struct VoiceFlowLayout: Layout {
             x += size.width
             rowH = max(rowH, size.height)
         }
+    }
+}
+
+/// 灵动岛展开样子：语音时顶部黑胶囊展开，
+/// 左边波形、中间识别字、右边麦克风，弹簧展开收起。
+private struct VoiceIslandView: View {
+    @ObservedObject var voice = VoiceInput.shared
+    @State private var expanded = false
+    var body: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 2.5) {
+                ForEach(Array(voice.levels.suffix(7).enumerated()),
+                        id: \.offset) { item in
+                    Capsule()
+                        .fill(Color.green)
+                        .frame(width: 3,
+                               height: max(4, item.element * 26))
+                }
+            }
+            .frame(width: 42, height: 28)
+            Text(voice.text.isEmpty ? "正在听" : voice.text)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Image(systemName: "mic.fill")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(.green)
+        }
+        .padding(.horizontal, 16)
+        .frame(width: expanded ? 340 : 126,
+               height: expanded ? 54 : 37)
+        .background(Color.black, in: Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.14),
+                                  lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.45), radius: 18, y: 6)
+        .opacity(expanded ? 1 : 0.9)
+        .onAppear {
+            withAnimation(.spring(response: 0.42,
+                                  dampingFraction: 0.78)) {
+                expanded = true
+            }
+        }
+        .animation(.linear(duration: 0.08), value: voice.levels)
     }
 }
