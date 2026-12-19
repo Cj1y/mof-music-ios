@@ -258,11 +258,17 @@ extension View {
 
     /// 图二底栏：迷你播放器放系统 tabViewBottomAccessory，
     /// 滚动时底栏折叠成左右圆钮、迷你胶囊在中间（系统行为）。
+    /// 没歌时 enabled=false：系统把槽位整个收起，不留空胶囊，
+    /// 触发播放后才出现播放控件。
     @ViewBuilder
     func systemTabAccessory<Accessory: View>(
+        enabled: Bool = true,
         @ViewBuilder accessory: @escaping () -> Accessory) -> some View {
 #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
+        if #available(iOS 26.1, *) {
+            self.tabViewBottomAccessory(isEnabled: enabled) { accessory() }
+                .tabBarMinimizeBehavior(.onScrollDown)
+        } else if #available(iOS 26.0, *) {
             self.tabViewBottomAccessory { accessory() }
                 .tabBarMinimizeBehavior(.onScrollDown)
         } else {
@@ -432,8 +438,117 @@ struct KeyboardTapDismissInstaller: UIViewRepresentable {
     }
 }
 
+/// 语音入口：长按右下角搜索圆钮开始听写、松手结束执行。
+/// 搜索钮是系统底栏的，SwiftUI 挂不上手势，就在底栏上挂
+/// 长按识别，只认最右边搜索那块；短按不拦，照常进搜索页，
+/// 长按认出来就取消这次点按，不会松手又跳进搜索页。
+struct SearchVoiceLongPressInstaller: UIViewRepresentable {
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        private var started = false
+        var lastAttach = Date.distantPast
+        @objc func handleLongPress(_ gr: UILongPressGestureRecognizer) {
+            switch gr.state {
+            case .began:
+                if started { return }
+                started = true
+                Task { @MainActor in VoiceInput.shared.start() }
+            case .ended, .cancelled, .failed:
+                if !started { return }
+                started = false
+                Task { @MainActor in VoiceInput.shared.stopAndRun() }
+            default:
+                break
+            }
+        }
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldReceive touch: UITouch) -> Bool {
+            guard let bar = gestureRecognizer.view as? UITabBar else {
+                return true
+            }
+            let p = touch.location(in: bar)
+            // 只认底栏最右边搜索圆钮那块，左边主页/歌单/我的不触发
+            return p.x >= bar.bounds.width - 88
+        }
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+        ) -> Bool { true }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
+        view.isUserInteractionEnabled = false
+        scheduleAttach(to: view, context: context)
+        return view
+    }
+    func updateUIView(_ view: UIView, context: Context) {
+        scheduleAttach(to: view, context: context)
+    }
+    private func scheduleAttach(to view: UIView, context: Context) {
+        // 底栏上屏/折叠展开后视图会换，稍等再找、每次更新也补找
+        for delay in [0.0, 0.4, 1.2] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                attach(to: view, context: context)
+            }
+        }
+    }
+    private func attach(to view: UIView, context: Context) {
+        guard let window = view.window
+                ?? UIApplication.shared.connectedScenes
+                    .compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
+        else { return }
+        // 更新很频繁时别反复扫视图树，挂上后两秒内不重扫
+        if Date().timeIntervalSince(context.coordinator.lastAttach) < 2 {
+            return
+        }
+        var targets: [UIView] = []
+        collectTargets(in: window, window: window, depth: 0, into: &targets)
+        if !targets.isEmpty {
+            context.coordinator.lastAttach = Date()
+        }
+        for target in targets {
+            if target.gestureRecognizers?.contains(where: {
+                $0.name == "mofSearchVoiceLongPress"
+            }) == true { continue }
+            let press = UILongPressGestureRecognizer(
+                target: context.coordinator,
+                action: #selector(Coordinator.handleLongPress(_:)))
+            press.name = "mofSearchVoiceLongPress"
+            press.minimumPressDuration = 0.35
+            press.allowableMovement = 24
+            // 长按认出来就取消点按，松手不跳搜索页；短按照常进搜索
+            press.cancelsTouchesInView = true
+            press.delegate = context.coordinator
+            target.addGestureRecognizer(press)
+        }
+    }
+    /// 找系统底栏本身，再找底栏里标着「搜索」的那个钮
+    /// （折叠/展开时它可能不在底栏视图里，单独挂更稳）。
+    private func collectTargets(in view: UIView, window: UIWindow,
+                                depth: Int, into targets: inout [UIView]) {
+        if view is UITabBar { targets.append(view) }
+        let label = view.accessibilityLabel ?? ""
+        if label == "搜索" || label == "Search" {
+            let frame = view.convert(view.bounds, to: window)
+            if frame.minY > window.bounds.height - 160,
+               frame.width <= 120, frame.height <= 120,
+               frame.minX > window.bounds.width / 2 {
+                targets.append(view)
+            }
+        }
+        // 底栏在视图树浅层；滚动内容里不会有底栏，不往里扫
+        if depth >= 9 || view is UIScrollView { return }
+        for sub in view.subviews {
+            collectTargets(in: sub, window: window, depth: depth + 1,
+                           into: &targets)
+        }
+    }
+}
+
 struct ContentView: View {
     @ObservedObject private var state = AppState.shared
+    // 没歌隐藏播放控件、播放后才出现，要跟着当前歌变
+    @ObservedObject private var player = AppState.shared.player
     @State private var showPlayer = false
     @State private var tab = 0
     // 每次打开换一个播放页身份，封面第一帧就按这次的屏幕/
@@ -493,6 +608,7 @@ struct ContentView: View {
                 .ignoresSafeArea(.keyboard, edges: .bottom)
         }
         .background { KeyboardTapDismissInstaller() }
+        .background { SearchVoiceLongPressInstaller() }
         .environmentObject(state)
         .environmentObject(state.player)
         .environmentObject(state.player.clock)
@@ -591,7 +707,7 @@ struct ContentView: View {
                     .environmentObject(state.player.clock)
             }
         }
-        .systemTabAccessory {
+        .systemTabAccessory(enabled: player.current != nil) {
             MiniPlayer(showPlayer: playerBinding, inAccessory: true)
                     // 槽位内容不保证拿到外层环境，CoverImage 要 state，一并显式传
                     .environmentObject(state)
@@ -628,6 +744,7 @@ struct ContentView: View {
 /// 胶囊在系统底栏上方，左右留白 21。键盘弹起不跟着抬。
 struct DockView: View {
     @EnvironmentObject var state: AppState
+    @EnvironmentObject var player: Player
     @Binding var showPlayer: Bool
     private var usesSystemAccessory: Bool {
 #if compiler(>=6.2)
@@ -636,7 +753,8 @@ struct DockView: View {
         return false
     }
     var body: some View {
-        if !usesSystemAccessory {
+        // 刚进来没歌不摆播放控件，触发播放后才出现
+        if !usesSystemAccessory, player.current != nil {
             MiniPlayer(showPlayer: $showPlayer)
                 .padding(.horizontal, 21)
                 .padding(.bottom, 6)
@@ -651,29 +769,6 @@ struct MiniPlayer: View {
     /// 在系统槽位里时玻璃底是系统给的，自己不再垫一层；
     /// 兜底悬浮时才用 glassCapsule。
     var inAccessory: Bool = false
-    @State private var pressWork: DispatchWorkItem?
-    @State private var voiceStarted = false
-    private var voiceGesture: some Gesture {
-        DragGesture(minimumDistance: 0)
-            .onChanged { _ in
-                if pressWork != nil || voiceStarted { return }
-                let work = DispatchWorkItem {
-                    voiceStarted = true
-                    VoiceInput.shared.start()
-                }
-                pressWork = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35,
-                                              execute: work)
-            }
-            .onEnded { _ in
-                pressWork?.cancel()
-                pressWork = nil
-                if voiceStarted {
-                    voiceStarted = false
-                    VoiceInput.shared.stopAndRun()
-                }
-            }
-    }
     /// 量迷你封面真位置。播放页开着也要量：竖屏打开再转
     /// 横屏，底下迷你栏已经横屏排好，不量的话收回时还拿
     /// 竖屏旧位置（或估的位置）落，横屏落点就不准。
@@ -731,23 +826,9 @@ struct MiniPlayer: View {
             .modifier(MiniGlassBackground(enabled: !inAccessory))
             .contentShape(Capsule())
             .onTapGesture { showPlayer = true }
-            .simultaneousGesture(voiceGesture)
         } else {
-            HStack(spacing: 8) {
-                Image(systemName: "mic.fill")
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(G.ink)
-                    .frame(width: 32, height: 32)
-                Text("长按说话")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(G.ink)
-                Spacer()
-            }
-            .padding(.leading, 12).padding(.trailing, 8)
-            .frame(height: 48)
-            .modifier(MiniGlassBackground(enabled: !inAccessory))
-            .contentShape(Capsule())
-            .gesture(voiceGesture)
+            // 没歌不摆播放控件；语音入口在右下角搜索长按
+            EmptyView()
         }
     }
 }
@@ -5485,7 +5566,8 @@ struct LyricFadeModifier: ViewModifier {
 }
 
 // MARK: - 长按语音点歌
-// 播放控件没歌时也摆着，长按开始听写、松手结束并执行。
+// 入口是长按右下角搜索：开始听写、松手结束并执行。
+// 没歌时播放控件隐藏，触发播放后才出现。
 // 背景变暗盖住瀑布，识别什么实时显示什么：黑底大字逐词、
 // 底部白波形随声音动。自动搜索播放，不跳播放页，后台静默。
 
