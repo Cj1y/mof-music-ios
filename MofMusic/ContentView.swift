@@ -1,6 +1,8 @@
 import SwiftUI
 import PhotosUI
 import UIKit
+import AVFoundation
+import Speech
 
 // MARK: - 网页液态玻璃配色（照真站 theme-glass 变量）
 enum G {
@@ -534,6 +536,7 @@ struct ContentView: View {
             }
         }
         .overlay(alignment: .top) { toastView }
+        .overlay { VoiceOverlay() }
     }
 
     @ViewBuilder
@@ -589,13 +592,11 @@ struct ContentView: View {
             }
         }
         .systemTabAccessory {
-            if state.player.current != nil {
-                MiniPlayer(showPlayer: playerBinding, inAccessory: true)
+            MiniPlayer(showPlayer: playerBinding, inAccessory: true)
                     // 槽位内容不保证拿到外层环境，CoverImage 要 state，一并显式传
                     .environmentObject(state)
                     .environmentObject(state.player)
                     .environmentObject(state.player.clock)
-            }
         }
     }
 
@@ -635,7 +636,7 @@ struct DockView: View {
         return false
     }
     var body: some View {
-        if !usesSystemAccessory, state.player.current != nil {
+        if !usesSystemAccessory {
             MiniPlayer(showPlayer: $showPlayer)
                 .padding(.horizontal, 21)
                 .padding(.bottom, 6)
@@ -650,6 +651,29 @@ struct MiniPlayer: View {
     /// 在系统槽位里时玻璃底是系统给的，自己不再垫一层；
     /// 兜底悬浮时才用 glassCapsule。
     var inAccessory: Bool = false
+    @State private var pressWork: DispatchWorkItem?
+    @State private var voiceStarted = false
+    private var voiceGesture: some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { _ in
+                if pressWork != nil || voiceStarted { return }
+                let work = DispatchWorkItem {
+                    voiceStarted = true
+                    VoiceInput.shared.start()
+                }
+                pressWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35,
+                                              execute: work)
+            }
+            .onEnded { _ in
+                pressWork?.cancel()
+                pressWork = nil
+                if voiceStarted {
+                    voiceStarted = false
+                    VoiceInput.shared.stopAndRun()
+                }
+            }
+    }
     /// 量迷你封面真位置。播放页开着也要量：竖屏打开再转
     /// 横屏，底下迷你栏已经横屏排好，不量的话收回时还拿
     /// 竖屏旧位置（或估的位置）落，横屏落点就不准。
@@ -707,6 +731,23 @@ struct MiniPlayer: View {
             .modifier(MiniGlassBackground(enabled: !inAccessory))
             .contentShape(Capsule())
             .onTapGesture { showPlayer = true }
+            .simultaneousGesture(voiceGesture)
+        } else {
+            HStack(spacing: 8) {
+                Image(systemName: "mic.fill")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(G.ink)
+                    .frame(width: 32, height: 32)
+                Text("长按说话")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(G.ink)
+                Spacer()
+            }
+            .padding(.leading, 12).padding(.trailing, 8)
+            .frame(height: 48)
+            .modifier(MiniGlassBackground(enabled: !inAccessory))
+            .contentShape(Capsule())
+            .gesture(voiceGesture)
         }
     }
 }
@@ -5439,6 +5480,361 @@ struct LyricFadeModifier: ViewModifier {
             }
         } else {
             content.opacity(fallbackOpacity)
+        }
+    }
+}
+
+// MARK: - 长按语音点歌
+// 播放控件没歌时也摆着，长按开始听写、松手结束并执行。
+// 背景变暗盖住瀑布，识别什么实时显示什么：黑底大字逐词、
+// 底部白波形随声音动。自动搜索播放，不跳播放页，后台静默。
+
+final class VoiceInput: ObservableObject {
+    static let shared = VoiceInput()
+    @Published var active = false
+    @Published var text = ""
+    @Published var levels: [CGFloat] = Array(repeating: 0.08, count: 28)
+
+    private let engine = AVAudioEngine()
+    private var recognizer: SFSpeechRecognizer?
+    private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var task: SFSpeechRecognitionTask?
+    private var wasPlaying = false
+    private var stopping = false
+
+    func start() {
+        if active { return }
+        active = true
+        stopping = false
+        text = ""
+        levels = Array(repeating: 0.08, count: 28)
+        let state = AppState.shared
+        wasPlaying = state.player.isPlaying
+        if wasPlaying { state.player.toggle() }
+        SFSpeechRecognizer.requestAuthorization { [weak self] status in
+            DispatchQueue.main.async {
+                guard let self = self, self.active, !self.stopping else { return }
+                if status != .authorized {
+                    self.text = "没有语音识别权限"
+                    return
+                }
+                AVAudioSession.sharedInstance().requestRecordPermission { ok in
+                    DispatchQueue.main.async {
+                        guard self.active, !self.stopping else { return }
+                        if !ok {
+                            self.text = "没有麦克风权限"
+                            return
+                        }
+                        self.beginListening()
+                    }
+                }
+            }
+        }
+    }
+
+    private func beginListening() {
+        let state = AppState.shared
+        recognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN"))
+        guard let recognizer = recognizer, recognizer.isAvailable else {
+            text = "语音识别不可用"
+            return
+        }
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playAndRecord, mode: .default,
+                                    options: [.duckOthers, .defaultToSpeaker])
+            try session.setActive(true)
+        } catch {
+            text = "麦克风打不开"
+            return
+        }
+        let req = SFSpeechAudioBufferRecognitionRequest()
+        req.shouldReportPartialResults = true
+        req.requiresOnDeviceRecognition = false
+        var hints = ["播放", "播放我喜欢的音乐", "下一首", "上一首", "暂停"]
+        for song in state.recent.prefix(30) {
+            hints.append(song.title)
+            hints.append(song.artist)
+        }
+        for song in state.favorites.prefix(30) {
+            hints.append(song.title)
+            hints.append(song.artist)
+        }
+        req.contextualStrings = hints
+        request = req
+        let input = engine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        input.removeTap(onBus: 0)
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) {
+            [weak self] buffer, _ in
+            guard let self = self else { return }
+            self.request?.append(buffer)
+            guard let channel = buffer.floatChannelData?[0] else { return }
+            let count = Int(buffer.frameLength)
+            if count <= 0 { return }
+            var sum: Float = 0
+            for i in 0..<count {
+                let v = channel[i]
+                sum += v * v
+            }
+            let rms = sqrt(sum / Float(count))
+            let level = min(1.0, max(0.08, CGFloat(rms) * 6.0))
+            DispatchQueue.main.async {
+                if !self.active { return }
+                var next = self.levels
+                next.removeFirst()
+                next.append(level)
+                self.levels = next
+            }
+        }
+        engine.prepare()
+        do {
+            try engine.start()
+        } catch {
+            text = "麦克风打不开"
+            return
+        }
+        task = recognizer.recognitionTask(with: req) { [weak self] result, _ in
+            guard let self = self, let result = result else { return }
+            let heard = result.bestTranscription.formattedString
+            DispatchQueue.main.async {
+                if self.active { self.text = heard }
+            }
+        }
+    }
+
+    func stopAndRun() {
+        if !active { return }
+        stopping = true
+        let heard = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        teardown()
+        active = false
+        text = ""
+        if heard.isEmpty || heard.hasPrefix("没有") || heard.hasSuffix("不可用")
+            || heard.hasSuffix("打不开") {
+            if wasPlaying && !AppState.shared.player.isPlaying {
+                AppState.shared.player.toggle()
+            }
+            return
+        }
+        VoiceCommand.run(heard, wasPlaying: wasPlaying)
+    }
+
+    private func teardown() {
+        if engine.isRunning { engine.stop() }
+        engine.inputNode.removeTap(onBus: 0)
+        request?.endAudio()
+        task?.cancel()
+        request = nil
+        task = nil
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default)
+        try? session.setActive(true)
+    }
+}
+
+enum VoiceCommand {
+    static func run(_ raw: String, wasPlaying: Bool) {
+        let state = AppState.shared
+        var cmd = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        for mark in ["。", "，", ",", ".", "！", "!", "？", "?"] {
+            cmd = cmd.replacingOccurrences(of: mark, with: "")
+        }
+        cmd = cmd.trimmingCharacters(in: .whitespaces)
+        if cmd.isEmpty { return }
+        if cmd == "暂停" || cmd == "停" || cmd == "停止播放" {
+            if state.player.isPlaying { state.player.toggle() }
+            return
+        }
+        if cmd == "下一首" || cmd == "切歌" || cmd == "换一首" {
+            state.player.next()
+            return
+        }
+        if cmd == "上一首" {
+            state.player.previous(force: true)
+            return
+        }
+        if cmd.contains("我喜欢") {
+            playLiked()
+            return
+        }
+        var query = cmd
+        let prefixes = ["请播放一下", "播放一下", "请播放", "播放歌曲",
+                        "播放歌", "点歌", "来一首", "放一首", "播放", "放"]
+        for prefix in prefixes {
+            if query.hasPrefix(prefix) {
+                query = String(query.dropFirst(prefix.count))
+                break
+            }
+        }
+        query = query.trimmingCharacters(in: .whitespaces)
+        if query.isEmpty || query == "歌曲" || query == "音乐" {
+            if state.player.current != nil {
+                if !state.player.isPlaying { state.player.toggle() }
+            } else {
+                playLiked()
+            }
+            return
+        }
+        if query == "继续" || query == "继续播放" {
+            if state.player.current != nil && !state.player.isPlaying {
+                state.player.toggle()
+            }
+            return
+        }
+        searchAndPlay(query)
+    }
+
+    private static func playLiked() {
+        let state = AppState.shared
+        Task { @MainActor in
+            var songs = state.favorites
+            if let playlist = state.likedPlaylist {
+                let result = await API.playlistSongs(id: playlist.id)
+                if !result.songs.isEmpty { songs = result.songs }
+            }
+            if songs.isEmpty {
+                state.showToast("先同步我喜欢的音乐")
+                return
+            }
+            state.player.play(songs: songs, startAt: 0)
+        }
+    }
+
+    private static func searchAndPlay(_ query: String) {
+        let state = AppState.shared
+        var artist = ""
+        var title = query
+        if let range = query.range(of: "的", options: .backwards) {
+            let before = String(query[..<range.lowerBound])
+                .trimmingCharacters(in: .whitespaces)
+            let after = String(query[range.upperBound...])
+                .trimmingCharacters(in: .whitespaces)
+            if !before.isEmpty && !after.isEmpty && before.count <= 12 {
+                artist = before
+                title = after
+            }
+        }
+        let searchText = artist.isEmpty ? title : artist + " " + title
+        Task { @MainActor in
+            var hits = await API.search(searchText, source: "netease", timeout: 6)
+            if hits.isEmpty {
+                hits = await API.search(searchText, source: "kuwo", timeout: 6)
+            }
+            if hits.isEmpty {
+                hits = await API.search(searchText, source: "qq", timeout: 6)
+            }
+            if hits.isEmpty && !artist.isEmpty {
+                hits = await API.search(title, source: "netease", timeout: 6)
+            }
+            guard !hits.isEmpty else {
+                state.showToast("没找到 " + title)
+                return
+            }
+            var bestIndex = 0
+            var bestScore = -1
+            for (i, song) in hits.enumerated() {
+                var score = 0
+                let songTitle = API.normalizeName(song.title)
+                let wantTitle = API.normalizeName(title)
+                if songTitle == wantTitle { score += 10 }
+                if songTitle.contains(wantTitle) || wantTitle.contains(songTitle) {
+                    score += 5
+                }
+                if !artist.isEmpty {
+                    let songArtist = API.normalizeName(song.artist)
+                    let wantArtist = API.normalizeName(artist)
+                    if songArtist.contains(wantArtist) { score += 10 }
+                }
+                if score > bestScore {
+                    bestScore = score
+                    bestIndex = i
+                }
+            }
+            state.player.play(songs: hits, startAt: bestIndex)
+        }
+    }
+}
+
+struct VoiceOverlay: View {
+    @ObservedObject var voice = VoiceInput.shared
+
+    private var tokens: [String] {
+        var result: [String] = []
+        var word = ""
+        for ch in voice.text {
+            if ch.isASCII && (ch.isLetter || ch.isNumber) {
+                word.append(ch)
+            } else {
+                if !word.isEmpty {
+                    result.append(word)
+                    word = ""
+                }
+                if !ch.isWhitespace {
+                    result.append(String(ch))
+                }
+            }
+        }
+        if !word.isEmpty { result.append(word) }
+        return result
+    }
+
+    private var bigText: Text {
+        if tokens.isEmpty {
+            return Text("说吧")
+                .font(.system(size: 40, weight: .bold))
+                .foregroundColor(Color.white.opacity(0.35))
+        }
+        var attributed = AttributedString("")
+        for (i, token) in tokens.enumerated() {
+            let age = tokens.count - 1 - i
+            let alpha = age == 0 ? 1.0 : max(0.55, 1.0 - Double(age) * 0.04)
+            var piece = AttributedString(token)
+            piece.font = .system(size: 40, weight: .bold)
+            piece.foregroundColor = Color.white.opacity(alpha)
+            attributed.append(piece)
+            if token.first?.isASCII == true && i < tokens.count - 1 {
+                var space = AttributedString(" ")
+                space.font = .system(size: 40, weight: .bold)
+                attributed.append(space)
+            }
+        }
+        return Text(attributed)
+    }
+
+    var body: some View {
+        if voice.active {
+            ZStack {
+                Color.black.opacity(0.86)
+                    .ignoresSafeArea()
+                VStack(spacing: 0) {
+                    Spacer()
+                    bigText
+                        .multilineTextAlignment(.center)
+                        .lineSpacing(8)
+                        .padding(.horizontal, 28)
+                        .animation(.easeOut(duration: 0.18), value: voice.text)
+                    Spacer()
+                    HStack(alignment: .center, spacing: 4) {
+                        ForEach(Array(voice.levels.enumerated()), id: \.offset) {
+                            item in
+                            Capsule()
+                                .fill(Color.white)
+                                .frame(width: 4,
+                                       height: 6 + item.element * 54)
+                        }
+                    }
+                    .frame(height: 64)
+                    .animation(.linear(duration: 0.08), value: voice.levels)
+                    Text("松手结束")
+                        .font(.system(size: 14))
+                        .foregroundColor(Color.white.opacity(0.55))
+                        .padding(.top, 14)
+                        .padding(.bottom, 110)
+                }
+            }
+            .transition(.opacity)
+            .allowsHitTesting(false)
         }
     }
 }
