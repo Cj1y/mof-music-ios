@@ -1,5 +1,6 @@
 import UIKit
 import AppIntents
+import Intents
 
 /// 桌面图标长按快捷菜单：播放/暂停、下一首、我喜欢的音乐、搜索。
 /// 静态四项写在 Info.plist（第一次装上就有），
@@ -119,6 +120,21 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         return true
     }
 
+    /// SiriKit 媒体入口：Siri 自带「播放…」指令走这里
+    /// （INPlayMediaIntent）。注意 Siri 权限
+    /// （com.apple.developer.siri）免费 Apple ID 签不出来，
+    /// 自签时系统可能根本不把媒体指令送进来；代码和
+    /// Info.plist 先接好，付费证书签就能用，免费自签靠
+    /// App Shortcuts 的「点歌」说法（见 Features.swift）。
+    func application(
+        _ application: UIApplication,
+        handlerFor intent: INIntent) -> Any? {
+        if intent is INPlayMediaIntent {
+            return PlayMediaIntentHandler()
+        }
+        return nil
+    }
+
     /// 关键：把场景代理指到 SceneDelegate，不然长按菜单永远送不进来。
     /// 窗口仍由 SwiftUI WindowGroup 管，SceneDelegate 只收快捷项。
     func application(
@@ -174,3 +190,32 @@ final class SceneDelegate: NSObject, UIWindowSceneDelegate {
 }
 
 
+/// SiriKit 媒体播放处理（App 内处理，不用扩展）。
+/// Siri 把歌名/歌手/歌单名解析好送进来：没给名字或说
+/// 我喜欢就播我喜欢，给了歌名就三源搜最像的那首播。
+final class PlayMediaIntentHandler: NSObject, INPlayMediaIntentHandling {
+    func handle(
+        intent: INPlayMediaIntent,
+        completion: @escaping (INPlayMediaIntentResponse) -> Void
+    ) {
+        let search = intent.mediaSearch
+        let name = (search?.mediaName ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        let playlist = (search?.playlistName ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        Task { @MainActor in
+            if name.isEmpty || playlist.contains("喜欢")
+                || name.contains("我喜欢") {
+                _ = try? await PlayLikedIntent().perform()
+            } else {
+                var intent2 = SearchPlayIntent()
+                let artist = (search?.artistName ?? "")
+                    .trimmingCharacters(in: .whitespaces)
+                intent2.query = artist.isEmpty ? name : "\(name) \(artist)"
+                _ = try? await intent2.perform()
+            }
+            completion(INPlayMediaIntentResponse(
+                code: .success, userActivity: nil))
+        }
+    }
+}
