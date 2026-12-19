@@ -1368,8 +1368,7 @@ enum API {
     private static func warmOne(_ song: Song) async {
         var url = await playURL(song: song)
         if url == nil, song.source != "kuwo" {
-            let known = await withKnownDuration(song)
-            url = await kuwoLane(song: known)
+            url = await kuwoLane(song: song)
             if let url { storePlayURL(url, key: song.key) }
         }
         guard let url, !url.isFileURL else { return }
