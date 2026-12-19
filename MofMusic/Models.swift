@@ -2322,11 +2322,6 @@ final class AppState: ObservableObject {
     // 打开播放页封面从这里飞入、关闭飞回这里，照 Apple Music。
     // 不用 @Published，量位置不触发重画。
     var miniCoverFrame: CGRect = .zero
-    // 封面飞的时候照网页藏迷你小图、迷你栏按进度淡入淡出：
-    // 克隆层是唯一一张在动的封面，迷你图不藏就会留一张在原地，
-    // 看着像封面复制了一份。飞完/落稳恢复。
-    @Published var morphMiniHidden: Bool = false
-    @Published var morphDockOpacity: Double = 1
 
     init() {
         load()

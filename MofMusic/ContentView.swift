@@ -410,6 +410,16 @@ struct ContentView: View {
     @ObservedObject private var state = AppState.shared
     @State private var showPlayer = false
     @State private var tab = 0
+    /// 播放页打开/关闭动画全在播放页自己里面管，系统呈现不带动画。
+    /// 所有入口都走这个 binding，免得哪条路漏了又带系统动画。
+    private var playerBinding: Binding<Bool> {
+        Binding(get: { showPlayer }, set: { setPlayerVisible($0) })
+    }
+    private func setPlayerVisible(_ visible: Bool) {
+        var t = Transaction()
+        t.disablesAnimations = true
+        withTransaction(t) { showPlayer = visible }
+    }
     var body: some View {
         Group {
             if #available(iOS 18.0, *) {
@@ -422,7 +432,7 @@ struct ContentView: View {
         // iOS 26+ 真玻璃包里这里是空的，迷你在系统槽位里。
         // overlay 内容拿不到 TabView 上的 environmentObject，必须显式传。
         .overlay(alignment: .bottom) {
-            DockView(showPlayer: $showPlayer)
+            DockView(showPlayer: playerBinding)
                 .environmentObject(state)
                 .environmentObject(state.player)
                 .environmentObject(state.player.clock)
@@ -432,21 +442,14 @@ struct ContentView: View {
         .environmentObject(state)
         .environmentObject(state.player)
         .environmentObject(state.player.clock)
-        // 播放页全屏盖在上面，不用系统 fullScreenCover 自带动画：
-        // 打开/关闭动画全自己管：有封面才从迷你封面位飞入、
-        // 飞回；没封面、横屏空间/蒙太奇整页底部滑入滑出。
-        // 必须挂 overlay，不能和底栏页做 ZStack 同层：播放页
-        // ignoresSafeArea 后尺寸是整屏，同层会把根布局撑成整屏，
-        // 底下按安全区排的设置页被居中挤偏（横屏上下安全区
-        // 不对称，偏得最明显），飞入半透明时两页重叠错位。
-        // overlay 不参与父布局，底下页面原地不动，播放页自己
-        // 展开到整屏盖住。
-        .overlay {
-            if showPlayer {
-                PlayerView(onDismiss: { showPlayer = false })
-                    .environmentObject(state).environmentObject(state.player)
-                    .environmentObject(state.player.clock)
-            }
+        // 播放页照网页 position:fixed; inset:0; z-index:60：
+        // 独立全屏一层盖住主页/底栏/迷你栏，底下页面不参与
+        // 它的排版，横屏安全区不对称也不会把两页挤得重叠错位。
+        // 系统呈现动画关掉（playerBinding），打开/关闭还是
+        // 播放页自己原来的动画；呈现底透明，飞的时候能看见
+        // 底下迷你栏，落稳后播放页实底整屏盖住。
+        .fullScreenCover(isPresented: playerBinding) {
+            playerLayer
         }
         .statusBarHidden(state.forceFullscreen)
         // 图标长按菜单真执行：冷启动 onAppear 消费，后台进来 onChange 消费
@@ -458,7 +461,7 @@ struct ContentView: View {
         }
         .onChange(of: state.pendingPlayerVisible) { visible in
             if let visible {
-                showPlayer = visible
+                setPlayerVisible(visible)
                 state.pendingPlayerVisible = nil
             }
         }
@@ -471,19 +474,36 @@ struct ContentView: View {
                 QuickAction.perform(type: type)
             }
             if let visible = state.pendingPlayerVisible {
-                showPlayer = visible
+                setPlayerVisible(visible)
                 state.pendingPlayerVisible = nil
             }
             if let target = state.pendingTab {
                 tab = target; state.pendingTab = nil
             }
         }
-        .overlay(alignment: .top) {
-            if !state.toast.isEmpty {
-                Text(state.toast).font(.subheadline).foregroundStyle(G.ink)
-                    .padding(.horizontal, 16).padding(.vertical, 10)
-                    .glassCapsule(interactive: false).padding(.top, 8)
-            }
+        .overlay(alignment: .top) { toastView }
+    }
+
+    @ViewBuilder
+    private var toastView: some View {
+        if !state.toast.isEmpty {
+            Text(state.toast).font(.subheadline).foregroundStyle(G.ink)
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .glassCapsule(interactive: false).padding(.top, 8)
+        }
+    }
+
+    @ViewBuilder
+    private var playerLayer: some View {
+        let player = PlayerView(onDismiss: { setPlayerVisible(false) })
+            .environmentObject(state).environmentObject(state.player)
+            .environmentObject(state.player.clock)
+            .statusBarHidden(state.forceFullscreen)
+            .overlay(alignment: .top) { toastView }
+        if #available(iOS 16.4, *) {
+            player.presentationBackground(.clear)
+        } else {
+            player
         }
     }
 
@@ -495,29 +515,29 @@ struct ContentView: View {
     private var modernTabs: some View {
         TabView(selection: $tab) {
             Tab("主页", systemImage: "house", value: 0) {
-                HomeView(showPlayer: $showPlayer)
+                HomeView(showPlayer: playerBinding)
                     .environmentObject(state).environmentObject(state.player)
                     .environmentObject(state.player.clock)
             }
             Tab("歌单", systemImage: "list.bullet", value: 1) {
-                PlaylistsView(showPlayer: $showPlayer)
+                PlaylistsView(showPlayer: playerBinding)
                     .environmentObject(state).environmentObject(state.player)
                     .environmentObject(state.player.clock)
             }
             Tab("我的", systemImage: "person", value: 2) {
-                MineView(showPlayer: $showPlayer)
+                MineView(showPlayer: playerBinding)
                     .environmentObject(state).environmentObject(state.player)
                     .environmentObject(state.player.clock)
             }
             Tab(value: 3, role: .search) {
-                SearchView(showPlayer: $showPlayer)
+                SearchView(showPlayer: playerBinding)
                     .environmentObject(state).environmentObject(state.player)
                     .environmentObject(state.player.clock)
             }
         }
         .systemTabAccessory {
             if state.player.current != nil {
-                MiniPlayer(showPlayer: $showPlayer, inAccessory: true)
+                MiniPlayer(showPlayer: playerBinding, inAccessory: true)
                     // 槽位内容不保证拿到外层环境，CoverImage 要 state，一并显式传
                     .environmentObject(state)
                     .environmentObject(state.player)
@@ -530,19 +550,19 @@ struct ContentView: View {
     /// 迷你走 DockView 悬浮兜底。样子是老系统底栏，不冒充真玻璃。
     private var legacyTabs: some View {
         TabView(selection: $tab) {
-            HomeView(showPlayer: $showPlayer).tag(0)
+            HomeView(showPlayer: playerBinding).tag(0)
                 .tabItem { Label("主页", systemImage: "house") }
                 .environmentObject(state).environmentObject(state.player)
                 .environmentObject(state.player.clock)
-            PlaylistsView(showPlayer: $showPlayer).tag(1)
+            PlaylistsView(showPlayer: playerBinding).tag(1)
                 .tabItem { Label("歌单", systemImage: "list.bullet") }
                 .environmentObject(state).environmentObject(state.player)
                 .environmentObject(state.player.clock)
-            MineView(showPlayer: $showPlayer).tag(2)
+            MineView(showPlayer: playerBinding).tag(2)
                 .tabItem { Label("我的", systemImage: "person") }
                 .environmentObject(state).environmentObject(state.player)
                 .environmentObject(state.player.clock)
-            SearchView(showPlayer: $showPlayer).tag(3)
+            SearchView(showPlayer: playerBinding).tag(3)
                 .tabItem { Label("搜索", systemImage: "magnifyingglass") }
                 .environmentObject(state).environmentObject(state.player)
                 .environmentObject(state.player.clock)
@@ -581,8 +601,6 @@ struct MiniPlayer: View {
         if let song = player.current {
             HStack(spacing: 8) {
                 CoverImage(url: song.cover, size: 32)
-                    // 封面飞的时候藏真小图，只留克隆层一张在动（照网页）
-                    .opacity(state.morphMiniHidden ? 0 : 1)
                     // 量迷你封面真位置给播放页飞入/回落用
                     .background {
                         GeometryReader { g in
@@ -617,12 +635,6 @@ struct MiniPlayer: View {
             .frame(height: 48)
             .modifier(MiniGlassBackground(enabled: !inAccessory))
             .contentShape(Capsule())
-            // 迷你栏跟着飞的进度淡（照网页 dock opacity p*1.25）：
-            // 打开时淡出、收起时淡入；全开时它在播放页底下，
-            // 不接点击，免得半路点到把状态弄乱（照网页）
-            .opacity(state.morphDockOpacity)
-            .allowsHitTesting(state.morphDockOpacity > 0.01
-                              && !state.morphMiniHidden)
             .onTapGesture { showPlayer = true }
         }
     }
@@ -2586,11 +2598,6 @@ struct PlayerView: View {
     @State private var flyClosing = false
     @State private var flyCloseDur: Double = 0.34
     @State private var flySettling = false
-    // 飞的两个位置开始那一刻冻结（照网页 beginCoverMorph 量好
-    // big/mini 就不再变）：以前每帧重算，迷你栏位置一动、安全区
-    // 一更新，克隆封面半路就换目标，看着飞错/跳一下。
-    @State private var flyBigFrame: CGRect = .zero
-    @State private var flyMiniFrame: CGRect = .zero
     /// 有封面才需要封面飞入回落。没封面、横屏「空间」/
     /// 「蒙太奇」、经典歌词页（没有大封面可飞，照网页）
     /// 整页从底部滑入滑出，不走封面飞。
@@ -2642,42 +2649,6 @@ struct PlayerView: View {
     private var morphPageScale: CGFloat {
         guard flyVisible, !bottomSlide, !minimal else { return 1 }
         return 1 - 0.03 * CGFloat(morphP)
-    }
-    /// 整页变圆照网页：经典飞的时候圆角 30*p，收进迷你栏
-    /// 像一张卡；不飞/极简不裁，顶边不露硬直角划过屏幕。
-    private var morphPageRadius: CGFloat {
-        guard flyVisible, !bottomSlide, !minimal else { return 0 }
-        return 30 * CGFloat(morphClamp(morphP))
-    }
-    /// 控件跟着飞的进度淡照网页：opacity 1-p*1.9，
-    /// 打开后半程控件才淡入，不和整页一起硬出现。
-    private var morphControlsOpacity: Double {
-        guard flyVisible, !bottomSlide else { return 1 }
-        return max(0, 1 - morphClamp(morphP) * 1.9)
-    }
-    /// 迷你封面量到的真位置能不能用：没量到/不在屏内就飞不了，
-    /// 照网页 beginCoverMorph 量不到直接不飞、整页滑入，
-    /// 不拿估的位置飞（估错就从左下角飞出来）。
-    private var miniFrameValid: Bool {
-        let f = state.miniCoverFrame
-        return f.width >= 10 && f.height >= 10
-            && f.minX >= -1 && f.minY > 0
-            && (screenHeight <= 0 || f.maxY <= screenHeight + 1)
-            && (screenWidth <= 0 || f.maxX <= screenWidth + 1)
-    }
-    /// 开始飞：冻结两个位置、藏迷你小图，迷你栏透明度摆到
-    /// 当前进度那一档（照网页 paintCoverMorph 的 dock）。
-    private func beginFly() {
-        flyBigFrame = playerCoverFrame
-        flyMiniFrame = miniCoverFrame
-        state.morphMiniHidden = true
-        state.morphDockOpacity = morphClamp(morphP * 1.25)
-    }
-    /// 飞完/取消：迷你小图露回来。迷你栏透明度由调用方按
-    /// 落点定（打开落稳在播放页底下是 0，收起落稳是 1）。
-    private func endFlyMini(dockOpacity: Double) {
-        state.morphMiniHidden = false
-        state.morphDockOpacity = dockOpacity
     }
 
     /// 播放页封面位（飞入终点/回落起点），按真布局算死，
@@ -2747,9 +2718,7 @@ struct PlayerView: View {
     /// 空间/蒙太奇不飞封面，整页照网页升上来（经典 440ms
     /// 整页滑入，极简 460ms 淡入轻升 28）。
     private func openAnimation(landscape: Bool, height: CGFloat) {
-        // 迷你位置没量到也飞不了（照网页量不到不飞），
-        // 整页滑入，不拿估的位置从左下角飞出来
-        let special = !hasCover || !miniFrameValid || (landscape
+        let special = !hasCover || (landscape
             && (state.landStyle == "空间" || state.landStyle == "蒙太奇"))
         flySeq += 1
         let seq = flySeq
@@ -2758,13 +2727,11 @@ struct PlayerView: View {
             morphP = 0
             pageOpacity = 1
             dragDown = 0
-            endFlyMini(dockOpacity: 1)
             return
         }
         if special {
             flyVisible = false
             morphP = 0
-            endFlyMini(dockOpacity: 1)
             if minimal {
                 pageOpacity = 0
                 dragDown = 28
@@ -2794,7 +2761,6 @@ struct PlayerView: View {
         morphP = 1
         dragDown = 0
         pageOpacity = 1
-        beginFly()
         flyVisible = true
         // 开飞在克隆层 onAppear 里（第一帧已摆在迷你位）；
         // 这里只兜底：万一 onAppear 没来，也别停在迷你位
@@ -2806,21 +2772,16 @@ struct PlayerView: View {
     }
     private func startOpenFly(seq: Int) {
         guard seq == flySeq, flyVisible, !flyClosing else { return }
-        // 迷你栏跟着同一条曲线淡出（照网页 dock p*1.25，
-        // p 从 1 到 0 时它在前段就淡没，不等落稳才消失）
         withAnimation(morphAnimation(0.58)) {
             morphP = 0
-            state.morphDockOpacity = 0
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.58) {
             guard seq == flySeq, !flyClosing else { return }
-            // 落稳同一帧撤克隆层、真封面露出来，位置一模一样；
-            // 迷你小图也露回来（在播放页底下，看不见）
+            // 落稳同一帧撤克隆层、真封面露出来，位置一模一样
             flyVisible = false
             morphP = 0
             pageOpacity = 1
             dragDown = 0
-            endFlyMini(dockOpacity: 0)
         }
     }
     /// 关闭：封面从当前进度接着飞，正好落到迷你小图上；
@@ -2838,16 +2799,14 @@ struct PlayerView: View {
         let seq = flySeq
         if reduceMotion {
             flyVisible = false
-            endFlyMini(dockOpacity: 1)
             withAnimation(.easeOut(duration: 0.18)) { pageOpacity = 0 }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.19) {
                 onDismiss()
             }
             return
         }
-        if bottomSlide || (!flyVisible && !miniFrameValid) {
+        if bottomSlide {
             flyVisible = false
-            endFlyMini(dockOpacity: 1)
             let h = max(screenHeight, 1)
             let remain = max(0, h - dragDown)
             let dur = min(0.52, max(0.24, Double(remain) / 1050))
@@ -2882,13 +2841,11 @@ struct PlayerView: View {
         pageOpacity = 1
         coverDragX = 0
         if flyVisible {
-            // 克隆层已在屏上（跟手拖出来的），位置已冻结、
-            // 迷你图已藏，直接接着飞，不重新量
+            // 克隆层已在屏上（跟手拖出来的），直接接着飞
             startCloseFly(seq: seq)
         } else {
             // 先摆第一帧在大图位，上了屏（onAppear）再飞，
             // 不然插入和动画同一帧，封面会跳/闪
-            beginFly()
             flyVisible = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                 guard seq == flySeq, flyVisible, flyClosing,
@@ -2901,20 +2858,17 @@ struct PlayerView: View {
         guard seq == flySeq, flyVisible, flyClosing else { return }
         withAnimation(morphAnimation(flyCloseDur)) {
             morphP = 1
-            state.morphDockOpacity = 1
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + flyCloseDur) {
             guard seq == flySeq else { return }
-            // 落稳同一帧迷你小图露出来、克隆层随页撤掉，
-            // 两个位置一模一样，看不出换手
-            endFlyMini(dockOpacity: 1)
+            // 落稳同一帧克隆层随页撤掉，位置一模一样
             onDismiss()
         }
     }
     /// 下滑跟手：手指走多少，封面往迷你控件走多少（照网页
     /// paintDrag），整页位置也由同一进度算，严丝合缝。
     private func morphDrag(dy: CGFloat) {
-        guard !bottomSlide, !reduceMotion, miniFrameValid || flyVisible else {
+        guard !bottomSlide, !reduceMotion else {
             dragDown = max(dy, 0)
             return
         }
@@ -2924,14 +2878,7 @@ struct PlayerView: View {
         dragDown = 0
         pageOpacity = 1
         morphP = morphClamp(Double(max(dy, 0) / morphTravel))
-        if !flyVisible {
-            // 这一下下滑第一次画才冻结位置、藏迷你图（照网页
-            // beginCoverMorph 只量一次），后面跟手不重新量
-            beginFly()
-            flyVisible = true
-        } else {
-            state.morphDockOpacity = morphClamp(morphP * 1.25)
-        }
+        if !flyVisible { flyVisible = true }
     }
     /// 拖了没够收起：从当前进度顺滑飞回大图，时长照网页
     /// 按已拉距离算（240~500ms），落稳撤克隆层。
@@ -2954,7 +2901,6 @@ struct PlayerView: View {
         withAnimation(morphAnimation(dur)) {
             morphP = 0
             coverDragX = 0
-            state.morphDockOpacity = 0
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + dur) {
             guard seq == flySeq, !flyClosing else { return }
@@ -2963,7 +2909,6 @@ struct PlayerView: View {
             morphP = 0
             pageOpacity = 1
             dragDown = 0
-            endFlyMini(dockOpacity: 0)
         }
     }
     /// 飞的封面层（克隆层）：按播放页封面尺寸画，靠缩放+
@@ -2974,9 +2919,8 @@ struct PlayerView: View {
     @ViewBuilder
     private var flyingCover: some View {
         if flyVisible, !bottomSlide, let song = player.current {
-            // 用开始飞时冻结的两个位置，不每帧重算（照网页）
-            let big = flyBigFrame.width > 0 ? flyBigFrame : playerCoverFrame
-            let mini = flyMiniFrame.width > 0 ? flyMiniFrame : miniCoverFrame
+            let big = playerCoverFrame
+            let mini = miniCoverFrame
             let p = CGFloat(morphClamp(morphP))
             let x = big.minX + (mini.minX - big.minX) * p
             let y = big.minY + (mini.minY - big.minY) * p
@@ -3296,9 +3240,8 @@ struct PlayerView: View {
                     .padding(.leading, 12)
                     .padding(.trailing, minimal ? 22 : 20)
                     .frame(height: 44)
-                    // 译字沉浸只渐隐不位移（照网页玻璃版 p-top transform:none）；
-                    // 飞的时候顶行跟着进度淡（照网页 morphing p-top）
-                    .opacity(immersive ? 0 : morphControlsOpacity)
+                    // 译字沉浸只渐隐不位移（照网页玻璃版 p-top transform:none）
+                    .opacity(immersive ? 0 : 1)
                     .allowsHitTesting(!immersive)
 
                     if showLyrics {
@@ -3520,9 +3463,7 @@ struct PlayerView: View {
                             }
                         }
                         .frame(height: 134)
-                        // 歌名/进度/按钮跟着飞的进度淡入（照网页
-                        // morphing 控件 1-p*1.9），打开不硬出现
-                        .opacity(immersive ? 0 : morphControlsOpacity)
+                        .opacity(immersive ? 0 : 1)
                         .offset(y: immersive ? 14 : 0)
                         .allowsHitTesting(!immersive)
                         // 退出沉浸：歌词先退完，歌名/控件才回来，
@@ -3575,7 +3516,6 @@ struct PlayerView: View {
                     morphP = 0
                     pageOpacity = 1
                     dragDown = 0
-                    endFlyMini(dockOpacity: 0)
                 } else if !closing {
                     // 没在飞也把打开动画的半透明/下滑位清掉：
                     // 竖屏打开一半转横屏，旧动画的 dragDown/
@@ -3607,8 +3547,6 @@ struct PlayerView: View {
             flyClosing = false
             morphP = 0
             pageOpacity = 0
-            // 迷你图和迷你栏一定恢复，不然关页后迷你封面没了
-            endFlyMini(dockOpacity: 1)
         }
         .onChange(of: showQueue) { open in
             // 播放列表开着不进沉浸；关掉重新计时
@@ -3624,10 +3562,6 @@ struct PlayerView: View {
         // 最多 ±48 封面不出屏，松手过 46 切歌弹回；上滑过 56 呼出播放列表，页面不动。
         // 歌词页不挂这个手势，免得和歌词滚动打架；点空白回封面页再滑。
         // 沉浸时第一次滑只唤醒，这一下不切歌、不开列表、不关页（照网页）。
-        // 整页变圆照网页 borderRadius 30*p：经典打开时整张卡
-        // 从迷你栏升起来变方，不露硬直顶边划过屏幕
-        .clipShape(RoundedRectangle(cornerRadius: morphPageRadius,
-                                    style: .continuous))
         .scaleEffect(morphPageScale, anchor: .bottom)
         .offset(y: morphPageOffsetY)
         .opacity(morphPageOpacity)
