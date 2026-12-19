@@ -3960,7 +3960,15 @@ struct PlayerView: View {
                                     .padding(.bottom, 10)
                                     .opacity(immersive ? 0 : 1)
                                     .offset(y: immersive ? 10 : 0)
-                                Spacer()
+                                // 歌名和播放键中间空白区：歌词页点它切封面页
+                                Color.clear
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        guard showLyrics else { return }
+                                        if immersive { wakeImmersive() }
+                                        else { pokeImmersive(); showLyrics = false }
+                                    }
                                 Button {
                                     if !immersive { pokeImmersive() }
                                     player.toggle()
@@ -4041,6 +4049,17 @@ struct PlayerView: View {
                                 }
                                 .padding(.trailing, 22)
                                 .padding(.bottom, 122)
+                            }
+                        }
+                        // 歌名/播放键之间空白区：歌词页点它切封面页，
+                        // 按钮和进度条在上面照旧能按能拖
+                        .background {
+                            if showLyrics {
+                                Color.clear
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        pokeImmersive(); showLyrics = false
+                                    }
                             }
                         }
                         .frame(height: 134)
