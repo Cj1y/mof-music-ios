@@ -4882,17 +4882,24 @@ struct ProgressBarView: View {
             }
             .frame(maxHeight: .infinity, alignment: .bottom)
             .padding(.bottom, bottomPad)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { v in
-                        let f = min(max(v.location.x / max(g.size.width, 1), 0), 1)
-                        scrubbing = Double(f) * upper
-                    }
-                    .onEnded { _ in
-                        if let s = scrubbing { onSeek(s); scrubbing = nil }
-                    }
-            )
+            .allowsHitTesting(false)
+            // 感应范围缩小并贴下：只有底部 22 高能拖，
+            // 上面空白不抢点按（歌词页点空白切封面页）
+            .overlay(alignment: .bottom) {
+                Color.clear
+                    .frame(height: 22)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { v in
+                                let f = min(max(v.location.x / max(g.size.width, 1), 0), 1)
+                                scrubbing = Double(f) * upper
+                            }
+                            .onEnded { _ in
+                                if let s = scrubbing { onSeek(s); scrubbing = nil }
+                            }
+                    )
+            }
         }
         .frame(height: height)
     }
