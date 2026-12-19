@@ -387,9 +387,9 @@ enum API {
                        timeout: TimeInterval = 12) async -> [Song] {
         switch source {
         case "qq":
-            return await qqSearch(q, timeout: timeout)
+            return await qqSearch(q, offset: offset, timeout: timeout)
         case "kuwo":
-            return await kuwoSearch(q, timeout: timeout)
+            return await kuwoSearch(q, offset: offset, timeout: timeout)
         default:
             let d = await get("/api/search?q=\(enc(q))&offset=\(offset)", timeout: timeout)
             return parseSongs(d?["songs"], source: "netease")
@@ -434,10 +434,13 @@ enum API {
     /// 还空才走本站转的酷我官方搜索兜底（那路没封面、
     /// 还混用户上传的盗版，必须滤）。
     /// 以前原生只走官方兜底那路，所以没封面、满屏盗版。
-    private static func kuwoSearch(_ q: String, timeout: TimeInterval) async -> [Song] {
+    private static func kuwoSearch(_ q: String, offset: Int = 0,
+                                   timeout: TimeInterval) async -> [Song] {
+        // 自动加载下一批：按页拿，offset 每批加 30
+        let page = offset / 30 + 1
         for limit in [30, 10] {
             let d = await externalJSON(
-                "https://oiapi.net/api/Kuwo?msg=\(enc(q))&page=1&limit=\(limit)",
+                "https://oiapi.net/api/Kuwo?msg=\(enc(q))&page=\(page)&limit=\(limit)",
                 referer: "https://www.kuwo.cn/", timeout: min(timeout, 7))
             let items = ((d?["data"] as? [String: Any])?["items"] as? [[String: Any]])
                 ?? (d?["data"] as? [[String: Any]]) ?? []
@@ -446,6 +449,8 @@ enum API {
                 return Array(cleanSearchResults(songs, query: q).prefix(30))
             }
         }
+        // 后面页正版路没了就停，不拿第一页兜底重复摆
+        if page > 1 { return [] }
         let d = await get("/api/kuwo-search?q=\(enc(q))", timeout: timeout)
         let songs = Array(cleanSearchResults(parseSongs(d?["songs"], source: "kuwo"),
                                              query: q).prefix(30))
@@ -487,10 +492,13 @@ enum API {
     /// 本站转联想+歌手歌单、meting（带封面）。按 mid 合并，
     /// 缺封面/时长的从别的路补，还缺的拿 qq-detail 补，
     /// 不再整片没封面没时长。
-    private static func qqSearch(_ q: String, timeout: TimeInterval) async -> [Song] {
+    private static func qqSearch(_ q: String, offset: Int = 0,
+                                 timeout: TimeInterval) async -> [Song] {
+        // 自动加载下一批：直连按页拿，本站和 meting 拿够数再切这一批
+        let page = offset / 30 + 1
         async let directTask: [Song] = {
             let d = await externalJSON(
-                "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?ct=24&new_json=1&p=1&n=30&w=\(enc(q))&format=json&inCharset=utf8&outCharset=utf-8",
+                "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?ct=24&new_json=1&p=\(page)&n=30&w=\(enc(q))&format=json&inCharset=utf8&outCharset=utf-8",
                 referer: "https://y.qq.com/", timeout: min(timeout, 6))
             let list = (((d?["data"] as? [String: Any])?["song"] as? [String: Any])?["list"]
                 as? [[String: Any]]) ?? []
@@ -510,13 +518,14 @@ enum API {
         }()
         async let workerTask: [Song] = {
             let d = await get("/api/qq-search?q=\(enc(q))", timeout: timeout)
-            return parseSongs(d?["songs"], source: "qq")
+            return Array(parseSongs(d?["songs"], source: "qq")
+                .dropFirst(offset).prefix(30))
         }()
         async let metingTask: [Song] = {
             let list = await externalJSONArray(
-                "https://api.qijieya.cn/meting/?type=search&id=\(enc(q))&limit=30&server=tencent",
+                "https://api.qijieya.cn/meting/?type=search&id=\(enc(q))&limit=\(offset + 30)&server=tencent",
                 referer: "https://y.qq.com/", timeout: min(timeout, 8))
-            return list.compactMap { it in
+            return Array(list.compactMap { it in
                 let url = it["url"] as? String ?? ""
                 guard let mid = URLComponents(string: url)?
                     .queryItems?.first(where: { $0.name == "id" })?.value,
@@ -531,7 +540,7 @@ enum API {
                             cover: albumMid.isEmpty ? pic
                                 : "https://y.gtimg.cn/music/photo_new/T002R500x500M000\(albumMid).jpg",
                             source: "qq", remoteId: mid)
-            }.filter { !$0.title.isEmpty }
+            }.filter { !$0.title.isEmpty }.dropFirst(offset).prefix(30))
         }()
         let lanes = await [directTask, workerTask, metingTask]
         // 合并：先到的路定顺序，后面的路只补缺的封面/时长
@@ -2018,6 +2027,21 @@ final class Player: ObservableObject {
 
     var current: Song? { (index >= 0 && index < queue.count) ? queue[index] : nil }
 
+    /// 播放列表摆的顺序：随机播放摆打乱后的固定顺序，
+    /// 顺序播放（和单曲循环）回默认排序。里面存的是
+    /// 原队列下标，点列表里的歌按这个下标跳，不跳错歌。
+    var queueOrder: [Int] {
+        if mode == .shuffle && shuffleOrder.count == queue.count {
+            return shuffleOrder
+        }
+        return Array(queue.indices)
+    }
+    var displayQueue: [Song] {
+        queueOrder.compactMap {
+            queue.indices.contains($0) ? queue[$0] : nil
+        }
+    }
+
     private var avPlayer: AVPlayer?
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
@@ -2049,10 +2073,13 @@ final class Player: ObservableObject {
 
     private func rebuildShuffle() {
         shuffleOrder = Array(queue.indices).shuffled()
-        // 当前歌放随机单第一位，上一首下一首按这份固定顺序走
-        if let pos = shuffleOrder.firstIndex(of: index) {
+        // 当前歌放随机单第二位，前面留一首当上一首：
+        // 打开播放列表定位当前时，上一首下一首都能看到。
+        // 上一首下一首按这份固定顺序走，不每切一首现抽。
+        if queue.count > 1,
+           let pos = shuffleOrder.firstIndex(of: index) {
             shuffleOrder.remove(at: pos)
-            shuffleOrder.insert(index, at: 0)
+            shuffleOrder.insert(index, at: 1)
         }
     }
 

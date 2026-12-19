@@ -1095,6 +1095,7 @@ struct SongCardList: View {
         LazyVStack(spacing: 0) {
             ForEach(Array(songs.enumerated()), id: \.offset) { i, song in
                 SongRow(song: song, number: numbered ? i + 1 : nil)
+                    .id(i)
                     .onTapGesture {
                         if let onTapIndex { onTapIndex(i) }
                         else { player.play(songs: songs, startAt: i); showPlayer = true }
@@ -1102,7 +1103,8 @@ struct SongCardList: View {
                     .onAppear {
                         // 滑到哪备到哪：这行地址和开头先备好
                         API.warmVisible(song)
-                        if i == songs.count - 1 { onLastAppear?() }
+                        // 滑到近底就自动加载下一批，不等滑到最后一首
+                        if i >= max(0, songs.count - 10) { onLastAppear?() }
                     }
                     .contextMenu {
                         Button(state.isFavorite(song) ? "取消收藏" : "收藏到歌单") {
@@ -1990,6 +1992,7 @@ struct SearchView: View {
     @State private var searching = false
     @State private var searched = false
     @State private var offset = 0
+    @State private var hasMore = true
     var body: some View {
         NavigationStack {
             ScrollViewReader { proxy in
@@ -2076,7 +2079,8 @@ struct SearchView: View {
                             if !results.isEmpty {
                                 SongCardList(songs: results, showPlayer: $showPlayer,
                                              onLastAppear: {
-                                                 if source == "netease" && !searching && results.count >= 20 {
+                                                 // 网易云/QQ/酷我都自动加载下一批
+                                                 if hasMore && !searching && results.count >= 20 {
                                                      Task { await doSearch(reset: false) }
                                                  }
                                              })
@@ -2132,8 +2136,9 @@ struct SearchView: View {
     private func doSearch(reset: Bool, q rawQ: String? = nil) async {
         let q = (rawQ ?? query).trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty else { return }
+        if !reset && (searching || !hasMore) { return }
         if reset {
-            offset = 0; results = []; searched = true
+            offset = 0; results = []; searched = true; hasMore = true
             state.searchHistory.removeAll { $0 == q }
             state.searchHistory.insert(q, at: 0)
             if state.searchHistory.count > 20 { state.searchHistory = Array(state.searchHistory.prefix(20)) }
@@ -2150,9 +2155,13 @@ struct SearchView: View {
         if reset { results = page }
         else {
             let seen = Set(results.map { $0.key })
-            results += page.filter { !seen.contains($0.key) }
+            let fresh = page.filter { !seen.contains($0.key) }
+            results += fresh
+            if fresh.isEmpty { hasMore = false }
         }
-        offset += page.count
+        if page.isEmpty { hasMore = false }
+        // 每批固定 30，过滤掉几首也按整批往后翻，不重复拿同一页
+        offset += 30
     }
 }
 
@@ -4567,9 +4576,19 @@ struct PlayerView: View {
                 // 列表铺满整页，底部模式按钮悬浮玻璃盖在上面：
                 // 歌曲滚到按钮后面、透过玻璃看得见，不在按钮
                 // 上方截断。列表底留够空，最后一首能滚到按钮上方。
+                ScrollViewReader { proxy in
                 ScrollView {
-                    SongCardList(songs: player.queue, showPlayer: .constant(false),
-                                 onTapIndex: { i in player.jump(to: i); showQueue = false })
+                    // 随机播放列表摆打乱顺序，顺序播放回默认排序；
+                    // 点歌按打乱顺序对应的原下标跳
+                    SongCardList(songs: player.displayQueue,
+                                 showPlayer: .constant(false),
+                                 onTapIndex: { i in
+                                     let order = player.queueOrder
+                                     if order.indices.contains(i) {
+                                         player.jump(to: order[i])
+                                     }
+                                     showQueue = false
+                                 })
                         .padding(.horizontal, 16).padding(.top, 12)
                         .padding(.bottom, 84)
                 }
@@ -4577,7 +4596,11 @@ struct PlayerView: View {
                 .overlay(alignment: .bottom) {
                     // 播放模式在播放列表底部悬浮（照网页位置），
                     // 系统真玻璃，播放页控件栏不放模式键
-                    Button { player.cycleMode() } label: {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            player.cycleMode()
+                        }
+                    } label: {
                         Text(player.mode.rawValue)
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(G.ink)
@@ -4587,6 +4610,13 @@ struct PlayerView: View {
                     .padding(.horizontal, 16).padding(.bottom, 10)
                 }
                 .navigationTitle("播放列表").navigationBarTitleDisplayMode(.inline)
+                // 打开定位当前歌居中，上一首下一首都能看到；
+                // 切模式列表顺序变了，再定位一次当前歌
+                .onAppear { scrollQueueToCurrent(proxy, animated: false) }
+                .onChange(of: player.mode) { _ in
+                    scrollQueueToCurrent(proxy, animated: true)
+                }
+                }
             }
             .environmentObject(state).environmentObject(player)
             .environmentObject(player.clock)
@@ -4595,6 +4625,31 @@ struct PlayerView: View {
         }
     }
 
+
+    /// 播放列表定位当前歌：按当前摆的顺序找位置，滚到居中，
+    /// 上一首下一首都能看到。等列表画出来再滚，懒加载远处行
+    /// 第一次滚不准，再补滚一次定住。
+    private func scrollQueueToCurrent(_ proxy: ScrollViewProxy,
+                                      animated: Bool) {
+        let order = player.queueOrder
+        guard let pos = order.firstIndex(of: player.index) else { return }
+        for delay in [0.08, 0.35] {
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + delay) {
+                if animated && delay < 0.2 {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        proxy.scrollTo(pos, anchor: .center)
+                    }
+                } else {
+                    var transaction = Transaction()
+                    transaction.animation = nil
+                    withTransaction(transaction) {
+                        proxy.scrollTo(pos, anchor: .center)
+                    }
+                }
+            }
+        }
+    }
 
     /// 横屏照网页：左封面、右歌词同屏，歌名在右列左下，进度条贴底。
     /// 经典：封面在左半屏正中，收藏/播放键在歌名行右边，进度条整行铺满贴底边。
