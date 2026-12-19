@@ -3279,21 +3279,11 @@ final class SiriMediaHandler: NSObject,
         Task {
             let songs = await searchSongs(query)
             completion(songs.isEmpty
-                ? [.unsupported]
+                ? .successes(with: [])
                 : .successes(with: songs.prefix(1).map { mediaItem($0) }))
         }
     }
 
-    func resolveMediaDestination(
-        for intent: INAddMediaIntent,
-        with completion: @escaping (
-            INAddMediaMediaDestinationResolutionResult) -> Void) {
-        if let destination = intent.mediaDestination {
-            completion(.success(with: destination))
-        } else {
-            completion(.success(with: .libraryDestination))
-        }
-    }
 
     func handle(intent: INAddMediaIntent,
                 completion: @escaping (INAddMediaIntentResponse) -> Void) {
@@ -3340,7 +3330,7 @@ final class SiriMediaHandler: NSObject,
         Task {
             let songs = await searchSongs(query)
             completion(songs.isEmpty
-                ? [.unsupported]
+                ? .successes(with: [])
                 : .successes(with: songs.prefix(1).map { mediaItem($0) }))
         }
     }
