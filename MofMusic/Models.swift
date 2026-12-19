@@ -2376,6 +2376,47 @@ final class AppState: ObservableObject {
         favTarget == "liked" ? "liked" : (favPlaylist?.id ?? "mof")
     }
 
+    // 主页模式：推荐 / 我喜欢的音乐 / 所有歌单都可选。
+    // 本地歌单（Mof歌单、自建、导入）存 "local:<id>"，
+    // 网易云同步歌单存 "sync:<id>"；老值「Mof歌单」
+    // 按第一个本地歌单算，老值「我喜欢的音乐」同 "liked"。
+    var homeLocalPlaylist: LocalPlaylist? {
+        if homeMode == "Mof歌单" { return localPlaylists.first }
+        guard homeMode.hasPrefix("local:") else { return nil }
+        let id = String(homeMode.dropFirst("local:".count))
+        return localPlaylists.first { $0.id == id }
+    }
+    var homeSyncedPlaylist: PlaylistInfo? {
+        guard homeMode.hasPrefix("sync:"),
+              let id = Int64(homeMode.dropFirst("sync:".count)) else { return nil }
+        return syncedPlaylists.first { $0.id == id }
+    }
+    var homeModeName: String {
+        if homeMode == "推荐" { return "推荐" }
+        if homeMode == "liked" || homeMode == "我喜欢的音乐" {
+            return "我喜欢的音乐"
+        }
+        if let pl = homeLocalPlaylist { return pl.name }
+        if let pl = homeSyncedPlaylist {
+            return pl.liked ? "我喜欢的音乐" : pl.name
+        }
+        return "推荐"
+    }
+    var homeModeSelectedId: String {
+        if homeMode == "我喜欢的音乐" { return "liked" }
+        if homeMode == "Mof歌单", let first = localPlaylists.first {
+            return "local:\(first.id)"
+        }
+        return homeMode
+    }
+    var homeModeOptions: [(String, String)] {
+        [("推荐", "推荐"), ("我喜欢的音乐", "liked")]
+            + syncedPlaylists
+                .filter { !$0.liked && (syncEnabled[String($0.id)] ?? true) }
+                .map { ($0.name, "sync:\($0.id)") }
+            + localPlaylists.map { ($0.name, "local:\($0.id)") }
+    }
+
     private func rebuildFavoriteKeys() {
         // isFavorite 每行渲染都问，查集合，不扫近千首的数组
         favoriteKeys = favTarget == "liked"
@@ -2657,7 +2698,10 @@ final class AppState: ObservableObject {
         favorites = Self.cleanSongs(get("favorites") ?? [])
         recent = Array(Self.cleanSongs(get("recent") ?? []).prefix(100))
         // 设置值洗一遍：怪值不让主页/播放页走进不存在的样式
-        if !["推荐", "我喜欢的音乐", "Mof歌单"].contains(homeMode) { homeMode = "推荐" }
+        if !["推荐", "我喜欢的音乐", "Mof歌单", "liked"].contains(homeMode),
+           !homeMode.hasPrefix("local:"), !homeMode.hasPrefix("sync:") {
+            homeMode = "推荐"
+        }
         if !["默认", "瀑布"].contains(homeStyle) { homeStyle = "默认" }
         if !["经典", "极简"].contains(playerStyle) { playerStyle = "经典" }
         if !["跟随", "空间", "蒙太奇"].contains(landStyle) { landStyle = "跟随" }

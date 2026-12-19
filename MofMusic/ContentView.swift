@@ -998,6 +998,9 @@ struct HomeView: View {
     @State private var recommendUID: String = HomeCache.storedUID
     @State private var playlists: [PlaylistInfo] = HomeCache.playlists
     @State private var likedSongs: [Song] = []
+    // 主页模式选了网易云同步歌单时，那个歌单的歌摆这里
+    @State private var homeSongs: [Song] = []
+    @State private var homeSongsKey: String = ""
     @State private var loading = false
     var body: some View {
         NavigationStack {
@@ -1006,6 +1009,7 @@ struct HomeView: View {
                     .toolbar(.hidden, for: .navigationBar)
                     .task { await load() }
                     .onChange(of: state.uid) { _ in Task { await load() } }
+                    .onChange(of: state.homeMode) { _ in Task { await load() } }
             } else {
             ScrollViewReader { proxy in
                 ScrollView {
@@ -1119,7 +1123,7 @@ struct HomeView: View {
                                 }
                                 .buttonStyle(.plain)
                             }
-                        } else if state.homeMode == "我喜欢的音乐" {
+                        } else if state.homeMode == "我喜欢的音乐" || state.homeMode == "liked" {
                             SectionHead(title: "我喜欢的音乐", count: "\(likedSongs.count) 首")
                             if !state.isSynced {
                                 Text("尚未同步“我喜欢的音乐”，去「我的」同步后显示")
@@ -1134,11 +1138,19 @@ struct HomeView: View {
                             } else if !likedSongs.isEmpty {
                                 SongCardList(songs: likedSongs, showPlayer: $showPlayer)
                             }
-                        } else {
-                            let songs = state.localPlaylists.first?.songs ?? []
-                            SectionHead(title: "Mof歌单", count: "\(songs.count) 首")
-                            if !songs.isEmpty {
-                                SongCardList(songs: songs, showPlayer: $showPlayer)
+                        } else if let pl = state.homeLocalPlaylist {
+                            SectionHead(title: pl.name, count: "\(pl.songs.count) 首")
+                            if !pl.songs.isEmpty {
+                                SongCardList(songs: pl.songs, showPlayer: $showPlayer)
+                            }
+                        } else if let pl = state.homeSyncedPlaylist {
+                            SectionHead(title: pl.liked ? "我喜欢的音乐" : pl.name,
+                                        count: "\(homeSongs.count) 首")
+                            if !homeSongs.isEmpty {
+                                SongCardList(songs: homeSongs, showPlayer: $showPlayer)
+                            } else if loading {
+                                Text("加载中").font(.subheadline).foregroundStyle(G.inkSoft)
+                                    .frame(maxWidth: .infinity).padding(.vertical, 28)
                             }
                         }
                         Color.clear.frame(height: 56)
@@ -1150,16 +1162,21 @@ struct HomeView: View {
                 .task { await load() }
                 .refreshable { await load() }
                 .onChange(of: state.uid) { _ in Task { await load() } }
+                .onChange(of: state.homeMode) { _ in Task { await load() } }
             }
             }
         }
     }
     private var waterfallSongs: [Song] {
         let base: [Song]
-        switch state.homeMode {
-        case "我喜欢的音乐": base = likedSongs
-        case "Mof歌单": base = state.localPlaylists.first?.songs ?? []
-        default: base = recommend
+        if state.homeMode == "我喜欢的音乐" || state.homeMode == "liked" {
+            base = likedSongs
+        } else if let pl = state.homeLocalPlaylist {
+            base = pl.songs
+        } else if state.homeSyncedPlaylist != nil {
+            base = homeSongs
+        } else {
+            base = recommend
         }
         var seen = Set<String>()
         let clean = base.filter { !$0.cover.isEmpty && seen.insert($0.key).inserted }
@@ -1167,8 +1184,12 @@ struct HomeView: View {
         return clean.sorted { $0.key.hashValue < $1.key.hashValue }
     }
     private func load() async {
-        // 主页模式存了旧值/怪值就回到推荐，不让主页整页消失
-        if !["推荐", "我喜欢的音乐", "Mof歌单"].contains(state.homeMode) {
+        // 主页模式存了怪值、或选的歌单被删了，就回到推荐，
+        // 不让主页整页消失；同步歌单还没同步回来时先留着等
+        let mode = state.homeMode
+        if !["推荐", "我喜欢的音乐", "Mof歌单", "liked"].contains(mode),
+           state.homeLocalPlaylist == nil, state.homeSyncedPlaylist == nil,
+           !(mode.hasPrefix("sync:") && state.syncedPlaylists.isEmpty) {
             state.homeMode = "推荐"
         }
         loading = true
@@ -1188,6 +1209,26 @@ struct HomeView: View {
         if likedSongs.isEmpty, let pl = state.likedPlaylist,
            let cached = await PlaylistCache.load("pl-\(pl.id)") {
             if state.uid == uid { likedSongs = cached.songs }
+        }
+        // 主页选了网易云同步歌单：先摆缓存整单，再后台拿新的，
+        // 换了歌单旧那份不许摆上来
+        if let pl = state.homeSyncedPlaylist {
+            let key = "pl-\(pl.id)"
+            if homeSongsKey != key {
+                homeSongsKey = key
+                homeSongs = PlaylistCache.memory(key)?.songs ?? []
+                if homeSongs.isEmpty, let cached = await PlaylistCache.load(key) {
+                    if homeSongsKey == key { homeSongs = cached.songs }
+                }
+            }
+            let fresh = await API.playlistSongs(id: pl.id)
+            if homeSongsKey == key, !fresh.songs.isEmpty {
+                homeSongs = fresh.songs
+                PlaylistCache.save(key: key,
+                                   name: fresh.name.isEmpty ? pl.name : fresh.name,
+                                   cover: fresh.cover.isEmpty ? pl.cover : fresh.cover,
+                                   songs: fresh.songs)
+            }
         }
         // 并行拿，不排队。同步了只拿用户风格推荐，
         // 默认推荐连请求都不发；没同步才拿默认推荐。
@@ -2176,10 +2217,10 @@ struct SettingsView: View {
                                   + [("我喜欢的音乐", "liked")],
                               selected: state.favTargetId) { state.favTarget = $0; state.persist() }
                     rowDivider
-                    choiceRow("主页模式", value: state.homeMode,
-                              options: [("推荐", "推荐"), ("我喜欢的音乐", "我喜欢的音乐"),
-                                        ("Mof歌单", "Mof歌单")],
-                              selected: state.homeMode) { state.homeMode = $0; state.persist() }
+                    // 主页模式：所有歌单都可选，同步/本地都在
+                    choiceRow("主页模式", value: state.homeModeName,
+                              options: state.homeModeOptions,
+                              selected: state.homeModeSelectedId) { state.homeMode = $0; state.persist() }
                     rowDivider
                     choiceRow("主页样式", value: state.homeStyle,
                               options: [("默认", "默认"), ("瀑布", "瀑布")],
