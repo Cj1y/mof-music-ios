@@ -2677,9 +2677,9 @@ struct PlayerView: View {
     // 进度 p 一套画法，p=0 播放页大图、p=1 迷你小图，克隆层
     // 按 p 在两个真位置之间插值（左/上/宽/高/圆角/阴影/渐隐
     // mask 全随 p），整页同时跟着 p 走。打开先把第一帧摆在
-    // 迷你小图上（paintCoverMorph(1)），再 580ms
-    // cubic-bezier(.22,1,.36,1) 飞回大图，打开那一拍不闪大图；
-    // 收起时长按剩下距离/速度算，夹在 260~540ms。落稳那一帧
+    // 迷你小图上（paintCoverMorph(1)），再用苹果官方弹簧
+    // （照 iOS 打开/退出应用，见 morphAnimation）飞回大图，
+    // 打开那一拍不闪大图。落稳那一帧
     // 撤克隆层、真图露出来，位置严丝合缝，不闪不跳。
     // 以前用 .position(center) 在 overlay 里定位，坐标系不是
     // 整屏左上原点，封面飞到左下角；而且第一帧还没摆稳就
@@ -3022,14 +3022,19 @@ struct PlayerView: View {
         Self.miniFrame(state.miniCoverFrame,
                        width: screenWidth, height: screenHeight)
     }
-    /// 飞的动画曲线照网页 animateCoverMorph：
-    /// cubic-bezier(.22,1,.36,1)，快起步长尾落稳，不弹不顿。
-    private func morphAnimation(_ dur: Double) -> Animation {
-        .timingCurve(0.22, 1, 0.36, 1, duration: dur)
+    /// 飞的动画用苹果官方弹簧（SwiftUI .spring），参数照
+    /// iOS 打开/退出应用那套：打开 response 0.24、收回
+    /// response 0.336，阻尼都是 1（临界阻尼，非线性快起步
+    /// 长尾落稳，不回弹、不过冲）。不再用网页贝塞尔曲线仿。
+    /// 120 帧靠 Info.plist 的 CADisableMinimumFrameDurationOnPhone
+    /// 放开 iPhone 的 60 帧上限，ProMotion 屏上系统按 120 帧跑。
+    private func morphAnimation(opening: Bool) -> Animation {
+        .spring(response: opening ? 0.24 : 0.336,
+                dampingFraction: 1)
     }
     /// 打开：先把第一帧摆在迷你小图上（morphP=1、克隆层
     /// 出现、真封面藏起），克隆层真上了屏（onAppear）才开
-    /// 飞 580ms 回大图，打开那一拍不闪大图。没封面、横屏
+    /// 飞回大图，打开那一拍不闪大图。没封面、横屏
     /// 空间/蒙太奇不飞封面，整页照网页升上来（经典 440ms
     /// 整页滑入，极简 460ms 淡入轻升 28）。
     private func openAnimation(landscape: Bool, height: CGFloat) {
@@ -3133,10 +3138,11 @@ struct PlayerView: View {
     }
     private func startOpenFly(seq: Int) {
         guard seq == flySeq, flyVisible, !flyClosing else { return }
-        withAnimation(morphAnimation(0.58)) {
+        withAnimation(morphAnimation(opening: true)) {
             morphP = 0
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.60) {
+        // 弹簧长尾落稳再撤克隆层：0.50 秒时离大图不到 0.1 像素
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.50) {
             guard seq == flySeq, !flyClosing else { return }
             // 落稳同一帧撤克隆层、真封面露出来，位置一模一样
             flyVisible = false
@@ -3147,8 +3153,7 @@ struct PlayerView: View {
         }
     }
     /// 关闭：封面从当前进度接着飞，正好落到迷你小图上；
-    /// 时长照网页按剩下距离/速度算（速度至少 1150），
-    /// 夹在 260~540ms。落稳那一帧才撤页，克隆层和迷你
+    /// 用退出应用那根弹簧，落稳那一帧才撤页，克隆层和迷你
     /// 小图同位置换手，不闪。没封面、横屏空间/蒙太奇、
     /// 经典歌词页不飞封面，整页照网页滑出/淡出。
     private func closePlayer() {
@@ -3206,8 +3211,10 @@ struct PlayerView: View {
             state.miniCoverHiddenForFly = true
         }
         if !flyVisible { morphP = 0 }
-        let remainPx = (1 - morphP) * Double(morphTravel)
-        flyCloseDur = min(0.54, max(0.26, remainPx / 1150))
+        // 收回弹簧 response 0.336 没有固定时长，这里算的是
+        // 长尾落到离控件不到半像素、可以撤页换手的时刻：
+        // 从大图整段收 0.56 秒，已经拖走一截的按剩下比例少等
+        flyCloseDur = 0.38 + 0.18 * (1 - morphP)
         flyClosing = true
         flySettling = false
         dragDown = 0
@@ -3229,10 +3236,10 @@ struct PlayerView: View {
     }
     private func startCloseFly(seq: Int) {
         guard seq == flySeq, flyVisible, flyClosing else { return }
-        withAnimation(morphAnimation(flyCloseDur)) {
+        withAnimation(morphAnimation(opening: false)) {
             morphP = 1
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + flyCloseDur + 0.02) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + flyCloseDur) {
             guard seq == flySeq else { return }
             // 落稳同一帧克隆层随页撤掉、控件封面露出来，
             // 正好在控件那个位置换手，不跳不闪。横屏以前
@@ -3262,8 +3269,8 @@ struct PlayerView: View {
         morphP = morphClamp(Double(max(dy, 0) / morphTravel))
         if !flyVisible { flyVisible = true }
     }
-    /// 拖了没够收起：从当前进度顺滑飞回大图，时长照网页
-    /// 按已拉距离算（240~500ms），落稳撤克隆层。
+    /// 拖了没够收起：用打开那根弹簧从当前进度飞回大图，
+    /// 长尾落稳撤克隆层（等多久按已拉走的比例算）。
     private func morphSettleBack() {
         guard flyVisible, !bottomSlide else {
             withAnimation(.easeOut(duration: 0.18)) {
@@ -3277,14 +3284,12 @@ struct PlayerView: View {
         flySeq += 1
         let seq = flySeq
         flyClosing = false
-        let follow = CGFloat(morphP) * morphTravel
-        let dur = min(0.5, max(0.24,
-                      0.20 + Double(follow / max(screenHeight, 1)) * 0.35))
-        withAnimation(morphAnimation(dur)) {
+        let dur = 0.34 + 0.14 * morphP
+        withAnimation(morphAnimation(opening: true)) {
             morphP = 0
             coverDragX = 0
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + dur + 0.02) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + dur) {
             guard seq == flySeq, !flyClosing else { return }
             flyVisible = false
             flySettling = false

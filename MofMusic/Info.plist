@@ -22,6 +22,9 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<!-- 放开 iPhone 60 帧上限：ProMotion 屏上动画按 120 帧跑 -->
+	<key>CADisableMinimumFrameDurationOnPhone</key>
+	<true/>
 	<!-- 后台播放：切后台 / 锁屏后音频继续 -->
 	<key>UIBackgroundModes</key>
 	<array>
