@@ -451,10 +451,16 @@ struct SearchVoiceLongPressInstaller: UIViewRepresentable {
             case .began:
                 if started { return }
                 started = true
+                // 系统触控反馈：长按认出来震一下，知道开始听了
+                let haptic = UIImpactFeedbackGenerator(style: .medium)
+                haptic.prepare()
+                haptic.impactOccurred()
                 Task { @MainActor in VoiceInput.shared.start() }
             case .ended, .cancelled, .failed:
                 if !started { return }
                 started = false
+                // 松手结束再轻震一下，和开始那下分得开
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 Task { @MainActor in VoiceInput.shared.stopAndRun() }
             default:
                 break
