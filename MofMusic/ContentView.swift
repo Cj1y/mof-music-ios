@@ -6442,7 +6442,6 @@ enum VoiceCommand {
         return nil
     }
 
-#if false
     /// 歌手整名对上才算他的歌；他是主唱排前面，
     /// 只是合作/feat 的排后面，不混别人的歌。
     private static func artistRank(_ song: Song, want: String) -> Int? {
@@ -6522,11 +6521,6 @@ enum VoiceCommand {
         }
     }
 
-#else
-    private static func artistRank(_ song: Song, want: String) -> Int? { nil }
-    private static func rankedArtistSongs(_ songs: [Song], want: String) -> [Song] { [] }
-    private static func searchArtistAndPlay(_ rawArtist: String, wasPlaying: Bool) {}
-#endif
     private static func playLiked() {
         let state = AppState.shared
         Task { @MainActor in
@@ -6543,6 +6537,7 @@ enum VoiceCommand {
         }
     }
 
+#if false
     /// 「播放xxx」优先歌名：先认歌名完全对上的，
     /// 歌手对上只是加分，Live/DJ/翻唱版往后排；
     /// 歌名实在对不上，才当歌手名走知名歌手那条。
@@ -6620,6 +6615,9 @@ enum VoiceCommand {
             }
         }
     }
+#else
+    private static func searchAndPlay(_ query: String) {}
+#endif
 }
 
 /// 语音文字照小样：左对齐大字，词一个个从模糊到清晰、
