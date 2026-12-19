@@ -2736,6 +2736,14 @@ private struct MorphPageModifier: AnimatableModifier {
         case .backdrop:
             if landscape, flyVisible, !bottomSlide {
                 opacity = 1 - smoothstep((p - 0.5) / 0.5)
+            } else if flyVisible, !bottomSlide, !minimal,
+                      !flyOpening {
+                // 竖屏经典触发回落/下滑：背景从一开始就
+                // 慢慢透明。以前背景实底跟着整页下移，
+                // 整页后半程才淡，背景边缘就是一个明显
+                // 的框。打开时 flyOpening 为真不走这里，
+                // 打开样子不变；极简/横屏也不动。
+                opacity = 1 - smoothstep(p)
             } else if flyVisible || bottomSlide {
                 opacity = 1
             } else {
