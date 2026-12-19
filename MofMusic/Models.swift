@@ -1366,7 +1366,8 @@ enum API {
     private static func warmOne(_ song: Song) async {
         var url = await playURL(song: song)
         if url == nil, song.source != "kuwo" {
-            url = await kuwoLane(song: await withKnownDuration(song))
+            let known = await withKnownDuration(song)
+            url = await kuwoLane(song: known)
             if let url { storePlayURL(url, key: song.key) }
         }
         guard let url, !url.isFileURL else { return }
@@ -1440,9 +1441,10 @@ enum API {
         guard song.durationMs > 0 else { return true }
         let asset = AVURLAsset(url: url)
         let seconds = CMTimeGetSeconds(asset.duration)
-        guard seconds.isFinite, seconds > 0 else { return true }
-        let limit = cleanTitle(song.title).count <= 2 ? 4.0 : 6.0
-        return abs(seconds - Double(song.durationMs) / 1000) <= limit
+        if !seconds.isFinite || seconds <= 0 { return true }
+        let limit: Double = cleanTitle(song.title).count <= 2 ? 4.0 : 6.0
+        let want = Double(song.durationMs) / 1000.0
+        return abs(seconds - want) <= limit
     }
 
     static func cleanTitlePublic(_ t: String) -> String { cleanTitle(t) }
