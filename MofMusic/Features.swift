@@ -1305,6 +1305,75 @@ struct SpacePlayerView: View {
         vel = 0
     }
 
+    private struct CoverTile {
+        var song: Song
+        var slot: Slot
+        var px: Double
+        var py: Double
+        var persp: Double
+        var tiE: CGFloat
+        var fade: Double
+        var facing: Double
+    }
+
+    // 每张封面的位置/淡出在普通函数里算好，ViewBuilder 里只摆图，
+    // 不在闭包里赋值（赋值会被当成 View，编译不过）
+    private func coverTiles(sceneScale: CGFloat, sceneAngle: Double,
+                            lyricHalfW: Double,
+                            lyricHalfH: Double) -> [CoverTile] {
+        let k = show
+        var tiles: [CoverTile] = []
+        for (i, slot) in slots.enumerated() {
+            guard player.queue.indices.contains(slot.idx) else { continue }
+            let song = player.queue[slot.idx]
+            let ti: CGFloat = max(0, min(1, k * 1.45
+                - (slots.count > 1
+                   ? CGFloat(i) / CGFloat(slots.count - 1) : 0) * 0.45))
+            let tiE: CGFloat = 1 - pow(1 - ti, 3)
+            let radius = 560.0 + Double(1 - tiE) * 300
+            let ang = (slot.lon + sceneAngle) * Double.pi / 180
+            let facing = cos(ang)          // 1 正面远处、-1 背后
+            // 透视 700：正面封面在圆柱远端小，侧面近、大
+            let persp = 700.0 / (700.0 + radius * max(0, facing))
+            var px = -radius * sin(ang) * persp * Double(sceneScale)
+            var py = slot.y * persp * Double(sceneScale)
+            py *= cos(sceneTiltX * Double.pi / 180)
+            // 避让歌词：压到字的沿离开中心方向推开并淡出
+            var fade = 1.0
+            if facing > -0.02 {
+                let tileHalf = 56 * persp * Double(sceneScale)
+                let overX = lyricHalfW + tileHalf - abs(px)
+                let overY = lyricHalfH + tileHalf - abs(py)
+                if overX > 0, overY > 0 {
+                    var dirX = px, dirY = py * 1.6
+                    let len = (dirX * dirX + dirY * dirY).squareRoot()
+                    if len < 8 {
+                        dirX = sin(ang) > 0 ? -1 : 1
+                        dirY = slot.y >= 0 ? 0.45 : -0.45
+                    } else { dirX /= len; dirY /= len }
+                    let exitX = abs(dirX) > 0.02
+                        ? ((dirX > 0 ? lyricHalfW + tileHalf
+                            : -(lyricHalfW + tileHalf)) - px) / dirX
+                        : Double.infinity
+                    let exitY = abs(dirY) > 0.02
+                        ? ((dirY > 0 ? lyricHalfH + tileHalf
+                            : -(lyricHalfH + tileHalf)) - py) / dirY
+                        : Double.infinity
+                    let push = max(0, min(exitX, exitY))
+                    px += dirX * push
+                    py += dirY * push
+                    fade = max(0, min(1, 1 - min(overX, overY) / 52))
+                }
+            }
+            if facing > -0.02, fade > 0.01 {
+                tiles.append(CoverTile(song: song, slot: slot, px: px,
+                                       py: py, persp: persp, tiE: tiE,
+                                       fade: fade, facing: facing))
+            }
+        }
+        return tiles
+    }
+
     @ViewBuilder
     private func coverCylinder(_ geo: GeometryProxy) -> some View {
         let cx = geo.size.width / 2
@@ -1320,77 +1389,37 @@ struct SpacePlayerView: View {
         } * Double(fs), Double(geo.size.width * 0.72))
         let lyricHalfW = (textW / 2 * 0.94 * Double(zoom)) + 26
         let lyricHalfH = (Double(fs) * 0.61 * 0.94 * Double(zoom)) + 22
+        let tiles = coverTiles(sceneScale: sceneScale,
+                               sceneAngle: sceneAngle,
+                               lyricHalfW: lyricHalfW,
+                               lyricHalfH: lyricHalfH)
         ZStack {
-            ForEach(Array(slots.enumerated()), id: \.offset) { i, slot in
-                if player.queue.indices.contains(slot.idx) {
-                    let song = player.queue[slot.idx]
-                    let ti: CGFloat = max(0, min(1, k * 1.45
-                        - (slots.count > 1
-                           ? CGFloat(i) / CGFloat(slots.count - 1) : 0) * 0.45))
-                    let tiE: CGFloat = 1 - pow(1 - ti, 3)
-                    let radius = 560.0 + Double(1 - tiE) * 300
-                    let ang = (slot.lon + sceneAngle) * Double.pi / 180
-                    let facing = cos(ang)          // 1 正面远处、-1 背后
-                    // 透视 700：正面封面在圆柱远端小，侧面近、大
-                    let persp = 700.0 / (700.0 + radius * max(0, facing))
-                    var px = -radius * sin(ang) * persp * Double(sceneScale)
-                    var py = slot.y * persp * Double(sceneScale)
-                    py *= cos(sceneTiltX * Double.pi / 180)
-                    // 避让歌词：压到字的沿离开中心方向推开并淡出
-                    var fade = 1.0
-                    if facing > -0.02 {
-                        let tileHalf = 56 * persp * Double(sceneScale)
-                        let overX = lyricHalfW + tileHalf - abs(px)
-                        let overY = lyricHalfH + tileHalf - abs(py)
-                        if overX > 0, overY > 0 {
-                            var dirX = px, dirY = py * 1.6
-                            let len = (dirX * dirX + dirY * dirY).squareRoot()
-                            if len < 8 {
-                                dirX = sin(ang) > 0 ? -1 : 1
-                                dirY = slot.y >= 0 ? 0.45 : -0.45
-                            } else { dirX /= len; dirY /= len }
-                            let exitX = abs(dirX) > 0.02
-                                ? ((dirX > 0 ? lyricHalfW + tileHalf
-                                    : -(lyricHalfW + tileHalf)) - px) / dirX
-                                : Double.infinity
-                            let exitY = abs(dirY) > 0.02
-                                ? ((dirY > 0 ? lyricHalfH + tileHalf
-                                    : -(lyricHalfH + tileHalf)) - py) / dirY
-                                : Double.infinity
-                            let push = max(0, min(exitX, exitY))
-                            px += dirX * push
-                            py += dirY * push
-                            fade = max(0, min(1, 1 - min(overX, overY) / 52))
+            ForEach(Array(tiles.enumerated()), id: \.offset) { _, tile in
+                CoverImage(url: tile.song.cover, size: 112,
+                           cornerRadius: 14, onDark: true,
+                           minPixel: 336)
+                    .shadow(color: .black.opacity(0.22),
+                            radius: 17, y: 8)
+                    // 真转身：按所在经度绕 Y 轴转，侧面收窄
+                    .rotation3DEffect(
+                        .degrees(-(tile.slot.lon + sceneAngle)),
+                        axis: (x: 0, y: 1, z: 0), perspective: 0.35)
+                    .rotation3DEffect(
+                        .degrees(tile.slot.y > 0 ? 9 : -9),
+                        axis: (x: 1, y: 0, z: 0), perspective: 0.35)
+                    .scaleEffect(CGFloat(tile.persp) * sceneScale)
+                    .opacity(Double(tile.tiE) * tile.fade)
+                    .position(x: cx + CGFloat(tile.px),
+                              y: cy + CGFloat(tile.py))
+                    .zIndex(tile.facing)
+                    .onTapGesture {
+                        if tile.facing > 0.25, tile.fade > 0.5,
+                           tile.slot.idx != player.index {
+                            lastCoverTapAt = Date()
+                            singleTapTask?.cancel()
+                            player.jump(to: tile.slot.idx)
                         }
                     }
-                    if facing > -0.02, fade > 0.01 {
-                        CoverImage(url: song.cover, size: 112,
-                                   cornerRadius: 14, onDark: true,
-                                   minPixel: 336)
-                            .shadow(color: .black.opacity(0.22),
-                                    radius: 17, y: 8)
-                            // 真转身：按所在经度绕 Y 轴转，侧面收窄
-                            .rotation3DEffect(
-                                .degrees(-(slot.lon + sceneAngle)),
-                                axis: (x: 0, y: 1, z: 0), perspective: 0.35)
-                            .rotation3DEffect(
-                                .degrees(slot.y > 0 ? 9 : -9),
-                                axis: (x: 1, y: 0, z: 0), perspective: 0.35)
-                            .scaleEffect(CGFloat(persp) * sceneScale)
-                            .opacity(Double(tiE) * fade)
-                            .position(x: cx + CGFloat(px),
-                                      y: cy + CGFloat(py))
-                            .zIndex(facing)
-                            .onTapGesture {
-                                if facing > 0.25, fade > 0.5,
-                                   slot.idx != player.index {
-                                    lastCoverTapAt = Date()
-                                    singleTapTask?.cancel()
-                                    player.jump(to: slot.idx)
-                                }
-                            }
-                    }
-                }
             }
         }
         .frame(width: geo.size.width, height: geo.size.height)
