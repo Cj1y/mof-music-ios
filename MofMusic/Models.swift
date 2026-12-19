@@ -1073,7 +1073,6 @@ enum API {
     /// 提前拿还没完时点歌就等那一次；force 是看门狗换路，
     /// 不等旧那次、重新竞速。
     static func resolveURL(song: Song, force: Bool = false) async -> URL? {
-        let knownSong = await withKnownDuration(song)
         // 本地缓存了就直接用本地文件，不拿网络地址、不等网络；
         // 时长对不上的旧盗版缓存删掉重新拿
         if let local = DiskCache.song.peekURL(for: song.key),
