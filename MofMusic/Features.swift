@@ -729,6 +729,10 @@ struct WaterfallView: View {
     @State private var inertiaTask: Task<Void, Never>?
     @State private var lastPrefetchRow = 0
     @State private var lastSize: CGSize = .zero
+    // 转屏换算后短时间内不收滚动层回声：转屏时滚动层还停在
+    // 旧位置，它报回来的旧 offset 会把刚换算好的新位置盖掉，
+    // 横竖跟随就失效。等同步写回落稳再收。
+    @State private var resizeSyncUntil = Date.distantPast
 
     /// iOS 26+ 用真滚动层喂系统折叠底栏；老系统自绘拖动
     private var usesSystemScroll: Bool {
@@ -754,7 +758,10 @@ struct WaterfallView: View {
                     // 系统底栏照图二折叠/展开
                     WaterfallScrollProxy(offset: offset,
                                          syncToken: scrollSyncToken) { new in
-                        if abs(new - offset) > 0.01 {
+                        if Date() < resizeSyncUntil,
+                           abs(new - offset) > 1 {
+                            // 转屏旧位置回声，不收
+                        } else if abs(new - offset) > 0.01 {
                             offset = new
                             dragStart = new
                         }
@@ -873,6 +880,7 @@ struct WaterfallView: View {
         dragStart = dragStart * ratio + shift
         velocity *= ratio
         offset = newOffset
+        resizeSyncUntil = Date().addingTimeInterval(0.8)
         // 各列同比例换算，列间错开保留；滚动层等停稳再同步
         motion.transform(ratio: ratio, shift: shift, target: newOffset)
         scrollSyncToken += 1
