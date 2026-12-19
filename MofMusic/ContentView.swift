@@ -2187,7 +2187,8 @@ struct SettingsView: View {
         }
         // 底下留出迷你播放器+底栏的高度，最后一组不被盖住；
         // 背景铺满整屏，横屏上下左右不露底下页面
-        .safeAreaPadding(.bottom, 64)
+        // safeAreaPadding 是 iOS 17 的，最低系统 16.1 编不过，用 padding 代
+        .padding(.bottom, 64)
         .background { groupedBG.ignoresSafeArea() }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
