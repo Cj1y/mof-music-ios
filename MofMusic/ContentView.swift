@@ -2869,6 +2869,8 @@ struct PlayerView: View {
     @State private var measuredLandscapeCoverFrame: CGRect? = nil
     @State private var measuredCoverScreenSize: CGSize = .zero
     @State private var closing = false
+    // 歌词页顶部下滑关闭：整页照蒙太奇滑走，不飞封面回落
+    @State private var lyricTopClose = false
     // 双击封面收藏照网页：单击先等 260ms 双击窗口，
     // 近处第二下收藏/取消不切歌词，远处第二下立刻切歌词，
     // 没等到第二下等满才切歌词页。
@@ -3004,6 +3006,7 @@ struct PlayerView: View {
     }
     private var bottomSlide: Bool {
         landscapeSpecial || !hasCover || (showLyrics && !minimal)
+            || lyricTopClose
     }
     private var coverHiddenForFly: Bool { flyVisible && !bottomSlide }
     /// 整页/背景/横屏控件跟着 morphP 走的位移缩放淡入淡出
@@ -3355,7 +3358,7 @@ struct PlayerView: View {
             let remain = max(0, h - dragDown)
             let dur = min(0.52, max(0.24, Double(remain) / 1050))
             MorphFrameRateDriver.shared.run(seconds: dur + 0.15)
-            if minimal {
+            if minimal, !lyricTopClose {
                 withAnimation(.timingCurve(0.32, 0.72, 0.24, 1,
                                            duration: dur)) {
                     dragDown = 36
@@ -4114,6 +4117,7 @@ struct PlayerView: View {
                 flyOpening = false
                 flySettling = false
                 closing = false
+                lyricTopClose = false
                 morphP = 0
                 pageOpacity = 1
                 dragDown = 0
@@ -4146,6 +4150,7 @@ struct PlayerView: View {
             dragDown = 0
             coverDragX = 0
             closing = false
+            lyricTopClose = false
             flyVisible = false
             flyClosing = false
             flyOpening = false
@@ -4175,6 +4180,49 @@ struct PlayerView: View {
         // 歌词页不挂这个手势，免得和歌词滚动打架；点空白回封面页再滑。
         // 沉浸时上下左右滑直接触发，不先唤醒控件再滑第二次。
         .ignoresSafeArea()
+        // 歌词页顶部涂红那块高度（状态栏+顶行一截）往下滑：
+        // 整页照关闭蒙太奇滑走，不缩放封面回落。只挂顶部，
+        // 下面歌词滚动/点字照旧；右边留出“译”按钮不挡。
+        .overlay(alignment: .topLeading) {
+            if showLyrics, !landscapeNow, !closing {
+                Color.clear
+                    .frame(width: max(screenWidth - 80, 0),
+                           height: safeTop + 64)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 12)
+                            .onChanged { v in
+                                let dy = v.translation.height
+                                guard dy > 0,
+                                      abs(dy) > abs(v.translation.width)
+                                else { return }
+                                cancelCoverTapPending()
+                                if !immersive { scheduleImmersive() }
+                                lyricTopClose = true
+                                flyVisible = false
+                                flyOpening = false
+                                state.miniCoverHiddenForFly = false
+                                pageOpacity = 1
+                                coverDragX = 0
+                                dragDown = dy
+                                MorphFrameRateDriver.shared
+                                    .run(seconds: 0.3)
+                            }
+                            .onEnded { v in
+                                let dy = v.translation.height
+                                if dy >= 70
+                                    || v.predictedEndTranslation.height > 220 {
+                                    closePlayer()
+                                } else {
+                                    withAnimation(.easeOut(duration: 0.18)) {
+                                        dragDown = 0
+                                    }
+                                    lyricTopClose = false
+                                }
+                            }
+                    )
+            }
+        }
         .overlay { favPopOverlay }
         .gesture(
             DragGesture(minimumDistance: 24)
