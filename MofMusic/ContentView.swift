@@ -948,6 +948,85 @@ enum CoverMemory {
     }
 }
 
+/// 动态封面视频：静音循环播，盖在静态封面上；
+/// 暂停时跟着停，地址变了换新视频。
+struct DynamicCoverVideo: UIViewRepresentable {
+    let url: String
+    let playing: Bool
+
+    final class PlayerView: UIView {
+        override class var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+        var queuePlayer: AVQueuePlayer?
+        var looper: AVPlayerLooper?
+        var currentURL: String = ""
+    }
+
+    func makeUIView(context: Context) -> PlayerView {
+        let v = PlayerView()
+        v.backgroundColor = .clear
+        v.playerLayer.videoGravity = .resizeAspectFill
+        v.isUserInteractionEnabled = false
+        return v
+    }
+
+    func updateUIView(_ v: PlayerView, context: Context) {
+        if v.currentURL != url {
+            v.currentURL = url
+            v.looper?.disableLooping()
+            v.queuePlayer?.pause()
+            v.queuePlayer = nil
+            v.looper = nil
+            if let u = API.webURL(url) {
+                let item = AVPlayerItem(url: u)
+                let qp = AVQueuePlayer()
+                qp.isMuted = true
+                v.looper = AVPlayerLooper(player: qp, templateItem: item)
+                v.queuePlayer = qp
+                v.playerLayer.player = qp
+            } else {
+                v.playerLayer.player = nil
+            }
+        }
+        if playing {
+            v.queuePlayer?.play()
+        } else {
+            v.queuePlayer?.pause()
+        }
+    }
+
+    static func dismantleUIView(_ v: PlayerView, coordinator: ()) {
+        v.looper?.disableLooping()
+        v.queuePlayer?.pause()
+        v.playerLayer.player = nil
+    }
+}
+
+/// 播放页封面：静态图打底，有动态封面就叠视频在上面，
+/// 尺寸圆角和静态封面一模一样，飞入回落量位置不受影响。
+struct PlayerCover: View {
+    @EnvironmentObject var player: Player
+    let song: Song
+    var size: CGFloat
+    var cornerRadius: CGFloat
+    var body: some View {
+        ZStack {
+            CoverImage(url: song.cover, size: size,
+                       cornerRadius: cornerRadius, onDark: true)
+            if player.dynamicCoverKey == song.key,
+               !player.dynamicCoverURL.isEmpty {
+                DynamicCoverVideo(url: player.dynamicCoverURL,
+                                  playing: player.isPlaying)
+                    .frame(width: size, height: size)
+                    .clipShape(RoundedRectangle(
+                        cornerRadius: cornerRadius, style: .continuous))
+                    .allowsHitTesting(false)
+            }
+        }
+        .frame(width: size, height: size)
+    }
+}
+
 struct CoverImage: View {
     @EnvironmentObject var state: AppState
     let url: String
@@ -3952,7 +4031,7 @@ struct PlayerView: View {
             ZStack {
                 if minimal, !landscape, !showLyrics, let song = player.current, !song.cover.isEmpty {
                     // 极简清晰封面：贴边铺满宽，上下渐隐融进虚化背景，无硬边
-                    CoverImage(url: song.cover, size: layoutW, cornerRadius: 0, onDark: true)
+                    PlayerCover(song: song, size: layoutW, cornerRadius: 0)
                         .frame(width: layoutW, height: layoutW)
                         .mask {
                             // 渐隐照网页多段曲线
@@ -4121,10 +4200,9 @@ struct PlayerView: View {
                                                        .delay(0.34)
                                                    : .easeIn(duration: 0.18),
                                                value: immersive)
-                                CoverImage(url: song.cover, size: baseSide,
-                                           cornerRadius: immersive
-                                               ? 20 * baseSide / immSide : 20,
-                                           onDark: true)
+                                PlayerCover(song: song, size: baseSide,
+                                            cornerRadius: immersive
+                                                ? 20 * baseSide / immSide : 20)
                                     .scaleEffect(immersive
                                                  ? immSide / baseSide : 1)
                                     .position(x: layoutW / 2 + coverDragX,
@@ -4788,7 +4866,7 @@ struct PlayerView: View {
         let lyricsBottom = progressTop
         ZStack(alignment: .topLeading) {
             if let song = player.current {
-                CoverImage(url: song.cover, size: h, cornerRadius: 0, onDark: true)
+                PlayerCover(song: song, size: h, cornerRadius: 0)
                     .frame(width: h, height: h)
                     .offset(x: coverDragX)
                     // 量位置挂在 offset 后面：挂前面量到的是
@@ -4924,7 +5002,7 @@ struct PlayerView: View {
         let leftW = max((w - insetL - insetR - 22) * 0.46, 0)
         ZStack(alignment: .topLeading) {
             if minimal, let song = player.current {
-                CoverImage(url: song.cover, size: h, cornerRadius: 0, onDark: true)
+                PlayerCover(song: song, size: h, cornerRadius: 0)
                     .frame(width: h, height: h)
                     .offset(x: coverDragX)
                     .mask {
@@ -4950,8 +5028,8 @@ struct PlayerView: View {
                             let side = min(300, w * 0.44, max(h - 132, 120))
                             // 封面后面不加遮罩/阴影板；往下挪 23，
                             // 中心落在左半屏上下正中（照网页）
-                            CoverImage(url: song.cover, size: side,
-                                       cornerRadius: 20, onDark: true)
+                            PlayerCover(song: song, size: side,
+                                        cornerRadius: 20)
                                 .opacity(coverHiddenForFly ? 0 : 1)
                                 .offset(x: coverDragX, y: 23 - safe.top / 2)
                                 // 量位置时把下移量补回去（见
