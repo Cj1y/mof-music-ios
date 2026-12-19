@@ -4972,7 +4972,7 @@ struct CoverLyrics: View {
                 if player.showTranslation && !line.translation.isEmpty {
                     Text(line.translation)
                         .font(.system(size: size * 0.48, weight: .bold))
-                        .foregroundStyle(.white.opacity(active ? 0.82 : 0.28))
+                        .foregroundStyle(.white.opacity(0.48))
                         .multilineTextAlignment(state.lyricLeft ? .leading : .center)
                 }
             }
@@ -5113,7 +5113,7 @@ struct ImmersiveLyrics: View {
                 if player.showTranslation && !line.translation.isEmpty {
                     Text(line.translation)
                         .font(.system(size: 27 * scale * 0.62, weight: .semibold))
-                        .foregroundStyle(.white.opacity(offset == 0 ? 0.88 : 0.55))
+                        .foregroundStyle(.white.opacity(0.40))
                         .multilineTextAlignment(.center)
                         .lineLimit(nil)
                         .fixedSize(horizontal: false, vertical: true)
@@ -5181,7 +5181,9 @@ struct LyricsView: View {
                                         WordLyricText(line: line, size: size,
                                                       weight: minimal ? .heavy : .bold,
                                                       alignment: state.lyricLeft ? .leading : .center,
-                                                      active: active)
+                                                      active: active,
+                                                      dimOpacity: minimal ? 0.48 : 0.34,
+                                                      inactiveOpacity: minimal ? 0.48 : 0.38)
                                     } else {
                                         Text(line.text)
                                             .font(.system(size: size,
@@ -5192,14 +5194,16 @@ struct LyricsView: View {
                                     }
                                     if player.showTranslation && !line.translation.isEmpty {
                                         Text(line.translation)
-                                            .font(.system(size: size * 0.60, weight: .semibold))
-                                            .foregroundStyle(.white.opacity(active ? 0.88 : 0.30))
+                                            .font(.system(size: size * 0.54, weight: .semibold))
+                                            // 翻译都用未播颜色
+                                            .foregroundStyle(.white.opacity(minimal ? 0.48 : 0.38))
                                             .multilineTextAlignment(state.lyricLeft ? .leading : .center)
                                             .lineLimit(nil)
                                             .fixedSize(horizontal: false, vertical: true)
                                     }
                                 }
-                                .foregroundStyle(active ? .white : .white.opacity(0.52))
+                                // 已播/未播照网页：经典 .38，极简 .48；当前句纯白
+                                .foregroundStyle(active ? .white : .white.opacity(minimal ? 0.48 : 0.38))
                                 // 字号不做动画（照网页）：放大过程里
                                 // 每帧重新折行，字会抽搐、部分短暂消失；
                                 // 换句字号直接到位，整列平滑滚动

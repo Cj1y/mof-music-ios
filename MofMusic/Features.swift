@@ -3024,6 +3024,8 @@ struct WordLyricText: View {
     let weight: Font.Weight
     let alignment: TextAlignment
     var active: Bool = true
+    var dimOpacity: Double = 0.34
+    var inactiveOpacity: Double = 0.38
     @EnvironmentObject var player: Player
     @EnvironmentObject var clock: PlaybackClock
     // 进度时钟 0.5 秒才报一次真时间，逐字靠锚点往后推：
@@ -3071,12 +3073,12 @@ struct WordLyricText: View {
                 } else {
                     p = now >= word.start ? 1 : 0
                 }
-                // 没唱到的照网页极简 .48：以前 .35 再叠位置虚化，
-                // 换句滚动时没唱到的字淡到看不见，像短暂消失
-                part.foregroundColor = .white.opacity(0.48 + 0.52 * p)
+                // 没唱到的照网页：经典 .34，极简 .48
+                part.foregroundColor = .white.opacity(dimOpacity + (1 - dimOpacity) * p)
             } else {
-                // 非当前句整行一个颜色，淡由外层 foregroundStyle 管
-                part.foregroundColor = .white
+                // 非当前句整行一个颜色；逐字自带颜色会盖住外层，
+                // 这里直接给网页色，不然已播/未播会近纯白
+                part.foregroundColor = .white.opacity(inactiveOpacity)
             }
             out += part
         }
