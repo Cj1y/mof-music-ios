@@ -1103,20 +1103,7 @@ enum API {
         return await task.value
     }
 
-    /// QQ 搜索歌时长常是 0：兜底认歌前先拿 qq-detail 补真时长。
-    /// 《搁浅》就是这样错的：原曲 240 秒没时长，酷我官方兜底路
-    /// 把 DJ 版标题剥成「搁浅」、歌手写周杰伦、151 秒，
-    /// 没时长可比就被当同一首抢先播了。补上时长它就对不上。
-    private static func withKnownDuration(_ song: Song) async -> Song {
-        guard song.durationMs == 0, song.source == "qq" else { return song }
-        let d = await get("/api/qq-detail?mid=\(enc(song.remoteId))", timeout: 3.5)
-        var s = song
-        s.durationMs = (d?["duration"] as? NSNumber)?.intValue ?? 0
-        return s
-    }
-
     private static func racePlayURL(song: Song) async -> URL? {
-        let song = await withKnownDuration(song)
         // kind: 0 酷我路 / 1 其他路 / 2 扣满 / 3 封顶
         await withTaskGroup(of: (Int, URL?).self, returning: URL?.self) { group in
             group.addTask { (0, await kuwoLane(song: song)) }
@@ -1364,8 +1351,7 @@ enum API {
     private static func warmOne(_ song: Song) async {
         var url = await playURL(song: song)
         if url == nil, song.source != "kuwo" {
-            let known = await withKnownDuration(song)
-            url = await kuwoLane(song: known)
+            url = await kuwoLane(song: song)
             if let url { storePlayURL(url, key: song.key) }
         }
         guard let url, !url.isFileURL else { return }
