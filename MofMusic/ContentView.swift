@@ -2734,20 +2734,15 @@ private struct MorphPageModifier: AnimatableModifier {
                 offsetY = dragDown
             }
         case .backdrop:
-            if landscape, flyVisible, !bottomSlide {
-                opacity = 1 - smoothstep((p - 0.5) / 0.5)
-            } else if flyVisible, !bottomSlide, !minimal,
-                      !flyOpening {
-                // 竖屏经典触发回落/下滑：背景从一开始就
-                // 慢慢透明。以前背景实底跟着整页下移，
-                // 整页后半程才淡，背景边缘就是一个明显
-                // 的框。打开时 flyOpening 为真不走这里，
-                // 打开样子不变；极简/横屏也不动。
+            if flyVisible, !bottomSlide {
+                // 背景钉死铺满不动、只变透明（横竖经典
+                // 极简一样）：打开淡入、回落/下滑从一
+                // 开始慢慢透明，边角不进屏幕，没有框、
+                // 没有割裂线，随缩放无声消失。
                 opacity = 1 - smoothstep(p)
-            } else if flyVisible || bottomSlide {
-                opacity = 1
             } else {
-                opacity = max(0, 1 - Double(dragDown) / 200 * 0.95)
+                opacity = pageOpacity
+                    * max(0, 1 - Double(dragDown) / 200 * 0.95)
             }
         case .landscapeContent:
             opacity = (landscape && flyVisible && !bottomSlide)
@@ -3018,10 +3013,10 @@ struct PlayerView: View {
     }
     private var coverHiddenForFly: Bool { flyVisible && !bottomSlide }
     /// 整页/背景/横屏控件跟着 morphP 走的位移缩放淡入淡出
-    /// 全在 MorphPageModifier 里按帧插值（公式照旧：横屏
-    /// 背景先实底、控件晚淡，竖屏经典下移缩小后半程淡，
-    /// 极简只交叉淡），这里只把当前状态递过去，不再让
-    /// morphP 一变整页重算拖掉帧率。
+    /// 全在 MorphPageModifier 里按帧插值（背景钉死不动
+    /// 只变透明，横屏控件晚淡，竖屏经典下移缩小后半程
+    /// 淡，极简只交叉淡），这里只把当前状态递过去，
+    /// 不再让 morphP 一变整页重算拖掉帧率。
     private func morphModifier(
         _ mode: MorphPageModifier.Mode) -> MorphPageModifier {
         MorphPageModifier(mode: mode, p: morphP, dragDown: dragDown,
@@ -3732,12 +3727,13 @@ struct PlayerView: View {
             // 原点反向钉回真屏左上，第一帧就是正确位置，
             // 封面回落也正好落控件位。竖屏不加这个偏移。
             ZStack(alignment: .topLeading) {
+            // 背景单独一层钉死铺满，不挂在整页缩放/下移
+            // 里面：缩放时背景不动、只变透明，边角永远在
+            // 屏外，不进屏幕成框、没有割裂线。
+            playerBackdrop
+                .frame(width: layoutW, height: layoutH)
+                .modifier(morphModifier(.backdrop))
             ZStack {
-                // 背景遮罩是整页最底一层，和内容一起跟手下移，
-                // 同时按下拉距离同步淡出：顶上露出的和遮罩
-                // 透出的都是底下页面，整个关闭过程不黑屏。
-                playerBackdrop
-                    .modifier(morphModifier(.backdrop))
                 if minimal, !landscape, !showLyrics, let song = player.current, !song.cover.isEmpty {
                     // 极简清晰封面：贴边铺满宽，上下渐隐融进虚化背景，无硬边
                     CoverImage(url: song.cover, size: layoutW, cornerRadius: 0, onDark: true)
@@ -4383,9 +4379,8 @@ struct PlayerView: View {
     }
 
     /// 播放页背景遮罩：底色 + 封面虚化 + 渐变，正好一屏高。
-    /// 整页最底一层，和内容一起跟手往下、按下拉同步淡出，
-    /// 底下页面整个关闭过程都看得见；不往屏外延伸，
-    /// 关闭后黑块不残留。经典/极简、封面/歌词页共用。
+    /// 单独一层钉死铺满，不跟内容缩放/下移，只变透明，
+    /// 边角不进屏幕；关闭后不残留。经典/极简共用。
     @ViewBuilder
     private var playerBackdrop: some View {
         GeometryReader { g in
