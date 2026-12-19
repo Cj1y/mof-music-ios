@@ -140,7 +140,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         switch intent {
         case is INPlayMediaIntent, is INSearchForMediaIntent,
              is INAddMediaIntent, is INUpdateMediaAffinityIntent:
-            return nil // SiriMediaHandler() 临时关查编译
+            return SiriMediaHandler()
         default:
             return nil
         }

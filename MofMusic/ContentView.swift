@@ -6285,6 +6285,7 @@ enum VoiceCommand {
     /// 应用内功能：打开页面、播歌单、换样式、收藏、快进快退。
     /// 认出来就执行回 true，不认回 false 走点歌。
     private static func appCommand(_ cmd: String) -> Bool {
+        if cmd.isEmpty { return false }
         let state = AppState.shared
         func go(_ tab: Int, _ name: String) -> Bool {
             state.pendingPlayerVisible = false
@@ -6661,7 +6662,9 @@ struct VoiceOverlay: View {
                             ForEach(Array(tokens.enumerated()),
                                     id: \.offset) { item in
                                 VoiceWordView(token: item.element,
-                                              fontSize: fontSize)
+                                              fontSize: fontSize,
+                                              index: item.offset,
+                                              total: tokens.count)
                                     .id(item.offset)
                             }
                         }
@@ -6722,21 +6725,58 @@ struct VoiceOverlay: View {
 private struct VoiceWordView: View {
     let token: String
     let fontSize: CGFloat
+    var index: Int = 0
+    var total: Int = 1
     @State private var shown = false
+    @State private var flicker = false
+    /// 层级：最新词最大最亮，往前逐层变小变淡；
+    /// 只缩放不变排版尺寸，位置不跳
+    private var tierScale: CGFloat {
+        let back = total - 1 - index
+        if back <= 0 { return 1.14 }
+        if back == 1 { return 1.0 }
+        if back == 2 { return 0.92 }
+        return 0.85
+    }
+    private var tierOpacity: Double {
+        let back = total - 1 - index
+        if back <= 0 { return 1 }
+        if back == 1 { return 0.82 }
+        if back == 2 { return 0.62 }
+        return 0.45
+    }
+    private var isLatest: Bool { index == total - 1 }
     var body: some View {
-        Text(token)
-            .font(.system(size: fontSize, weight: .heavy))
-            .tracking(-fontSize * 0.015)
-            .foregroundColor(.white)
-            .opacity(shown ? 1 : 0)
-            .blur(radius: shown ? 0 : 14)
-            .offset(y: shown ? 0 : 8)
-            .onAppear {
-                withAnimation(.timingCurve(0.22, 1, 0.36, 1,
-                                           duration: 0.55)) {
-                    shown = true
-                }
+        ZStack {
+            // 闪烁层：青/品红错位影，最新词最明显
+            Text(token)
+                .foregroundColor(Color.cyan)
+                .offset(x: flicker ? -1.6 : -0.6)
+                .opacity(isLatest ? (flicker ? 0.55 : 0.18) : 0.12)
+            Text(token)
+                .foregroundColor(Color.magenta)
+                .offset(x: flicker ? 1.6 : 0.6)
+                .opacity(isLatest ? (flicker ? 0.18 : 0.55) : 0.12)
+            Text(token)
+                .foregroundColor(.white)
+        }
+        .font(.system(size: fontSize, weight: .heavy))
+        .tracking(-fontSize * 0.015)
+        .scaleEffect(tierScale, anchor: .leading)
+        .opacity(shown ? tierOpacity : 0)
+        .blur(radius: shown ? 0 : 14)
+        .offset(y: shown ? 0 : 8)
+        .animation(.easeOut(duration: 0.25), value: total)
+        .onAppear {
+            withAnimation(.timingCurve(0.22, 1, 0.36, 1,
+                                       duration: 0.55)) {
+                shown = true
             }
+            withAnimation(.easeInOut(duration: 0.09)
+                .repeatForever(autoreverses: true)) {
+                flicker = true
+            }
+        }
     }
 }
 
