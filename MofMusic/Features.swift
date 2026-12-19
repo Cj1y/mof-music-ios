@@ -566,6 +566,11 @@ private struct WaterfallScrollProxy: UIViewRepresentable {
         var lastToken = 0
         var pending: (offset: CGFloat, token: Int)?
         weak var scrollView: UIScrollView?
+        func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            // 用户又拖了，转屏待同步的旧位置作废，不许滑停后
+            // 把墙拽回旧处（看着自动回顶/跳位）
+            pending = nil
+        }
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             onOffset(scrollView.contentOffset.y - WaterfallScrollProxy.center)
         }
@@ -722,13 +727,17 @@ struct WaterfallView: View {
     let songs: [Song]
     @StateObject private var motion = WaterfallMotion()
     @State private var scrollSyncToken = 0
-    @State private var offset: CGFloat = 0          // 当前滚动量（上推为正）
-    @State private var dragStart: CGFloat = 0
+    // 位置存静态：视图重建（切页/样式/转屏重排）不回顶部，
+    // 上次尺寸也记着，重建后按锚点换算而不是像素硬套
+    private static var savedOffset: CGFloat = 0
+    private static var savedSize: CGSize = .zero
+    @State private var offset: CGFloat = WaterfallView.savedOffset
+    @State private var dragStart: CGFloat = WaterfallView.savedOffset
     @State private var history: [(Date, CGFloat)] = []
     @State private var velocity: CGFloat = 0
     @State private var inertiaTask: Task<Void, Never>?
     @State private var lastPrefetchRow = 0
-    @State private var lastSize: CGSize = .zero
+    @State private var lastSize: CGSize = WaterfallView.savedSize
     // 转屏换算后短时间内不收滚动层回声：转屏时滚动层还停在
     // 旧位置，它报回来的旧 offset 会把刚换算好的新位置盖掉，
     // 横竖跟随就失效。等同步写回落稳再收。
@@ -818,7 +827,12 @@ struct WaterfallView: View {
                 including: usesSystemScroll ? .none : .all
             )
             .onAppear {
+                if lastSize.width > 0, lastSize != geo.size {
+                    // 离屏期间转了屏：按右列锚点换算，不回顶
+                    followResize(from: lastSize, to: geo.size)
+                }
                 lastSize = geo.size
+                Self.savedSize = geo.size
                 motion.snap(to: offset)
                 record(offset)
                 // 墙上封面提前进缓存，滑到哪图都在：
@@ -829,8 +843,14 @@ struct WaterfallView: View {
             // 单参数 onChange：两参数版是 iOS 17 API，部署目标 16 编不过
             .onDisappear { motion.stop() }
             .onChange(of: offset) { newValue in
-                // 主位置喂给各列弹簧：拖动依次跟、滑行依次缓停
-                motion.setTarget(newValue)
+                Self.savedOffset = newValue
+                if Date() < resizeSyncUntil {
+                    // 转屏途中各列钉死同一位置，不许弹簧各追各的乱跑
+                    motion.snap(to: newValue)
+                } else {
+                    // 主位置喂给各列弹簧：拖动依次跟、滑行依次缓停
+                    motion.setTarget(newValue)
+                }
                 record(newValue)
                 // 每滑过 8 行就往滑动方向提前备 240 首（60 行），
                 // 快滑时图赶在格子进屏之前解好，又不每 2 行
@@ -880,9 +900,13 @@ struct WaterfallView: View {
         dragStart = dragStart * ratio + shift
         velocity *= ratio
         offset = newOffset
+        Self.savedOffset = newOffset
+        Self.savedSize = new
         resizeSyncUntil = Date().addingTimeInterval(0.8)
-        // 各列同比例换算，列间错开保留；滚动层等停稳再同步
-        motion.transform(ratio: ratio, shift: shift, target: newOffset)
+        // 转屏各列直接钉到换算位置（错位靠渲染的 0.10 格），
+        // 不用弹簧追：转屏动画每档尺寸都换算，弹簧硬度不同
+        // 每列就自己乱跑。停稳后滑动依次跟随照旧。
+        motion.snap(to: newOffset)
         scrollSyncToken += 1
     }
 
