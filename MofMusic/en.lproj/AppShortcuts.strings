@@ -1,0 +1,16 @@
+"用 ${applicationName} 播放或暂停" = "Play or pause in ${applicationName}";
+"在 ${applicationName} 播放" = "Play in ${applicationName}";
+"用 ${applicationName} 暂停" = "Pause in ${applicationName}";
+"用 ${applicationName} 下一首" = "Next song in ${applicationName}";
+"在 ${applicationName} 切歌" = "Skip in ${applicationName}";
+"用 ${applicationName} 上一首" = "Previous song in ${applicationName}";
+"用 ${applicationName} 播放我喜欢的音乐" = "Play my liked music in ${applicationName}";
+"在 ${applicationName} 播我喜欢的" = "Play my favorites in ${applicationName}";
+"用 ${applicationName} 放我喜欢的音乐" = "Play liked songs in ${applicationName}";
+"用 ${applicationName} 搜歌播放" = "Search and play a song in ${applicationName}";
+"在 ${applicationName} 点歌" = "Pick a song in ${applicationName}";
+"用 ${applicationName} 放一首歌" = "Play a song in ${applicationName}";
+"用 ${applicationName} 播放一首歌" = "Play one song in ${applicationName}";
+"用 ${applicationName} 播放 ${song}" = "Play ${song} in ${applicationName}";
+"在 ${applicationName} 放 ${song}" = "Play ${song} with ${applicationName}";
+"用 ${applicationName} 听 ${song}" = "Listen to ${song} in ${applicationName}";

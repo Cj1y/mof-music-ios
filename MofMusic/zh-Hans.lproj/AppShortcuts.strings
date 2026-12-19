@@ -1,0 +1,16 @@
+"用 ${applicationName} 播放或暂停" = "用 ${applicationName} 播放或暂停";
+"在 ${applicationName} 播放" = "在 ${applicationName} 播放";
+"用 ${applicationName} 暂停" = "用 ${applicationName} 暂停";
+"用 ${applicationName} 下一首" = "用 ${applicationName} 下一首";
+"在 ${applicationName} 切歌" = "在 ${applicationName} 切歌";
+"用 ${applicationName} 上一首" = "用 ${applicationName} 上一首";
+"用 ${applicationName} 播放我喜欢的音乐" = "用 ${applicationName} 播放我喜欢的音乐";
+"在 ${applicationName} 播我喜欢的" = "在 ${applicationName} 播我喜欢的";
+"用 ${applicationName} 放我喜欢的音乐" = "用 ${applicationName} 放我喜欢的音乐";
+"用 ${applicationName} 搜歌播放" = "用 ${applicationName} 搜歌播放";
+"在 ${applicationName} 点歌" = "在 ${applicationName} 点歌";
+"用 ${applicationName} 放一首歌" = "用 ${applicationName} 放一首歌";
+"用 ${applicationName} 播放一首歌" = "用 ${applicationName} 播放一首歌";
+"用 ${applicationName} 播放 ${song}" = "用 ${applicationName} 播放 ${song}";
+"在 ${applicationName} 放 ${song}" = "在 ${applicationName} 放 ${song}";
+"用 ${applicationName} 听 ${song}" = "用 ${applicationName} 听 ${song}";

@@ -444,18 +444,33 @@ struct ContentView: View {
         }
         }
         .statusBarHidden(state.forceFullscreen)
-        // 图标长按「搜索」切页；点灵动岛歌词进播放页
+        // 图标长按菜单真执行：冷启动 onAppear 消费，后台进来 onChange 消费
+        .onChange(of: state.pendingQuickAction) { type in
+            if let type {
+                state.pendingQuickAction = nil
+                QuickAction.perform(type: type)
+            }
+        }
+        .onChange(of: state.pendingPlayerVisible) { visible in
+            if let visible {
+                showPlayer = visible
+                state.pendingPlayerVisible = nil
+            }
+        }
         .onChange(of: state.pendingTab) { target in
             if let target { tab = target; state.pendingTab = nil }
         }
         .onAppear {
+            if let type = state.pendingQuickAction {
+                state.pendingQuickAction = nil
+                QuickAction.perform(type: type)
+            }
+            if let visible = state.pendingPlayerVisible {
+                showPlayer = visible
+                state.pendingPlayerVisible = nil
+            }
             if let target = state.pendingTab {
                 tab = target; state.pendingTab = nil
-            }
-        }
-        .onOpenURL { url in
-            if url.scheme == "mofmusic", state.player.current != nil {
-                showPlayer = true
             }
         }
         .overlay(alignment: .top) {

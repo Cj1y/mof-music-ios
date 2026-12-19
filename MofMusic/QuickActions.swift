@@ -1,9 +1,16 @@
 import UIKit
+import AppIntents
 
 /// 桌面图标长按快捷菜单：播放/暂停、下一首、我喜欢的音乐、搜索。
 /// 静态四项写在 Info.plist（第一次装上就有），
 /// 之后按播放状态动态换标题：播着显示「暂停」，停着显示「播放」。
-/// 冷启动点进来和后台点进来都真执行，不是摆样子。
+///
+/// 为什么以前点什么都只打开 App：这是 SwiftUI 场景生命周期的 App，
+/// 系统不走 AppDelegate 的 performActionFor / launchOptions.shortcutItem，
+/// 只走 UISceneDelegate 的 windowScene(_:performActionFor:) 和
+/// scene(_:willConnectTo:options:) 里的 connectionOptions.shortcutItem。
+/// 以前只写了 AppDelegate 那条，永远收不到。现在两条都接，
+/// 冷启动先记下、ContentView 上屏立刻真执行，后台点进来直接执行。
 enum QuickAction {
     static let playPause = "com.mofmusic.shortcut.playPause"
     static let next = "com.mofmusic.shortcut.next"
@@ -44,6 +51,13 @@ enum QuickAction {
         ]
     }
 
+    /// 系统把长按项送进来就先记下。ContentView 在屏上时
+    /// onChange 立刻消费；冷启动还没上屏时 onAppear 消费。
+    @MainActor
+    static func enqueue(type: String) {
+        AppState.shared.pendingQuickAction = type
+    }
+
     @MainActor
     static func perform(type: String) {
         let state = AppState.shared
@@ -51,19 +65,25 @@ enum QuickAction {
         case playPause:
             // 还没播过任何歌时「播放」就直接播我喜欢，不点个空
             if state.player.current == nil {
+                state.pendingPlayerVisible = true
                 playLiked()
             } else {
                 state.player.toggle()
             }
         case next:
             if state.player.queue.isEmpty {
+                state.pendingPlayerVisible = true
                 playLiked()
             } else {
                 state.player.next()
             }
         case liked:
+            // 真跳转：播我喜欢并打开播放页，看得见在播
+            state.pendingPlayerVisible = true
             playLiked()
         case search:
+            // 真跳转：先关播放页，再切到搜索页
+            state.pendingPlayerVisible = false
             state.pendingTab = 3
         default:
             break
@@ -77,33 +97,38 @@ enum QuickAction {
 }
 
 final class AppDelegate: NSObject, UIApplicationDelegate {
-    private var pendingShortcutType: String?
-
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions:
             [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
-        // 启动先把长按菜单标题对上当前状态；
-        // 上次没收掉的灵动岛歌词（App 被杀）一并清掉，不挂旧歌词
+        // 启动先把长按菜单标题对上当前状态
         Task { @MainActor in
             let player = AppState.shared.player
             QuickAction.refresh(isPlaying: player.isPlaying,
                                 hasCurrent: player.current != nil)
-            if player.current == nil { LyricLiveActivity.shared.end() }
         }
-        // 冷启动从长按菜单进来：先记下，等首帧和状态就绪再执行，
-        // 不然歌单还没读出来，点了跟没点一样
+        // Siri / 快捷指令：每次启动把 App Shortcuts 重新登记给系统。
+        // 自签重签后包名可能变，只靠包里那份登记会失效，
+        // 运行时登记按当前包名走，Siri 才认得到。
+        MofShortcuts.updateAppShortcutParameters()
+        // 非场景路径兜底（正常走 SceneDelegate，这里留着不丢项）
         if let item = launchOptions?[.shortcutItem]
             as? UIApplicationShortcutItem {
-            pendingShortcutType = item.type
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                guard let type = self?.pendingShortcutType else { return }
-                self?.pendingShortcutType = nil
-                Task { @MainActor in QuickAction.perform(type: type) }
-            }
-            return false
+            Task { @MainActor in QuickAction.enqueue(type: item.type) }
         }
         return true
+    }
+
+    /// 关键：把场景代理指到 SceneDelegate，不然长按菜单永远送不进来。
+    /// 窗口仍由 SwiftUI WindowGroup 管，SceneDelegate 只收快捷项。
+    func application(
+        _ application: UIApplication,
+        configurationForConnecting connectingSceneSession: UISceneSession,
+        options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        let config = UISceneConfiguration(
+            name: nil, sessionRole: connectingSceneSession.role)
+        config.delegateClass = SceneDelegate.self
+        return config
     }
 
     func application(
@@ -111,7 +136,39 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         performActionFor shortcutItem: UIApplicationShortcutItem,
         completionHandler: @escaping (Bool) -> Void) {
         let type = shortcutItem.type
-        Task { @MainActor in QuickAction.perform(type: type) }
+        Task { @MainActor in QuickAction.enqueue(type: type) }
         completionHandler(true)
+    }
+}
+
+final class SceneDelegate: NSObject, UIWindowSceneDelegate {
+    var window: UIWindow?
+    /// 冷启动从长按菜单进来：快捷项在 connectionOptions 里。
+    func scene(
+        _ scene: UIScene,
+        willConnectTo session: UISceneSession,
+        options connectionOptions: UIScene.ConnectionOptions) {
+        if let item = connectionOptions.shortcutItem {
+            let type = item.type
+            Task { @MainActor in QuickAction.enqueue(type: type) }
+        }
+    }
+
+    /// App 在后台时从长按菜单进来走这里，以前没接，所以只打开 App。
+    func windowScene(
+        _ windowScene: UIWindowScene,
+        performActionFor shortcutItem: UIApplicationShortcutItem,
+        completionHandler: @escaping (Bool) -> Void) {
+        let type = shortcutItem.type
+        Task { @MainActor in QuickAction.enqueue(type: type) }
+        completionHandler(true)
+    }
+
+    func sceneDidBecomeActive(_ scene: UIScene) {
+        Task { @MainActor in
+            let player = AppState.shared.player
+            QuickAction.refresh(isPlaying: player.isPlaying,
+                                hasCurrent: player.current != nil)
+        }
     }
 }

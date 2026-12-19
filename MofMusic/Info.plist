@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
-	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<string>zh-Hans</string>
 	<key>CFBundleDisplayName</key>
 	<string>Mof Music</string>
 	<key>CFBundleExecutable</key>
@@ -53,21 +53,25 @@
 		<key>NSAllowsArbitraryLoadsInMedia</key>
 		<true/>
 	</dict>
-	<!-- 灵动岛 / 锁屏歌词（Live Activity） -->
-	<key>NSSupportsLiveActivities</key>
-	<true/>
-	<key>NSSupportsLiveActivitiesFrequentUpdates</key>
-	<true/>
-	<!-- 点灵动岛歌词打开播放页 -->
-	<key>CFBundleURLTypes</key>
+	<!-- Siri 中文说法登记：开发语言 zh-Hans，不然中文说法被标成英文对不上 -->
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>zh-Hans</string>
+		<string>en</string>
+	</array>
+	<key>INAlternativeAppNames</key>
 	<array>
 		<dict>
-			<key>CFBundleURLName</key>
-			<string>com.mofmusic.app</string>
-			<key>CFBundleURLSchemes</key>
-			<array>
-				<string>mofmusic</string>
-			</array>
+			<key>INAlternativeAppName</key>
+			<string>Mof音乐</string>
+			<key>INAlternativeAppNamePronunciationHint</key>
+			<string>Mof 音乐</string>
+		</dict>
+		<dict>
+			<key>INAlternativeAppName</key>
+			<string>Mof</string>
+			<key>INAlternativeAppNamePronunciationHint</key>
+			<string>Mof</string>
 		</dict>
 	</array>
 	<!-- 桌面图标长按快捷菜单（静态四项，之后按播放状态动态换标题） -->

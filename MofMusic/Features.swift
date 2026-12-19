@@ -2234,12 +2234,24 @@ struct ImportSheet: View {
 // 能做的都做了：播放/暂停、下一首、上一首、搜歌播放、
 // 播放我喜欢的音乐。打开 App 执行（后台音频模式在，
 // 锁屏也能控）。Siri 说法在 AppShortcuts 里。
+//
+// Siri 以前不可用的原因：工程开发语言是英文，包里登记的
+// 中文说法被标成英文（locale: en），中文 Siri 对不上。
+// 现在 Info.plist 开发语言改 zh-Hans，加 zh-Hans/en 两份
+// AppShortcuts.strings，每次启动 updateAppShortcutParameters
+// 按当前包名重新登记（自签重签改包名也不丢）。
 
 struct PlayPauseIntent: AppIntent {
     static var title: LocalizedStringResource = "播放或暂停"
     static var openAppWhenRun = true
+    static var authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
     @MainActor func perform() async throws -> some IntentResult {
-        AppState.shared.player.toggle()
+        // 还没播过歌时「播放」直接播我喜欢，不点个空让 Siri 报不可用
+        if AppState.shared.player.current == nil {
+            _ = try? await PlayLikedIntent().perform()
+        } else {
+            AppState.shared.player.toggle()
+        }
         return .result()
     }
 }
@@ -2247,8 +2259,13 @@ struct PlayPauseIntent: AppIntent {
 struct NextSongIntent: AppIntent {
     static var title: LocalizedStringResource = "下一首"
     static var openAppWhenRun = true
+    static var authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
     @MainActor func perform() async throws -> some IntentResult {
-        AppState.shared.player.next()
+        if AppState.shared.player.queue.isEmpty {
+            _ = try? await PlayLikedIntent().perform()
+        } else {
+            AppState.shared.player.next()
+        }
         return .result()
     }
 }
@@ -2256,8 +2273,13 @@ struct NextSongIntent: AppIntent {
 struct PreviousSongIntent: AppIntent {
     static var title: LocalizedStringResource = "上一首"
     static var openAppWhenRun = true
+    static var authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
     @MainActor func perform() async throws -> some IntentResult {
-        AppState.shared.player.previous(force: true)
+        if AppState.shared.player.queue.isEmpty {
+            _ = try? await PlayLikedIntent().perform()
+        } else {
+            AppState.shared.player.previous(force: true)
+        }
         return .result()
     }
 }
@@ -2265,6 +2287,7 @@ struct PreviousSongIntent: AppIntent {
 struct PlayLikedIntent: AppIntent {
     static var title: LocalizedStringResource = "播放我喜欢的音乐"
     static var openAppWhenRun = true
+    static var authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
     @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
         let state = AppState.shared
         // 同步过的我喜欢优先：先摆本机缓存，没缓存就现拉整单，
@@ -2301,13 +2324,19 @@ struct SearchPlayIntent: AppIntent {
     static var description = IntentDescription(
         "搜一首歌并播放。说歌名，或者歌名加歌手。")
     static var openAppWhenRun = true
+    static var authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
     @Parameter(title: "歌曲", requestValueDialog: IntentDialog("想听什么歌？"))
     var query: String?
 
     @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
-        let q = (query ?? "").trimmingCharacters(in: .whitespaces)
+        var q = (query ?? "").trimmingCharacters(in: .whitespaces)
+        if q.isEmpty {
+            // 没带歌名就让 Siri 真问一句，答完接着搜，不是回一句就结束
+            q = try await $query.requestValue()
+                .trimmingCharacters(in: .whitespaces)
+        }
         guard !q.isEmpty else {
-            return .result(dialog: "想听什么歌？")
+            return .result(dialog: "没听清歌名")
         }
         // 三个源一起搜，不排队；以前只搜网易云、空了才搜酷我，
         // 慢不说，第一首还常常是翻唱版
@@ -2437,6 +2466,7 @@ struct PlaySongIntent: AppIntent {
     static var title: LocalizedStringResource = "播放歌曲"
     static var description = IntentDescription("播放指定歌曲。")
     static var openAppWhenRun = true
+    static var authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
     @Parameter(title: "歌曲")
     var song: SongEntity
 
@@ -2473,12 +2503,14 @@ struct MofShortcuts: AppShortcutsProvider {
                     shortTitle: "上一首", systemImageName: "backward.fill")
         AppShortcut(intent: PlayLikedIntent(),
                     phrases: ["用 \(.applicationName) 播放我喜欢的音乐",
-                              "在 \(.applicationName) 播我喜欢的"],
+                              "在 \(.applicationName) 播我喜欢的",
+                              "用 \(.applicationName) 放我喜欢的音乐"],
                     shortTitle: "播放我喜欢的音乐", systemImageName: "heart.fill")
         AppShortcut(intent: SearchPlayIntent(),
                     phrases: ["用 \(.applicationName) 搜歌播放",
                               "在 \(.applicationName) 点歌",
-                              "用 \(.applicationName) 放一首歌"],
+                              "用 \(.applicationName) 放一首歌",
+                              "用 \(.applicationName) 播放一首歌"],
                     shortTitle: "搜歌播放", systemImageName: "magnifyingglass")
         AppShortcut(intent: PlaySongIntent(),
                     phrases: ["用 \(.applicationName) 播放 \(\.$song)",

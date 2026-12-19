@@ -1862,8 +1862,7 @@ final class Player: ObservableObject {
         isPlaying = true
         // 本地歌词同步摆上，不先空着等网络
         lyrics = API.cachedLyrics(song: song) ?? []
-        // 切歌同步灵动岛歌词和图标长按菜单标题
-        LyricLiveActivity.shared.sync(player: self)
+        // 切歌同步图标长按菜单标题
         QuickAction.refresh(isPlaying: true, hasCurrent: true)
         if !retrying {
             onSongPlayed?(song)
@@ -1968,7 +1967,6 @@ final class Player: ObservableObject {
         if let local = API.cachedLyrics(song: song) {
             if token == playToken {
                 lyrics = local
-                LyricLiveActivity.shared.sync(player: self)
             }
             return
         }
@@ -1976,7 +1974,6 @@ final class Player: ObservableObject {
             let lines = await API.lyrics(song: song)
             if token == playToken {
                 lyrics = lines
-                LyricLiveActivity.shared.sync(player: self)
             }
         }
     }
@@ -2076,8 +2073,6 @@ final class Player: ObservableObject {
                     self.duration = d
                 }
                 if t.seconds > 0.3 { self.loading = false }
-                // 时间走过一句就更新灵动岛（没换句时 sync 自己会拦）
-                LyricLiveActivity.shared.sync(player: self)
                 // 加载中 rate 本来就是 0，不许把播放意图翻成暂停；
                 // 真暂停走 toggle，播完走 handleEnded
                 if (self.avPlayer?.rate ?? 0) > 0 { self.isPlaying = true }
@@ -2147,7 +2142,6 @@ final class Player: ObservableObject {
             if np >= shuffleOrder.count {
                 if auto {
                     isPlaying = false
-                    LyricLiveActivity.shared.end()
                     QuickAction.refresh(isPlaying: false, hasCurrent: true)
                     return
                 }
@@ -2157,7 +2151,6 @@ final class Player: ObservableObject {
             if index + 1 >= queue.count {
                 if auto {
                     isPlaying = false
-                    LyricLiveActivity.shared.end()
                     QuickAction.refresh(isPlaying: false, hasCurrent: true)
                     return
                 }
@@ -2239,7 +2232,6 @@ final class Player: ObservableObject {
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
         ]
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-        LyricLiveActivity.shared.sync(player: self)
         QuickAction.refresh(isPlaying: isPlaying, hasCurrent: true)
         if !song.cover.isEmpty,
            let url = API.webURL(CoverMemory.largeURL(song.cover,
@@ -2277,8 +2269,7 @@ final class Player: ObservableObject {
         info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
         info[MPMediaItemPropertyPlaybackDuration] = duration
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-        // 暂停/继续/拖进度同步灵动岛和长按菜单标题
-        LyricLiveActivity.shared.sync(player: self)
+        // 暂停/继续/拖进度同步长按菜单标题
         QuickAction.refresh(isPlaying: isPlaying, hasCurrent: current != nil)
     }
 }
@@ -2316,6 +2307,11 @@ final class AppState: ObservableObject {
     @Published var toast: String = ""
     // 图标长按「搜索」等快捷菜单要切的页，ContentView 收到就切
     @Published var pendingTab: Int? = nil
+    // 图标长按菜单待执行项：冷启动先记下，ContentView 上屏就真执行；
+    // 后台点进来 ContentView 还在，onChange 立刻执行。不再只打开 App。
+    @Published var pendingQuickAction: String? = nil
+    // 长按「搜索」要先关播放页才看得见搜索页；「我喜欢」播了打开播放页
+    @Published var pendingPlayerVisible: Bool? = nil
     // 自定义歌单封面换了就 +1，列表/详情的封面图跟着重读本机文件，
     // 不然编辑保存后还摆旧图（歌单 id 没变，task 不会自己重跑）
     @Published var playlistCoverVersion: Int = 0
