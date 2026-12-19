@@ -806,6 +806,9 @@ struct MiniPlayer: View {
     /// 在系统槽位里时玻璃底是系统给的，自己不再垫一层；
     /// 兜底悬浮时才用 glassCapsule。
     var inAccessory: Bool = false
+    /// 左右滑切歌时信息跟手拖的距离；封面不拖，原位刷新
+    @State private var infoDragX: CGFloat = 0
+    @State private var swipeDirection: CGFloat = -1
     /// 量迷你封面真位置。播放页开着也要量：竖屏打开再转
     /// 横屏，底下迷你栏已经横屏排好，不量的话收回时还拿
     /// 竖屏旧位置（或估的位置）落，横屏落点就不准。
@@ -844,6 +847,14 @@ struct MiniPlayer: View {
                     Text(song.artist).font(.system(size: 13))
                         .foregroundStyle(G.inkSoft).lineLimit(1)
                 }
+                .id(song.key)
+                .offset(x: infoDragX)
+                .opacity(1 - min(abs(infoDragX) / 220, 0.45))
+                .transition(.asymmetric(
+                    insertion: .move(edge: swipeDirection < 0
+                        ? .trailing : .leading).combined(with: .opacity),
+                    removal: .move(edge: swipeDirection < 0
+                        ? .leading : .trailing).combined(with: .opacity)))
                 Spacer()
                 Button { player.toggle() } label: {
                     PlayPauseIcon(isPlaying: player.isPlaying, size: 20)
@@ -863,6 +874,42 @@ struct MiniPlayer: View {
             .modifier(MiniGlassBackground(enabled: !inAccessory))
             .contentShape(Capsule())
             .onTapGesture { showPlayer = true }
+            // 左右滑播放控件切歌：左滑下一首、右滑上一首，
+            // 信息跟手拖，封面留在原位只换图
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 16)
+                    .onChanged { value in
+                        guard abs(value.translation.width)
+                                > abs(value.translation.height) else {
+                            return
+                        }
+                        infoDragX = max(-90, min(90,
+                            value.translation.width * 0.55))
+                    }
+                    .onEnded { value in
+                        let dx = value.translation.width
+                        if dx < -56, abs(dx) > abs(value.translation.height) {
+                            swipeDirection = -1
+                            withAnimation(.spring(
+                                response: 0.32, dampingFraction: 0.86)) {
+                                infoDragX = 0
+                                player.next()
+                            }
+                        } else if dx > 56,
+                                  abs(dx) > abs(value.translation.height) {
+                            swipeDirection = 1
+                            withAnimation(.spring(
+                                response: 0.32, dampingFraction: 0.86)) {
+                                infoDragX = 0
+                                player.previous(force: true)
+                            }
+                        } else {
+                            withAnimation(.spring(
+                                response: 0.32, dampingFraction: 0.86)) {
+                                infoDragX = 0
+                            }
+                        }
+                    })
         } else {
             // 没歌不摆播放控件；语音入口在右下角搜索长按
             EmptyView()

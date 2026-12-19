@@ -3191,11 +3191,6 @@ final class SiriMediaHandler: NSObject,
         }
     }
 
-    func confirm(intent: INPlayMediaIntent,
-                 completion: @escaping @Sendable (INPlayMediaIntentResponse) -> Void) {
-        completion(INPlayMediaIntentResponse(code: .ready,
-                                             userActivity: nil))
-    }
 
     func handle(intent: INPlayMediaIntent,
                 completion: @escaping @Sendable (INPlayMediaIntentResponse) -> Void) {
@@ -3335,12 +3330,6 @@ final class SiriMediaHandler: NSObject,
         }
     }
 
-    func resolveAffinityType(
-        for intent: INUpdateMediaAffinityIntent,
-        with completion: @escaping @Sendable (
-            INMediaAffinityTypeResolutionResult) -> Void) {
-        completion(.success(with: intent.affinityType))
-    }
 
     func handle(intent: INUpdateMediaAffinityIntent,
                 completion: @escaping @Sendable (

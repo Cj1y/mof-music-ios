@@ -112,10 +112,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         // 自签重签后包名可能变，只靠包里那份登记会失效，
         // 运行时登记按当前包名走，Siri 才认得到。
         MofShortcuts.updateAppShortcutParameters()
-        // SiriKit 媒体：没问过就问一次 Siri 授权
-        if INPreferences.siriAuthorizationStatus() == .notDetermined {
-            INPreferences.requestSiriAuthorization { _ in }
-        }
+        // SiriKit 媒体授权不在启动时问：免费自签权限签不出来时
+        // INPreferences 会抛异常闪退，handler 接好就行
         // 非场景路径兜底（正常走 SceneDelegate，这里留着不丢项）
         if let item = launchOptions?[.shortcutItem]
             as? UIApplicationShortcutItem {
