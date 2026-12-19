@@ -2418,7 +2418,7 @@ struct ImportSheet: View {
                 Spacer()
             }
             .padding(16)
-            .background(Color(uiColor: .systemGroupedBackground))
+            .background(G.bg)
             .navigationTitle("导入歌单")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

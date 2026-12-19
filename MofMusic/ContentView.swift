@@ -2118,9 +2118,10 @@ struct SettingsView: View {
     @State private var customText = ""
     @State private var statsTick = 0
 
-    // 照系统设置页：浅灰底、白卡片大圆角、行高舒展、分割线内缩
-    private var groupedBG: Color { Color(uiColor: .systemGroupedBackground) }
-    private var cardBG: Color { Color(uiColor: .secondarySystemGroupedBackground) }
+    // 白底（和主页一致）、浅卡片大圆角、行高舒展、分割线内缩。
+    // 不要系统分组灰底：整页发灰看着像盖了层遮罩
+    private var groupedBG: Color { G.bg }
+    private var cardBG: Color { G.cardSoft }
 
     var body: some View {
         ScrollView {
@@ -2326,9 +2327,9 @@ struct SyncView: View {
     @State private var syncing = false
     @State private var error = ""
 
-    // 照 iOS 设置页：浅灰底、白卡片大圆角、组名在框外、行高舒展、分割线内缩
-    private var groupedBG: Color { Color(uiColor: .systemGroupedBackground) }
-    private var cardBG: Color { Color(uiColor: .secondarySystemGroupedBackground) }
+    // 白底（和设置页一致）、浅卡片大圆角、组名在框外、行高舒展、分割线内缩
+    private var groupedBG: Color { G.bg }
+    private var cardBG: Color { G.cardSoft }
 
     var body: some View {
         NavigationStack {
