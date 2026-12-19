@@ -1059,6 +1059,7 @@ struct HomeView: View {
                             HStack(alignment: .center) {
                                 SectionHead(title: "今日推荐", count: "\(recommend.count) 首",
                                             countBesideTitle: true)
+                                Spacer()
                                 if !recommend.isEmpty {
                                     Button {
                                         player.play(songs: recommend, startAt: 0); showPlayer = true
@@ -1072,9 +1073,8 @@ struct HomeView: View {
                                     }
                                     .tint(G.ink)
                                     .systemGlassButton(prominent: true)
-                                    .padding(.top, 12).padding(.bottom, 10).padding(.leading, 2)
+                                    .padding(.top, 12).padding(.bottom, 10)
                                 }
-                                Spacer()
                             }
                             .padding(.top, playlists.isEmpty ? 0 : -12)
                             if !recommend.isEmpty {
