@@ -1085,6 +1085,7 @@ private struct WaterfallCell: View, Equatable {
 struct SpacePlayerView: View {
     @EnvironmentObject var player: Player
     @EnvironmentObject var clock: PlaybackClock
+    @Environment(\.colorScheme) private var scheme
     var onQueue: () -> Void = {}
     var onClose: () -> Void = {}
 
@@ -1121,17 +1122,14 @@ struct SpacePlayerView: View {
     @State private var avoidTargetW: Double = 246
     @State private var avoidTargetH: Double = 62
 
-    // 深色适配用系统动态色按当前外观取，不只靠环境值：
-    // 深色苹果黑底苹果白字，浅色反过来
+    private var dark: Bool { scheme == .dark }
     private var bg: Color {
-        Color(UIColor { $0.userInterfaceStyle == .dark
-            ? UIColor(red: 0.11, green: 0.11, blue: 0.12, alpha: 1)  // #1D1D1F
-            : UIColor(red: 0.96, green: 0.96, blue: 0.97, alpha: 1) }) // #F5F5F7
+        dark ? Color(red: 0.11, green: 0.11, blue: 0.12)      // #1D1D1F
+             : Color(red: 0.96, green: 0.96, blue: 0.97)      // #F5F5F7
     }
     private var ink: Color {
-        Color(UIColor { $0.userInterfaceStyle == .dark
-            ? UIColor(red: 0.96, green: 0.96, blue: 0.97, alpha: 1)
-            : UIColor(red: 0.11, green: 0.11, blue: 0.12, alpha: 1) })
+        dark ? Color(red: 0.96, green: 0.96, blue: 0.97)
+             : Color(red: 0.11, green: 0.11, blue: 0.12)
     }
     private var currentText: String {
         if let line = player.lyrics.last(where: { $0.time <= clock.time }),
