@@ -2231,6 +2231,8 @@ final class Player: ObservableObject {
     private var watchdogTask: Task<Void, Never>?
     private var loadingTask: Task<Void, Never>?
     private var retriedKeys: Set<String> = []
+    /// 摘耳机暂停的，戴上才自动恢复；自己按暂停的不恢复
+    private var pausedByHeadphone = false
     var onSongPlayed: ((Song) -> Void)?
     var cacheLimitBytes: () -> Int64 = { 2_000_000_000 }
     var shouldAutoDownload: () -> Bool = { true }
@@ -2238,6 +2240,37 @@ final class Player: ObservableObject {
 
     init() {
         setupRemoteCommands()
+        setupHeadphoneRoute()
+    }
+
+    /// 摘耳机暂停、戴上恢复：耳机/蓝牙断开时正在播就暂停并记下，
+    /// 耳机重新连上时只恢复这一次暂停，自己按的暂停不自动播。
+    private func setupHeadphoneRoute() {
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil, queue: .main) { [weak self] note in
+            guard let self,
+                  let raw = note.userInfo?[
+                    AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(
+                    rawValue: raw) else { return }
+            Task { @MainActor in
+                switch reason {
+                case .oldDeviceUnavailable:
+                    if self.isPlaying {
+                        self.pausedByHeadphone = true
+                        self.toggle()
+                    }
+                case .newDeviceAvailable:
+                    if self.pausedByHeadphone {
+                        self.pausedByHeadphone = false
+                        if !self.isPlaying { self.toggle() }
+                    }
+                default:
+                    break
+                }
+            }
+        }
     }
 
     func play(songs: [Song], startAt: Int) {

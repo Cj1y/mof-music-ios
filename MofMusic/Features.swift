@@ -3169,7 +3169,7 @@ final class SiriMediaHandler: NSObject,
 
     func resolveMediaItems(
         for intent: INPlayMediaIntent,
-        with completion: @escaping (
+        with completion: @escaping @Sendable (
             [INPlayMediaMediaItemResolutionResult]) -> Void) {
         if let items = intent.mediaItems, !items.isEmpty {
             completion(.successes(with: items))
@@ -3192,13 +3192,13 @@ final class SiriMediaHandler: NSObject,
     }
 
     func confirm(intent: INPlayMediaIntent,
-                 completion: @escaping (INPlayMediaIntentResponse) -> Void) {
+                 completion: @escaping @Sendable (INPlayMediaIntentResponse) -> Void) {
         completion(INPlayMediaIntentResponse(code: .ready,
                                              userActivity: nil))
     }
 
     func handle(intent: INPlayMediaIntent,
-                completion: @escaping (INPlayMediaIntentResponse) -> Void) {
+                completion: @escaping @Sendable (INPlayMediaIntentResponse) -> Void) {
         let items = intent.mediaItems
         let search = intent.mediaSearch
         let shuffle = intent.playShuffled
@@ -3237,7 +3237,7 @@ final class SiriMediaHandler: NSObject,
 
     func resolveMediaItems(
         for intent: INSearchForMediaIntent,
-        with completion: @escaping (
+        with completion: @escaping @Sendable (
             [INSearchForMediaMediaItemResolutionResult]) -> Void) {
         if let items = intent.mediaItems, !items.isEmpty {
             completion(.successes(with: items))
@@ -3252,7 +3252,7 @@ final class SiriMediaHandler: NSObject,
     }
 
     func handle(intent: INSearchForMediaIntent,
-                completion: @escaping (
+                completion: @escaping @Sendable (
                     INSearchForMediaIntentResponse) -> Void) {
         let query = queryText(intent.mediaSearch)
         Task {
@@ -3269,7 +3269,7 @@ final class SiriMediaHandler: NSObject,
 
     func resolveMediaItems(
         for intent: INAddMediaIntent,
-        with completion: @escaping (
+        with completion: @escaping @Sendable (
             [INAddMediaMediaItemResolutionResult]) -> Void) {
         if let items = intent.mediaItems, !items.isEmpty {
             completion(.successes(with: items))
@@ -3286,7 +3286,7 @@ final class SiriMediaHandler: NSObject,
 
 
     func handle(intent: INAddMediaIntent,
-                completion: @escaping (INAddMediaIntentResponse) -> Void) {
+                completion: @escaping @Sendable (INAddMediaIntentResponse) -> Void) {
         let items = intent.mediaItems
         let search = intent.mediaSearch
         let playlistName = intent.mediaDestination?.playlistName
@@ -3316,7 +3316,7 @@ final class SiriMediaHandler: NSObject,
 
     func resolveMediaItems(
         for intent: INUpdateMediaAffinityIntent,
-        with completion: @escaping (
+        with completion: @escaping @Sendable (
             [INUpdateMediaAffinityMediaItemResolutionResult]) -> Void) {
         if let items = intent.mediaItems, !items.isEmpty {
             completion(.successes(with: items))
@@ -3337,13 +3337,13 @@ final class SiriMediaHandler: NSObject,
 
     func resolveAffinityType(
         for intent: INUpdateMediaAffinityIntent,
-        with completion: @escaping (
+        with completion: @escaping @Sendable (
             INMediaAffinityTypeResolutionResult) -> Void) {
         completion(.success(with: intent.affinityType))
     }
 
     func handle(intent: INUpdateMediaAffinityIntent,
-                completion: @escaping (
+                completion: @escaping @Sendable (
                     INUpdateMediaAffinityIntentResponse) -> Void) {
         let items = intent.mediaItems
         let search = intent.mediaSearch
