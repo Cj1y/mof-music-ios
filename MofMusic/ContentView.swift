@@ -6236,6 +6236,7 @@ enum VoiceCommand {
             state.player.previous(force: true)
             return
         }
+#if false
         // 播放模式语音：随机 / 单曲 / 顺序
         let modeWords: [(PlayMode, [String])] = [
             (.shuffle, ["随机播放", "随机", "打开随机", "开启随机播放"]),
@@ -6247,6 +6248,7 @@ enum VoiceCommand {
             state.showToast(mode.rawValue)
             return
         }
+#endif
         // 应用内功能语音：页面、歌单、样式、收藏、进度都认
         if appCommand(cmd) { return }
         if cmd.contains("我喜欢") {
