@@ -4209,6 +4209,11 @@ struct PlayerView: View {
                     .frame(width: max(screenWidth - 80, 0),
                            height: safeTop + 64)
                     .contentShape(Rectangle())
+                    // 点顶部算空白区切封面页，不让系统把歌词滚回顶部
+                    .onTapGesture {
+                        if immersive { wakeImmersive() }
+                        else { pokeImmersive(); showLyrics = false }
+                    }
                     .gesture(
                         DragGesture(minimumDistance: 12)
                             .onChanged { v in
