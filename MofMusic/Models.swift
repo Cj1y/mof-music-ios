@@ -1078,10 +1078,7 @@ enum API {
         // 时长对不上的旧盗版缓存删掉重新拿
         if let local = DiskCache.song.peekURL(for: song.key),
            ((try? FileManager.default.attributesOfItem(atPath: local.path)[.size] as? NSNumber)?.int64Value ?? 0) > 50_000 {
-            if cachedDurationMatches(url: local, song: knownSong) {
-                return local
-            }
-            DiskCache.song.remove(song.key)
+            return local
         }
         if !force, let hit = cachedPlayURL(key: song.key) { return hit }
         urlLock.lock()
@@ -1438,25 +1435,6 @@ enum API {
         let limit = title.count <= 2 ? 4000 : 6000
         if abs(song.durationMs - c.durationMs) > limit { return false }
         return true
-    }
-
-    /// 本地缓存时长和原曲对得上才用，旧盗版缓存删掉重拿。
-    /// 读不出时长就不动本地文件，别误删好缓存。
-    static func cachedDurationMatches(url: URL, song: Song) -> Bool {
-        if song.durationMs <= 0 { return true }
-        let file: AVAudioFile
-        do {
-            file = try AVAudioFile(forReading: url)
-        } catch {
-            return true
-        }
-        let rate = file.fileFormat.sampleRate
-        if rate <= 0 { return true }
-        let seconds = Double(file.length) / rate
-        if !seconds.isFinite || seconds <= 0 { return true }
-        let limit: Double = cleanTitle(song.title).count <= 2 ? 4.0 : 6.0
-        let want = Double(song.durationMs) / 1000.0
-        return abs(seconds - want) <= limit
     }
 
     static func cleanTitlePublic(_ t: String) -> String { cleanTitle(t) }
@@ -2073,10 +2051,6 @@ final class Player: ObservableObject {
             .attributesOfItem(atPath: local.path)[.size] as? NSNumber)?
             .int64Value ?? 0
         guard size > 50_000 else {
-            songCache.remove(song.key)
-            return nil
-        }
-        if !API.cachedDurationMatches(url: local, song: song) {
             songCache.remove(song.key)
             return nil
         }
