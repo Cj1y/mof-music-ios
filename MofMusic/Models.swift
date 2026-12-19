@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import CoreMedia
 import MediaPlayer
 import UIKit
 import ImageIO
@@ -1245,10 +1246,17 @@ enum API {
     /// 只让时长最接近的那档一起竞速：正版差 0 秒时，
     /// 差几秒的另一版不许靠拿地址快抢先播。
     private static func raceHitURLs(_ hits: [Song], as song: Song) async -> URL? {
-        let best = hits.map { abs(song.durationMs - $0.durationMs) }.min() ?? 0
-        let top = Array(hits.filter {
-            abs(song.durationMs - $0.durationMs) <= best + 1000
-        }.prefix(3))
+        var best = Int.max
+        for hit in hits {
+            let diff = abs(song.durationMs - hit.durationMs)
+            if diff < best { best = diff }
+        }
+        if best == Int.max { best = 0 }
+        var top: [Song] = []
+        for hit in hits where abs(song.durationMs - hit.durationMs) <= best + 1000 {
+            top.append(hit)
+            if top.count >= 3 { break }
+        }
         guard !top.isEmpty else { return nil }
         return await withTaskGroup(of: URL?.self, returning: URL?.self) { group in
             for hit in top { group.addTask { await playURL(song: hit) } }
@@ -1412,8 +1420,9 @@ enum API {
         let title = cleanTitle(song.title)
         guard cleanTitle(c.title) == title else { return false }
         // 歌手整名对上才认：周杰伦♚ 这种名字里带原唱名的盗版不认
-        guard !Set(artistTokens(song.artist))
-            .intersection(artistTokens(c.artist)).isEmpty else { return false }
+        let mine = Set(artistTokens(song.artist))
+        let theirs = Set(artistTokens(c.artist))
+        guard !mine.intersection(theirs).isEmpty else { return false }
         guard versionMatches(c.title, song.title) else { return false }
         // 两边都得有时长、差得在限内才认。没时长不认兜底：
         // 酷我官方兜底路会把 DJ/翻唱版标题剥干净、歌手写原唱，
@@ -1429,9 +1438,8 @@ enum API {
     /// 读不出时长就不动本地文件，别误删好缓存。
     static func cachedDurationMatches(url: URL, song: Song) -> Bool {
         guard song.durationMs > 0 else { return true }
-        guard let file = try? AVAudioFile(forReading: url),
-              file.fileFormat.sampleRate > 0 else { return true }
-        let seconds = Double(file.length) / file.fileFormat.sampleRate
+        let asset = AVURLAsset(url: url)
+        let seconds = CMTimeGetSeconds(asset.duration)
         guard seconds.isFinite, seconds > 0 else { return true }
         let limit = cleanTitle(song.title).count <= 2 ? 4.0 : 6.0
         return abs(seconds - Double(song.durationMs) / 1000) <= limit
