@@ -1120,11 +1120,10 @@ enum API {
     }
 
     private static func racePlayURL(song: Song) async -> URL? {
-        let knownSong = await withKnownDuration(song)
         // kind: 0 酷我路 / 1 其他路 / 2 扣满 / 3 封顶
         await withTaskGroup(of: (Int, URL?).self, returning: URL?.self) { group in
-            group.addTask { (0, await kuwoLane(song: knownSong)) }
-            group.addTask { (1, await otherLane(song: knownSong)) }
+            group.addTask { (0, await kuwoLane(song: song)) }
+            group.addTask { (1, await otherLane(song: song)) }
             group.addTask {
                 try? await Task.sleep(nanoseconds: 8_000_000_000)
                 return (3, nil)
