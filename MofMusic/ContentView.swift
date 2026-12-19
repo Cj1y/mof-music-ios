@@ -2676,6 +2676,10 @@ struct PlayerView: View {
     @State private var morphP: Double = 0
     @State private var flySeq = 0
     @State private var flyClosing = false
+    // 经典打开中：整页钉在最终位置只淡入，不跟着 p 位移/缩放，
+    // 不然封面落稳了控件还在下面一截、最后再跳上来。
+    // 关闭/下滑跟手时关掉，整页照旧跟着走。极简本来就不位移。
+    @State private var flyOpening = false
     @State private var flyCloseDur: Double = 0.34
     @State private var flySettling = false
     // 飞的起落点照网页 beginCoverMorph 量一次冻住，整段飞
@@ -2716,6 +2720,7 @@ struct PlayerView: View {
         _pageOpacity = State(initialValue:
             reduce ? 1 : (special && minimalStyle ? 0 : 1))
         _flyVisible = State(initialValue: fly)
+        _flyOpening = State(initialValue: fly && !minimalStyle)
         _morphP = State(initialValue: fly ? 1 : 0)
         _dragDown = State(initialValue:
             reduce ? 0 : (special ? (minimalStyle ? 28 : bounds.height) : 0))
@@ -2788,15 +2793,16 @@ struct PlayerView: View {
     /// 淡出；极简整页不滑不缩，背景随 p 交叉淡化到列表。
     private var morphPageOffsetY: CGFloat {
         guard flyVisible, !bottomSlide else { return dragDown }
-        return minimal ? 0 : CGFloat(morphP) * max(screenHeight, 1) * 0.58
+        if minimal || flyOpening { return 0 }
+        return CGFloat(morphP) * max(screenHeight, 1) * 0.58
     }
     private var morphPageOpacity: Double {
         guard flyVisible, !bottomSlide else { return pageOpacity }
-        if minimal { return 1 - smoothstep(morphP) }
+        if minimal || flyOpening { return 1 - smoothstep(morphP) }
         return 1 - smoothstep((morphP - 0.5) / 0.5)
     }
     private var morphPageScale: CGFloat {
-        guard flyVisible, !bottomSlide, !minimal else { return 1 }
+        guard flyVisible, !bottomSlide, !minimal, !flyOpening else { return 1 }
         return 1 - 0.03 * CGFloat(morphP)
     }
 
@@ -2975,12 +2981,14 @@ struct PlayerView: View {
         let seq = flySeq
         guard !reduceMotion else {
             flyVisible = false
+            flyOpening = false
             morphP = 0
             pageOpacity = 1
             dragDown = 0
             return
         }
         if special {
+            flyOpening = false
             flyVisible = false
             morphP = 0
             if minimal {
@@ -3008,6 +3016,7 @@ struct PlayerView: View {
             return
         }
         flyClosing = false
+        flyOpening = !minimal
         flySettling = false
         // 起落点量一次冻住，整段飞不再重读（照网页）
         captureFlyFrames()
@@ -3030,12 +3039,14 @@ struct PlayerView: View {
         let seq = flySeq
         if reduceMotion {
             flyVisible = false
+            flyOpening = false
             morphP = 0
             pageOpacity = 1
             dragDown = 0
             return
         }
         if bottomSlide {
+            flyOpening = false
             flyVisible = false
             morphP = 0
             DispatchQueue.main.async {
@@ -3071,6 +3082,7 @@ struct PlayerView: View {
             guard seq == flySeq, !flyClosing else { return }
             // 落稳同一帧撤克隆层、真封面露出来，位置一模一样
             flyVisible = false
+            flyOpening = false
             morphP = 0
             pageOpacity = 1
             dragDown = 0
@@ -3085,6 +3097,7 @@ struct PlayerView: View {
         guard !closing else { return }
         cancelCoverTapPending()
         closing = true
+        flyOpening = false
         immersiveTask?.cancel()
         immersiveTask = nil
         flySeq += 1
@@ -3177,6 +3190,7 @@ struct PlayerView: View {
         }
         flySeq += 1
         flyClosing = false
+        flyOpening = false
         flySettling = false
         captureFlyFramesIfNeeded()
         if !state.miniCoverHiddenForFly {
@@ -3467,6 +3481,17 @@ struct PlayerView: View {
             bottom: max(geo.safeAreaInsets.bottom, win.bottom),
             trailing: max(geo.safeAreaInsets.trailing, win.right))
     }
+    /// 排版安全区开页那一刻冻住（init 读的窗口值），打开动画
+    /// 途中不再跟系统呈现变：呈现时 geo/窗口安全区会变一截，
+    /// 照它排版封面和控件就位移一下、看着抖。经典极简横竖
+    /// 都用这套冻住的数，转屏时才更新（onChange landscape）。
+    private func layoutSafeInsets(_ geo: GeometryProxy) -> EdgeInsets {
+        if safeTop == 0, safeBottom == 0, safeLeft == 0, safeRight == 0 {
+            return safeInsets(geo)
+        }
+        return EdgeInsets(top: safeTop, leading: safeLeft,
+                          bottom: safeBottom, trailing: safeRight)
+    }
 
     var body: some View {
         // 克隆封面和整页同层并排，不挂整页 overlay：overlay 挂在
@@ -3617,7 +3642,7 @@ struct PlayerView: View {
                             // 区真高：顶距(安全区+10)+顶行44+控件134
                             // +底距48 全扣掉，和 coverFrame 同一套数
                             let areaH = max(geo.size.height
-                                            - safeInsets(geo).top - 236, 1)
+                                            - layoutSafeInsets(geo).top - 236, 1)
                             let coverCenterY = immersive
                                 ? 14 + immSide / 2
                                 : (areaH - 64) / 2
@@ -3794,12 +3819,12 @@ struct PlayerView: View {
                                    value: immersive)
                     }
                 }
-                .padding(.top, safeInsets(geo).top + 10)
+                .padding(.top, layoutSafeInsets(geo).top + 10)
                 // 经典歌名/进度/按钮整体上移照网页：离屏底留足，
                 // 安全区报 0 时也不贴小白条（之前太靠下）
                 .padding(.bottom, minimal
-                         ? 2 + max(geo.safeAreaInsets.bottom, 18)
-                         : 28 + max(geo.safeAreaInsets.bottom, 20))
+                         ? 2 + max(layoutSafeInsets(geo).bottom, 18)
+                         : 28 + max(layoutSafeInsets(geo).bottom, 20))
                 .frame(width: geo.size.width, height: geo.size.height)
                 }
             }
@@ -3807,19 +3832,15 @@ struct PlayerView: View {
                 landscapeNow = landscape
                 screenHeight = geo.size.height
                 screenWidth = geo.size.width
-                safeTop = safeInsets(geo).top
-                safeBottom = safeInsets(geo).bottom
-                safeLeft = safeInsets(geo).leading
-                safeRight = safeInsets(geo).trailing
-                // init 时按窗口尺寸/安全区定的落点，开飞前
-                // 按真屏 geo 再定一次：横屏窗口尺寸或左右
-                // 安全区和真排版差一点，落点就偏一截。这时
-                // 克隆封面还在控件位（morphP=1），只换终点，
-                // 第一帧位置不动、不闪调。
-                if flyVisible, !flyClosing, morphP >= 0.999 {
-                    frozenBigFrame = livePlayerCoverFrame
-                    frozenLandscape = landscape
-                }
+                // 安全区只补 init 没读到的边，不整套覆盖：
+                // 覆盖会让封面/控件打开途中位移一下、看着抖。
+                // 落点也不再重冻，init 的终点和冻住的排版
+                // 安全区同一套数，一步到位。
+                let liveSafe = safeInsets(geo)
+                if safeTop == 0 { safeTop = liveSafe.top }
+                if safeBottom == 0 { safeBottom = liveSafe.bottom }
+                if safeLeft == 0 { safeLeft = liveSafe.leading }
+                if safeRight == 0 { safeRight = liveSafe.trailing }
                 if openPrepared {
                     openPrepared = false
                     startPreparedOpen(landscape: landscape,
@@ -3870,6 +3891,7 @@ struct PlayerView: View {
                 flySeq += 1
                 flyVisible = false
                 flyClosing = false
+                flyOpening = false
                 flySettling = false
                 closing = false
                 morphP = 0
@@ -3898,6 +3920,7 @@ struct PlayerView: View {
             closing = false
             flyVisible = false
             flyClosing = false
+            flyOpening = false
             morphP = 0
             pageOpacity = 0
             frozenMiniFrame = nil
@@ -4045,8 +4068,8 @@ struct PlayerView: View {
     /// 和每行淡出都原地不动，下方多露几行（照网页按屏幕算）。
     private func lyricAnchorOffset(_ geo: GeometryProxy,
                                    landscape: Bool) -> CGFloat {
-        let top = landscape ? 6 + safeInsets(geo).top
-            : safeInsets(geo).top + 54
+        let top = landscape ? 6 + layoutSafeInsets(geo).top
+            : layoutSafeInsets(geo).top + 54
         return max(geo.size.height * 0.46 - top, 0)
     }
 
@@ -4057,22 +4080,22 @@ struct PlayerView: View {
         let top: CGFloat
         let reserved: CGFloat
         if landscape {
-            top = 6 + safeInsets(geo).top
+            top = 6 + layoutSafeInsets(geo).top
             // 歌词区底：经典歌名行 38 + 行距 6 + 进度 46；
             // 极简歌名行 38 + 行距 6 + 进度 40 + 底距
             // 2 + max(底部安全区, 18)（照网页 padding-bottom）。
             // 经典歌词平时往下延 44、沉浸延 78，锚点仍按屏高 46% 算。
             reserved = minimal
-                ? 38 + 6 + 40 + 2 + max(geo.safeAreaInsets.bottom, 18)
+                ? 38 + 6 + 40 + 2 + max(layoutSafeInsets(geo).bottom, 18)
                 : (immersive ? 12 : 46)
         } else {
-            top = safeInsets(geo).top + 54
+            top = layoutSafeInsets(geo).top + 54
             reserved = minimal ? 84 : (immersive ? 32 : 134 + 14)
         }
         // 横屏极简的 reserved 已含底部安全区，不再重复减，
         // 不然歌词区高度算矮、当前句锚点往下偏。
         let viewH = max(h - top - reserved
-                        - (landscape && minimal ? 0 : geo.safeAreaInsets.bottom), 1)
+                        - (landscape && minimal ? 0 : layoutSafeInsets(geo).bottom), 1)
         let y = (h * 0.46 - top) / viewH
         return min(max(y, 0.1), 0.9)
     }
@@ -4144,7 +4167,7 @@ struct PlayerView: View {
         let h = geo.size.height
         // 整页 ignoresSafeArea，geo 报的安全区是 0，必须读窗口
         // 真安全区，不然左右留边算少、右列往屏外偏。
-        let safe = safeInsets(geo)
+        let safe = layoutSafeInsets(geo)
         let insetL = max(56, 22 + safe.leading)
         let insetR = max(56, 22 + safe.trailing)
         let bottomPad = 2 + max(safe.bottom, 18)
@@ -4256,7 +4279,7 @@ struct PlayerView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("歌词翻译")
-                .offset(x: w - 16 - 56, y: 10 + safeInsets(geo).top)
+                .offset(x: w - 16 - 56, y: 10 + layoutSafeInsets(geo).top)
                 .opacity(immersive ? 0 : 1)
                 .allowsHitTesting(!immersive)
             }
@@ -4290,7 +4313,7 @@ struct PlayerView: View {
         // 左右恒 56，有灵动岛时左右各少留一截，封面列、歌词列、
         // 歌名整列往外偏进岛和圆角里，和“译”的真安全区位置
         // 对不上。改读窗口真安全区，和极简横屏同一套。
-        let safe = safeInsets(geo)
+        let safe = layoutSafeInsets(geo)
         let insetL = max(56, 22 + safe.leading)
         let insetR = max(56, 22 + safe.trailing)
         // 极简横屏底距照网页：2 + max(底部安全区, 18)。
@@ -4453,9 +4476,9 @@ struct PlayerView: View {
                 // 离屏右 18+右侧安全区（让开状态栏电量，以前只留
                 // 42，字压到电量上）；极简盒 56、离屏右 16，
                 // 和右下播放键同列
-                .padding(.top, 10 + safeInsets(geo).top)
+                .padding(.top, 10 + layoutSafeInsets(geo).top)
                 .padding(.trailing, minimal ? 16
-                         : 18 + max(safeInsets(geo).trailing, 40))
+                         : 18 + max(layoutSafeInsets(geo).trailing, 40))
                 .opacity(immersive ? 0 : 1)
                 .allowsHitTesting(!immersive)
             }
