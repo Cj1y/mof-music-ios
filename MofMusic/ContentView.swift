@@ -3147,12 +3147,18 @@ struct PlayerView: View {
                        alignment: .topLeading)
                 .allowsHitTesting(false)
                 .onAppear {
-                    // 第一帧已摆稳（打开在迷你位、关闭在大图位）
-                    // 才开飞，打开不闪、落点对准
-                    if flyClosing {
-                        startCloseFly(seq: flySeq)
-                    } else if morphP >= 0.999 {
-                        startOpenFly(seq: flySeq)
+                    // 先让首帧真画出来（打开在控件位、关闭在
+                    // 播放页封面位），下一拍才开飞。onAppear 同拍
+                    // 开动画，首帧会被动画吞掉，看着没一步定位、
+                    // 直接从半路飞，落稳还要跳一下。
+                    let seq = flySeq
+                    DispatchQueue.main.async {
+                        guard seq == flySeq, flyVisible else { return }
+                        if flyClosing {
+                            startCloseFly(seq: seq)
+                        } else if morphP >= 0.999 {
+                            startOpenFly(seq: seq)
+                        }
                     }
                 }
         }
@@ -3354,6 +3360,11 @@ struct PlayerView: View {
     }
 
     var body: some View {
+        // 克隆封面和整页同层并排，不挂整页 overlay：overlay 挂在
+        // 整页位移/缩放后面，克隆坐标会被整页 offset/scale 再带
+        // 一遍，首帧不在控件位、落点还要二次调整。整页自己动，
+        // 克隆层钉整屏左上按屏幕坐标一步到播放页封面位。
+        ZStack(alignment: .topLeading) {
         GeometryReader { geo in
             let landscape = geo.size.width > geo.size.height
             ZStack {
@@ -3776,7 +3787,9 @@ struct PlayerView: View {
         .scaleEffect(morphPageScale, anchor: .bottom)
         .offset(y: morphPageOffsetY)
         .opacity(morphPageOpacity)
-        .overlay(alignment: .topLeading) { flyingCover }
+        flyingCover
+        }
+        .ignoresSafeArea()
         .overlay { favPopOverlay }
         .gesture(
             DragGesture(minimumDistance: 24)
