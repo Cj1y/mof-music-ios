@@ -200,8 +200,7 @@ final class PlayMediaIntentHandler: NSObject, INPlayMediaIntentHandling {
     ) {
         let name = intent.mediaSearch?.mediaName ?? "我喜欢的音乐"
         let item = INMediaItem(
-            identifier: name, title: name, type: .song,
-            artist: intent.mediaSearch?.artistName, artwork: nil)
+            identifier: name, title: name, type: .song, artwork: nil)
         completion([.success(with: item)])
     }
 
