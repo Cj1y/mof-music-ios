@@ -410,6 +410,9 @@ struct ContentView: View {
     @ObservedObject private var state = AppState.shared
     @State private var showPlayer = false
     @State private var tab = 0
+    // 每次打开换一个播放页身份，封面第一帧就按这次的屏幕/
+    // 样式/迷你位置定好，不等出现后再调位置闪一下。
+    @State private var playerPresentationID = 0
     /// 播放页打开/关闭动画全在播放页自己里面管，系统呈现不带动画。
     /// 所有入口都走这个 binding，免得哪条路漏了又带系统动画。
     private var playerBinding: Binding<Bool> {
@@ -418,6 +421,28 @@ struct ContentView: View {
     private func setPlayerVisible(_ visible: Bool) {
         // 先停迷你位置测量再呈现：呈现动画里迷你栏被系统
         // 盖住/移走，量到的框会漂会变形，不能覆盖真位置
+        if visible, !showPlayer {
+            playerPresentationID += 1
+            // 打开那一帧起控件上就没自己的封面：播放页封面
+            // 缩小正好放在那个位置，再从那里放大到播放页。
+            // 没封面、横屏空间/蒙太奇不飞封面，控件封面留着。
+            let bounds = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .flatMap { $0.windows }
+                .first { $0.isKeyWindow }?.bounds ?? UIScreen.main.bounds
+            let landscape = bounds.width > bounds.height
+            let hasCover = !(state.player.current?.cover
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .isEmpty ?? true)
+            let special = !hasCover || (landscape
+                && (state.landStyle == "空间" || state.landStyle == "蒙太奇"))
+            state.miniCoverHiddenForFly = !special
+                && !UIAccessibility.isReduceMotionEnabled
+        } else if !visible {
+            // 收回落稳才走到这里：克隆封面正好在控件位置，
+            // 同一帧撤播放页、露控件自己的封面，不跳不闪。
+            state.miniCoverHiddenForFly = false
+        }
         state.playerPresented = visible
         var t = Transaction()
         t.disablesAnimations = true
@@ -503,6 +528,7 @@ struct ContentView: View {
             .environmentObject(state.player.clock)
             .statusBarHidden(state.forceFullscreen)
             .overlay(alignment: .top) { toastView }
+            .id(playerPresentationID)
         if #available(iOS 16.4, *) {
             player.presentationBackground(.clear)
         } else {
@@ -604,6 +630,10 @@ struct MiniPlayer: View {
         if let song = player.current {
             HStack(spacing: 8) {
                 CoverImage(url: song.cover, size: 32)
+                    // 飞的时候控件上不留自己的封面，只留播放页
+                    // 封面缩小放过来的那一张；位置照样占着量。
+                    .opacity(state.miniCoverHiddenForFly ? 0 : 1)
+                    .transaction { $0.animation = nil }
                     // 量迷你封面真位置给播放页飞入/回落用
                     .background {
                         GeometryReader { g in
@@ -2614,6 +2644,50 @@ struct PlayerView: View {
     @State private var frozenMiniFrame: CGRect? = nil
     @State private var frozenBigFrame: CGRect? = nil
     @State private var frozenLandscape: Bool? = nil
+    // 第一帧已在 init 里一步定位好（克隆封面正好缩在控件
+    // 位置、真封面藏起），onAppear 只开飞，不再调位置。
+    @State private var openPrepared = false
+    init(onDismiss: @escaping () -> Void = {}) {
+        self.onDismiss = onDismiss
+        let shared = AppState.shared
+        let window = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .first { $0.isKeyWindow }
+        let bounds = window?.bounds ?? UIScreen.main.bounds
+        let safe = window?.safeAreaInsets ?? .zero
+        let landscape = bounds.width > bounds.height
+        let minimalStyle = shared.playerStyle == "极简"
+        let hasCoverNow = !(shared.player.current?.cover
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty ?? true)
+        let special = !hasCoverNow || (landscape
+            && (shared.landStyle == "空间" || shared.landStyle == "蒙太奇"))
+        let reduce = UIAccessibility.isReduceMotionEnabled
+        let fly = !special && !reduce
+        _landscapeNow = State(initialValue: landscape)
+        _screenHeight = State(initialValue: bounds.height)
+        _screenWidth = State(initialValue: bounds.width)
+        _safeTop = State(initialValue: safe.top)
+        _safeBottom = State(initialValue: safe.bottom)
+        _pageOpacity = State(initialValue:
+            reduce ? 1 : (special && minimalStyle ? 0 : 1))
+        _flyVisible = State(initialValue: fly)
+        _morphP = State(initialValue: fly ? 1 : 0)
+        _dragDown = State(initialValue:
+            reduce ? 0 : (special ? (minimalStyle ? 28 : bounds.height) : 0))
+        _frozenMiniFrame = State(initialValue: fly
+            ? Self.miniFrame(shared.miniCoverFrame,
+                             width: bounds.width, height: bounds.height)
+            : nil)
+        _frozenBigFrame = State(initialValue: fly
+            ? Self.coverFrame(width: bounds.width, height: bounds.height,
+                              safe: safe, landscape: landscape,
+                              minimal: minimalStyle, immersive: false)
+            : nil)
+        _frozenLandscape = State(initialValue: fly ? landscape : nil)
+        _openPrepared = State(initialValue: true)
+    }
     private func captureFlyFrames() {
         frozenMiniFrame = liveMiniCoverFrame
         frozenBigFrame = livePlayerCoverFrame
@@ -2700,10 +2774,14 @@ struct PlayerView: View {
     }
 
     /// 播放页封面位（飞入终点/回落起点），按真布局算死，
-    /// 和真封面一像素不差，落稳换手才不跳。
-    private var livePlayerCoverFrame: CGRect {
-        let w = max(screenWidth, 1), h = max(screenHeight, 1)
-        if landscapeNow {
+    /// 和真封面一像素不差，落稳换手才不跳。打开前 init
+    /// 就用这套数一步定位，第一帧不再闪调。
+    private static func coverFrame(width: CGFloat, height: CGFloat,
+                                   safe: UIEdgeInsets, landscape: Bool,
+                                   minimal: Bool,
+                                   immersive: Bool) -> CGRect {
+        let w = max(width, 1), h = max(height, 1)
+        if landscape {
             if minimal {
                 return CGRect(x: 0, y: 0, width: h, height: h)
             }
@@ -2713,9 +2791,8 @@ struct PlayerView: View {
             // 歌词列往灵动岛/圆角里偏，落点也跟着偏。
             // 封面中心在左列正中、上下正中（行高 h-58-顶安全区、
             // 顶 6+顶安全区、封面下移 23-顶安全区/2，中心 h/2）
-            let win = windowSafeInsets
-            let insetL = max(56, 22 + win.left)
-            let insetR = max(56, 22 + win.right)
+            let insetL = max(56, 22 + safe.left)
+            let insetR = max(56, 22 + safe.right)
             let leftW = max((w - insetL - insetR - 22) * 0.46, 0)
             let side = min(300, w * 0.44, max(h - 132, 120))
             return CGRect(x: insetL + leftW / 2 - side / 2,
@@ -2740,18 +2817,23 @@ struct PlayerView: View {
         let areaH = max(h - 216, 1)
         let centerY = immersive ? 14 + immSide / 2 : (areaH - 64) / 2
         return CGRect(x: w / 2 - side / 2,
-                      y: safeTop + 10 + 44 + centerY - side / 2,
+                      y: safe.top + 10 + 44 + centerY - side / 2,
                       width: side, height: side)
+    }
+    private var livePlayerCoverFrame: CGRect {
+        Self.coverFrame(width: screenWidth, height: screenHeight,
+                        safe: windowSafeInsets, landscape: landscapeNow,
+                        minimal: minimal, immersive: immersive)
     }
     /// 迷你封面位：量到的真位置（全局坐标，整屏左上原点）；
     /// 没量到才按胶囊位置估。迷你封面本身是正方形，量到的框
     /// 宽高不等就是系统动画挤的，强制收成正方形（中心不动），
     /// 不然飞的封面横竖缩放不一样、直接变形。
-    private var liveMiniCoverFrame: CGRect {
-        let f = state.miniCoverFrame
+    private static func miniFrame(_ f: CGRect, width: CGFloat,
+                                  height: CGFloat) -> CGRect {
         if f.width > 0, f.height > 0, f.minX >= -1, f.minY > 0,
-           screenHeight <= 0 || f.maxY <= screenHeight + 1,
-           screenWidth <= 0 || f.maxX <= screenWidth + 1 {
+           height <= 0 || f.maxY <= height + 1,
+           width <= 0 || f.maxX <= width + 1 {
             let side = min(max(f.width, f.height), 48)
             if side >= 16 {
                 return CGRect(x: f.midX - side / 2,
@@ -2759,8 +2841,12 @@ struct PlayerView: View {
                               width: side, height: side)
             }
         }
-        return CGRect(x: 28, y: max(screenHeight - 134, 0),
+        return CGRect(x: 28, y: max(height - 134, 0),
                       width: 32, height: 32)
+    }
+    private var liveMiniCoverFrame: CGRect {
+        Self.miniFrame(state.miniCoverFrame,
+                       width: screenWidth, height: screenHeight)
     }
     /// 飞的动画曲线照网页 animateCoverMorph：
     /// cubic-bezier(.22,1,.36,1)，快起步长尾落稳，不弹不顿。
@@ -2827,12 +2913,51 @@ struct PlayerView: View {
             startOpenFly(seq: seq)
         }
     }
+    /// 第一帧已在 init 一步定位好：飞封面的克隆层正好缩在
+    /// 控件位置（控件自己的封面已藏），这里只开飞；不飞的
+    /// 整页已摆在屏下/淡入位，这里只滑入。不再调位置。
+    private func startPreparedOpen(landscape: Bool, height: CGFloat) {
+        let seq = flySeq
+        if reduceMotion {
+            flyVisible = false
+            morphP = 0
+            pageOpacity = 1
+            dragDown = 0
+            return
+        }
+        if bottomSlide {
+            flyVisible = false
+            morphP = 0
+            DispatchQueue.main.async {
+                guard seq == flySeq else { return }
+                if minimal {
+                    withAnimation(.timingCurve(0.32, 0.72, 0.24, 1,
+                                               duration: 0.46)) {
+                        pageOpacity = 1
+                        dragDown = 0
+                    }
+                } else {
+                    withAnimation(.timingCurve(0.32, 0.72, 0.24, 1,
+                                               duration: 0.44)) {
+                        dragDown = 0
+                    }
+                }
+            }
+            return
+        }
+        // 克隆层 onAppear 开飞；这里只兜底，位置不动
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            guard seq == flySeq, flyVisible, !flyClosing,
+                  morphP >= 0.999 else { return }
+            startOpenFly(seq: seq)
+        }
+    }
     private func startOpenFly(seq: Int) {
         guard seq == flySeq, flyVisible, !flyClosing else { return }
         withAnimation(morphAnimation(0.58)) {
             morphP = 0
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.58) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.60) {
             guard seq == flySeq, !flyClosing else { return }
             // 落稳同一帧撤克隆层、真封面露出来，位置一模一样
             flyVisible = false
@@ -2856,6 +2981,7 @@ struct PlayerView: View {
         let seq = flySeq
         if reduceMotion {
             flyVisible = false
+            state.miniCoverHiddenForFly = false
             withAnimation(.easeOut(duration: 0.18)) { pageOpacity = 0 }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.19) {
                 onDismiss()
@@ -2864,6 +2990,9 @@ struct PlayerView: View {
         }
         if bottomSlide {
             flyVisible = false
+            // 整页滑出会露出控件，控件封面先露出来，
+            // 不等滑完才突然出现
+            state.miniCoverHiddenForFly = false
             let h = max(screenHeight, 1)
             let remain = max(0, h - dragDown)
             let dur = min(0.52, max(0.24, Double(remain) / 1050))
@@ -2890,6 +3019,11 @@ struct PlayerView: View {
         // 下滑跟手时 morphP 已经走了一截，从那儿接着飞；
         // 没拖直接关时 morphP=0，从大图起飞
         captureFlyFramesIfNeeded()
+        // 收回缩小到控件：控件上不留自己的封面，
+        // 只留这张缩小放过去，落稳再换手
+        if !state.miniCoverHiddenForFly {
+            state.miniCoverHiddenForFly = true
+        }
         if !flyVisible { morphP = 0 }
         let remainPx = (1 - morphP) * Double(morphTravel)
         flyCloseDur = min(0.54, max(0.26, remainPx / 1150))
@@ -2917,9 +3051,10 @@ struct PlayerView: View {
         withAnimation(morphAnimation(flyCloseDur)) {
             morphP = 1
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + flyCloseDur) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + flyCloseDur + 0.02) {
             guard seq == flySeq else { return }
-            // 落稳同一帧克隆层随页撤掉，位置一模一样
+            // 落稳同一帧克隆层随页撤掉、控件封面露出来，
+            // 正好在控件那个位置换手，不跳不闪
             onDismiss()
         }
     }
@@ -2934,6 +3069,9 @@ struct PlayerView: View {
         flyClosing = false
         flySettling = false
         captureFlyFramesIfNeeded()
+        if !state.miniCoverHiddenForFly {
+            state.miniCoverHiddenForFly = true
+        }
         dragDown = 0
         pageOpacity = 1
         morphP = morphClamp(Double(max(dy, 0) / morphTravel))
@@ -2961,7 +3099,7 @@ struct PlayerView: View {
             morphP = 0
             coverDragX = 0
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + dur) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + dur + 0.02) {
             guard seq == flySeq, !flyClosing else { return }
             flyVisible = false
             flySettling = false
@@ -2996,12 +3134,8 @@ struct PlayerView: View {
                        cornerRadius: radius, onDark: true)
                 .frame(width: big.width, height: big.height)
                 .mask { morphMask(p: p) }
-                .shadow(color: minimal ? .clear
-                        : .black.opacity(Double(0.20 * (1 - p) + 0.03)),
-                        radius: minimal ? 0
-                            : (34 * (1 - p) + 6) / max(sx, 0.01),
-                        y: minimal ? 0
-                            : (14 * (1 - p) + 2) / max(sx, 0.01))
+                // 不带阴影：播放页真封面、控件封面都没阴影，
+                // 克隆层带了落稳换手就会闪一下
                 .scaleEffect(sx, anchor: .topLeading)
                 .offset(x: x, y: y)
                 // 极简歌词页下滑：克隆封面边缩边淡入（照网页）
@@ -3558,7 +3692,14 @@ struct PlayerView: View {
                 screenWidth = geo.size.width
                 safeTop = safeInsets(geo).top
                 safeBottom = safeInsets(geo).bottom
-                openAnimation(landscape: landscape, height: geo.size.height)
+                if openPrepared {
+                    openPrepared = false
+                    startPreparedOpen(landscape: landscape,
+                                      height: geo.size.height)
+                } else {
+                    openAnimation(landscape: landscape,
+                                  height: geo.size.height)
+                }
             }
             .onChange(of: geo.size.height) { screenHeight = $0 }
             .onChange(of: geo.size.width) { screenWidth = $0 }
@@ -3613,6 +3754,9 @@ struct PlayerView: View {
             frozenMiniFrame = nil
             frozenBigFrame = nil
             frozenLandscape = nil
+            if !state.playerPresented {
+                state.miniCoverHiddenForFly = false
+            }
         }
         .onChange(of: showQueue) { open in
             // 播放列表开着不进沉浸；关掉重新计时

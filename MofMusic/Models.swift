@@ -2327,6 +2327,10 @@ final class AppState: ObservableObject {
     // 上面那个真位置，不然封面飞的目标一边飞一边变、还变形，
     // 整页落错位盖在主页上看着重叠。关页后才恢复量。
     var playerPresented = false
+    // 打开/收回封面飞的时候，迷你控件自己的封面藏起来，
+    // 控件上只留播放页封面缩小放过去的那一张，不叠两张。
+    // 落稳撤播放页的同一帧再露出来，位置一模一样换手。
+    @Published var miniCoverHiddenForFly = false
 
     init() {
         load()
