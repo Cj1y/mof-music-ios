@@ -806,9 +806,6 @@ struct MiniPlayer: View {
     /// 在系统槽位里时玻璃底是系统给的，自己不再垫一层；
     /// 兜底悬浮时才用 glassCapsule。
     var inAccessory: Bool = false
-    /// 左右滑切歌时信息跟手拖的距离；封面不拖，原位刷新
-    @State private var infoDragX: CGFloat = 0
-    @State private var swipeDirection: CGFloat = -1
     /// 量迷你封面真位置。播放页开着也要量：竖屏打开再转
     /// 横屏，底下迷你栏已经横屏排好，不量的话收回时还拿
     /// 竖屏旧位置（或估的位置）落，横屏落点就不准。
@@ -844,21 +841,9 @@ struct MiniPlayer: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(song.title).font(.system(size: 15, weight: .medium))
                         .foregroundStyle(G.ink).lineLimit(1)
-                        .minimumScaleFactor(0.62)
-                        .allowsTightening(true)
                     Text(song.artist).font(.system(size: 13))
                         .foregroundStyle(G.inkSoft).lineLimit(1)
-                        .minimumScaleFactor(0.65)
-                        .allowsTightening(true)
                 }
-                .id(song.key)
-                .offset(x: infoDragX)
-                .opacity(1 - min(abs(infoDragX) / 220, 0.45))
-                .transition(.asymmetric(
-                    insertion: .move(edge: swipeDirection < 0
-                        ? .trailing : .leading).combined(with: .opacity),
-                    removal: .move(edge: swipeDirection < 0
-                        ? .leading : .trailing).combined(with: .opacity)))
                 Spacer()
                 Button { player.toggle() } label: {
                     PlayPauseIcon(isPlaying: player.isPlaying, size: 20)
@@ -878,42 +863,6 @@ struct MiniPlayer: View {
             .modifier(MiniGlassBackground(enabled: !inAccessory))
             .contentShape(Capsule())
             .onTapGesture { showPlayer = true }
-            // 左右滑播放控件切歌：左滑下一首、右滑上一首，
-            // 信息跟手拖，封面留在原位只换图
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 16)
-                    .onChanged { value in
-                        guard abs(value.translation.width)
-                                > abs(value.translation.height) else {
-                            return
-                        }
-                        infoDragX = max(-90, min(90,
-                            value.translation.width * 0.55))
-                    }
-                    .onEnded { value in
-                        let dx = value.translation.width
-                        if dx < -56, abs(dx) > abs(value.translation.height) {
-                            swipeDirection = -1
-                            withAnimation(.spring(
-                                response: 0.32, dampingFraction: 0.86)) {
-                                infoDragX = 0
-                                player.next()
-                            }
-                        } else if dx > 56,
-                                  abs(dx) > abs(value.translation.height) {
-                            swipeDirection = 1
-                            withAnimation(.spring(
-                                response: 0.32, dampingFraction: 0.86)) {
-                                infoDragX = 0
-                                player.previous(force: true)
-                            }
-                        } else {
-                            withAnimation(.spring(
-                                response: 0.32, dampingFraction: 0.86)) {
-                                infoDragX = 0
-                            }
-                        }
-                    })
         } else {
             // 没歌不摆播放控件；语音入口在右下角搜索长按
             EmptyView()
@@ -3174,12 +3123,8 @@ private struct FlyingCoverModifier: AnimatableModifier {
         let miniRadius = mini.width * 0.16
         let radius = (bigRadius + (miniRadius - bigRadius) * pp)
             / max(sx, 0.01)
-        // 动态模糊：飞得最快时最糊，起落两头清晰，
-        // 打开回落都一样；模糊量按屏幕像素算，不随缩放变
-        let blur = sin(Double(pp) * .pi) * 13 / max(Double(sx), 0.08)
         return content
             .frame(width: big.width, height: big.height)
-            .blur(radius: min(blur, 70))
             .clipShape(RoundedRectangle(cornerRadius: radius,
                                         style: .continuous))
             .modifier(FlyingCoverMaskModifier(
@@ -6052,7 +5997,6 @@ enum VoiceCommand {
     /// 三个歌手，再按出现次数排歌单歌手，最后按最近顺序补歌名。
     nonisolated static func hints(songs: [Song]) -> [String] {
         var hints = ["播放", "播放我喜欢的音乐", "下一首", "上一首", "暂停",
-                     "随机播放", "单曲循环", "顺序播放",
                      "Asen", "播放Asen的歌", "GALI", "播放GALI的歌",
                      "SASIOVERLXRD", "播放SASIOVERLXRD的歌"]
         var seen = Set(hints.map { API.normalizeName($0) })
@@ -6074,13 +6018,6 @@ enum VoiceCommand {
 
     nonisolated static func corrected(_ text: String,
                                       songs: [Song] = []) -> String {
-        // 指令词原样过，不拿歌单词表纠正，下一曲切歌不搜歌
-        let plain = text.trimmingCharacters(in: .whitespaces)
-        if ["下一首", "下一曲", "切歌", "换一首", "上一首", "上一曲",
-            "暂停", "继续播放", "随机播放", "单曲循环", "顺序播放",
-            "打开搜索", "打开主页", "打开歌单", "打开我的"].contains(plain) {
-            return plain
-        }
         var out = text
         for (pattern, name) in [
             ("(?<![A-Za-z])size\\s*overall(?![A-Za-z])", "SASIOVERLXRD"),
@@ -6151,9 +6088,7 @@ enum VoiceCommand {
                 return prefix + artist + (bestMatch(tail, in: titles) ?? tail)
             }
         }
-        // 单说一个词优先认歌名，歌名对不上再认歌手
-        let fixed = bestMatch(rest, in: titles)
-            ?? bestMatch(rest, in: artists) ?? rest
+        let fixed = bestMatch(rest, in: artists + titles) ?? rest
         return prefix + fixed
     }
 
@@ -6227,28 +6162,14 @@ enum VoiceCommand {
             if state.player.isPlaying { state.player.toggle() }
             return
         }
-        if ["下一首", "下一曲", "切歌", "换一首", "切下一首",
-            "下一首歌"].contains(cmd) {
+        if cmd == "下一首" || cmd == "切歌" || cmd == "换一首" {
             state.player.next()
             return
         }
-        if ["上一首", "上一曲", "切上一首"].contains(cmd) {
+        if cmd == "上一首" {
             state.player.previous(force: true)
             return
         }
-        // 播放模式语音：随机 / 单曲 / 顺序
-        let modeWords: [(PlayMode, [String])] = [
-            (.shuffle, ["随机播放", "随机", "打开随机", "开启随机播放"]),
-            (.single, ["单曲循环", "单曲", "循环这首", "重复这首"]),
-            (.sequence, ["顺序播放", "顺序", "列表循环", "全部循环"]),
-        ]
-        for (mode, words) in modeWords where words.contains(cmd) {
-            state.player.setMode(mode)
-            state.showToast(mode.rawValue)
-            return
-        }
-        // 应用内功能语音：页面、歌单、样式、收藏、进度都认
-        if appCommand(cmd) { return }
         if cmd.contains("我喜欢") {
             playLiked()
             return
@@ -6286,138 +6207,6 @@ enum VoiceCommand {
         searchAndPlay(query)
     }
 
-    /// 应用内功能：打开页面、播歌单、换样式、收藏、快进快退。
-    /// 认出来就执行回 true，不认回 false 走点歌。
-    private static func appCommand(_ cmd: String) -> Bool {
-        if cmd.isEmpty { return false }
-        let state = AppState.shared
-        func go(_ tab: Int, _ name: String) -> Bool {
-            state.pendingPlayerVisible = false
-            state.pendingTab = tab
-            state.showToast(name)
-            return true
-        }
-        switch cmd {
-        case "打开搜索", "搜索", "去搜索", "打开搜索页":
-            return go(3, "搜索")
-        case "打开主页", "回主页", "主页", "打开首页":
-            return go(0, "主页")
-        case "打开歌单", "歌单", "打开歌单页", "我的歌单":
-            return go(1, "歌单")
-        case "打开我的", "我的", "打开设置", "设置":
-            return go(2, "我的")
-        case "打开播放页", "正在播放", "打开播放器":
-            state.pendingPlayerVisible = true
-            return true
-        case "关闭播放页", "收起播放页", "关播放页":
-            state.pendingPlayerVisible = false
-            return true
-        case "播放最近播放", "最近播放", "播最近播放":
-            if !state.recent.isEmpty {
-                state.player.play(songs: state.recent, startAt: 0)
-            } else {
-                state.showToast("还没有最近播放")
-            }
-            return true
-        case "播放推荐", "今日推荐", "播放今日推荐":
-            Task { @MainActor in
-                let songs = await API.recommendSongs()
-                if !songs.isEmpty {
-                    state.player.play(songs: songs, startAt: 0)
-                }
-            }
-            return true
-        case "收藏这首", "收藏当前", "收藏", "喜欢这首":
-            if let song = state.player.current,
-               !state.isFavorite(song) {
-                state.toggleFavorite(song)
-                state.showToast("已收藏到" + state.favTargetName)
-            }
-            return true
-        case "取消收藏", "不喜欢这首":
-            if let song = state.player.current,
-               state.isFavorite(song) {
-                state.toggleFavorite(song)
-                state.showToast("已取消收藏")
-            }
-            return true
-        case "极简模式", "极简播放器", "换极简":
-            state.playerStyle = "极简"; state.persist()
-            state.showToast("极简")
-            return true
-        case "经典模式", "经典播放器", "换经典":
-            state.playerStyle = "经典"; state.persist()
-            state.showToast("经典")
-            return true
-        case "瀑布主页", "瀑布模式", "打开瀑布":
-            state.homeStyle = "瀑布"; state.persist()
-            return go(0, "瀑布")
-        case "默认主页", "关瀑布", "关闭瀑布":
-            state.homeStyle = "默认"; state.persist()
-            return go(0, "默认主页")
-        case "横屏空间", "空间模式":
-            state.landStyle = "空间"; state.persist()
-            state.showToast("横屏空间")
-            return true
-        case "横屏蒙太奇", "蒙太奇模式":
-            state.landStyle = "蒙太奇"; state.persist()
-            state.showToast("横屏蒙太奇")
-            return true
-        case "横屏跟随", "跟随模式":
-            state.landStyle = "跟随"; state.persist()
-            state.showToast("横屏跟随")
-            return true
-        case "打开翻译", "显示翻译":
-            state.player.showTranslation = true
-            return true
-        case "关闭翻译", "隐藏翻译":
-            state.player.showTranslation = false
-            return true
-        case "快进", "快进十五秒", "往后十五秒":
-            state.player.seek(to: state.player.currentTime + 15)
-            return true
-        case "快退", "快退十五秒", "往前十五秒", "后退十五秒":
-            state.player.seek(to: max(0, state.player.currentTime - 15))
-            return true
-        case "打开强制全屏", "强制全屏":
-            state.forceFullscreen = true; state.persist()
-            return true
-        case "关闭强制全屏":
-            state.forceFullscreen = false; state.persist()
-            return true
-        default:
-            break
-        }
-        // 播放<歌单名>：本地歌单和同步歌单都认
-        for prefix in ["播放歌单", "播放"] where cmd.hasPrefix(prefix) {
-            let name = String(cmd.dropFirst(prefix.count))
-                .trimmingCharacters(in: .whitespaces)
-            if let pl = state.localPlaylists.first(where: {
-                API.normalizeName($0.name) == API.normalizeName(name)
-            }), !pl.songs.isEmpty {
-                state.player.play(songs: pl.songs, startAt: 0)
-                return true
-            }
-            if let pl = state.syncedPlaylists.first(where: {
-                API.normalizeName($0.name) == API.normalizeName(name)
-            }) {
-                Task { @MainActor in
-                    if let cached = PlaylistCache.cached("pl-\(pl.id)"),
-                       !cached.songs.isEmpty {
-                        state.player.play(songs: cached.songs, startAt: 0)
-                        return
-                    }
-                    let fetched = await API.playlistSongs(id: pl.id)
-                    if !fetched.songs.isEmpty {
-                        state.player.play(songs: fetched.songs, startAt: 0)
-                    }
-                }
-                return true
-            }
-        }
-        return false
-    }
-
     /// 「Asen的歌 / Asen的歌曲 / 歌手Asen的歌」认成只说歌手；
     /// 单说 Asen / GALI 也按歌手播。带具体歌名的不走这里。
     private static func artistOnlyName(_ query: String) -> String? {
@@ -6442,35 +6231,8 @@ enum VoiceCommand {
         return nil
     }
 
-    /// 歌手整名对上才算他的歌；他是主唱排前面，
-    /// 只是合作/feat 的排后面，不混别人的歌。
-    private static func artistRank(_ song: Song, want: String) -> Int? {
-        let tokens = API.artistTokens(song.artist)
-        if let first = tokens.first,
-           first == want
-            || (want.count >= 3 && first.hasSuffix(want)) {
-            return 0
-        }
-        if tokens.contains(where: {
-            $0 == want || (want.count >= 3 && $0.hasSuffix(want))
-        }) {
-            return 1
-        }
-        return nil
-    }
-
-    private static func rankedArtistSongs(_ songs: [Song],
-                                          want: String) -> [Song] {
-        songs.enumerated().compactMap { item -> (Int, Int, Song)? in
-            guard let rank = artistRank(item.element, want: want)
-            else { return nil }
-            return (rank, item.offset, item.element)
-        }.sorted { ($0.0, $0.1) < ($1.0, $1.1) }.map { $0.2 }
-    }
-
-    /// 「播放xxx的歌」优先知名歌手：先认艺人，同名/别名对上的
-    /// 里挑歌最多、最知名的那个，播他的热门歌；认不到再她歌单，
-    /// 再搜酷我、网易云、QQ，主唱排前面。
+    /// 按歌手名搜，只留歌手整名对上的歌排成队列播，
+    /// 不混别人的歌。网易云没有再酷我、QQ，还没有认艺人页。
     private static func searchArtistAndPlay(_ rawArtist: String,
                                             wasPlaying: Bool) {
         let state = AppState.shared
@@ -6478,38 +6240,29 @@ enum VoiceCommand {
             .trimmingCharacters(in: .whitespaces)
         let want = API.normalizeName(artist)
         Task { @MainActor in
-            let artists = await API.searchArtists(artist)
-            let exact = artists.enumerated().filter {
-                API.normalizeName($0.element.name) == want
-                    || API.normalizeName($0.element.alias) == want
-            }
-            if let match = exact.max(by: {
-                ($0.element.musicSize, -$0.offset)
-                    < ($1.element.musicSize, -$1.offset)
-            })?.element {
-                let result = await API.artistSongs(
-                    id: match.id, name: match.name, alias: match.alias)
-                let songs = rankedArtistSongs(result.songs, want: want)
-                if !songs.isEmpty {
-                    state.player.play(songs: songs, startAt: 0)
-                    return
-                }
-                if !result.songs.isEmpty {
-                    state.player.play(songs: result.songs, startAt: 0)
-                    return
-                }
-            }
-            let mine = rankedArtistSongs(playlistSongs(), want: want)
-            if !mine.isEmpty {
-                state.player.play(songs: mine, startAt: 0)
-                return
-            }
-            for source in ["kuwo", "netease", "qq"] {
+            for source in ["netease", "kuwo", "qq"] {
                 let hits = await API.search(artist, source: source,
                                             timeout: 6)
-                let songs = rankedArtistSongs(hits, want: want)
+                let songs = hits.filter { song in
+                    API.artistTokens(song.artist).contains { token in
+                        token == want
+                            || (want.count >= 3 && token.hasSuffix(want))
+                    }
+                }
                 if !songs.isEmpty {
                     state.player.play(songs: songs, startAt: 0)
+                    return
+                }
+            }
+            let artists = await API.searchArtists(artist)
+            if let match = artists.first(where: {
+                API.normalizeName($0.name) == want
+                    || API.normalizeName($0.alias) == want
+            }) {
+                let result = await API.artistSongs(
+                    id: match.id, name: match.name, alias: match.alias)
+                if !result.songs.isEmpty {
+                    state.player.play(songs: result.songs, startAt: 0)
                     return
                 }
             }
@@ -6537,9 +6290,6 @@ enum VoiceCommand {
         }
     }
 
-    /// 「播放xxx」优先歌名：先认歌名完全对上的，
-    /// 歌手对上只是加分，Live/DJ/翻唱版往后排；
-    /// 歌名实在对不上，才当歌手名走知名歌手那条。
     private static func searchAndPlay(_ query: String) {
         let state = AppState.shared
         var artist = ""
@@ -6555,63 +6305,42 @@ enum VoiceCommand {
             }
         }
         let searchText = artist.isEmpty ? title : artist + " " + title
-        let wantTitle = API.normalizeName(title)
-        let wantArtist = API.normalizeName(artist)
-        func score(_ song: Song) -> Int {
-            var value = 0
-            let songTitle = API.normalizeName(song.title)
-            if songTitle == wantTitle {
-                value += 100
-            } else if songTitle.hasPrefix(wantTitle)
-                        || wantTitle.hasPrefix(songTitle) {
-                value += 40
-            } else if songTitle.contains(wantTitle)
-                        || wantTitle.contains(songTitle) {
-                value += 25
-            }
-            if !artist.isEmpty,
-               API.artistTokens(song.artist).contains(wantArtist) {
-                value += 30
-            }
-            let raw = song.title.lowercased()
-            let asked = query.lowercased()
-            for mark in ["live", "dj", "remix", "翻唱", "伴奏", "现场版"]
-            where raw.contains(mark) && !asked.contains(mark) {
-                value -= 25
-            }
-            return value
-        }
         Task { @MainActor in
-            var bestHits: [Song] = []
+            var hits = await API.search(searchText, source: "netease", timeout: 6)
+            if hits.isEmpty {
+                hits = await API.search(searchText, source: "kuwo", timeout: 6)
+            }
+            if hits.isEmpty {
+                hits = await API.search(searchText, source: "qq", timeout: 6)
+            }
+            if hits.isEmpty && !artist.isEmpty {
+                hits = await API.search(title, source: "netease", timeout: 6)
+            }
+            guard !hits.isEmpty else {
+                state.showToast("没找到 " + title)
+                return
+            }
             var bestIndex = 0
             var bestScore = -1
-            for source in ["kuwo", "netease", "qq"] {
-                let hits = await API.search(searchText, source: source,
-                                            timeout: 6)
-                for (i, song) in hits.enumerated() {
-                    let value = score(song)
-                    if value > bestScore {
-                        bestScore = value
-                        bestHits = hits
-                        bestIndex = i
-                    }
+            for (i, song) in hits.enumerated() {
+                var score = 0
+                let songTitle = API.normalizeName(song.title)
+                let wantTitle = API.normalizeName(title)
+                if songTitle == wantTitle { score += 10 }
+                if songTitle.contains(wantTitle) || wantTitle.contains(songTitle) {
+                    score += 5
                 }
-                // 歌名完全对上就播这一路，不再等别的源
-                if bestScore >= 100 { break }
+                if !artist.isEmpty {
+                    let songArtist = API.normalizeName(song.artist)
+                    let wantArtist = API.normalizeName(artist)
+                    if songArtist.contains(wantArtist) { score += 10 }
+                }
+                if score > bestScore {
+                    bestScore = score
+                    bestIndex = i
+                }
             }
-            if bestScore >= 25 {
-                state.player.play(songs: bestHits, startAt: bestIndex)
-                return
-            }
-            if artist.isEmpty {
-                searchArtistAndPlay(title, wasPlaying: false)
-                return
-            }
-            if !bestHits.isEmpty {
-                state.player.play(songs: bestHits, startAt: bestIndex)
-            } else {
-                state.showToast("没找到 " + title)
-            }
+            state.player.play(songs: hits, startAt: bestIndex)
         }
     }
 }
@@ -6657,30 +6386,17 @@ struct VoiceOverlay: View {
                 ZStack {
                     Color.black.opacity(0.86)
                         .ignoresSafeArea()
-                    VStack {
-                        VoiceIslandView()
-                            .padding(.top, 11)
-                        Spacer()
-                    }
                     VStack(spacing: 0) {
                         Spacer()
-                        // 字的位置固定：预留三行高、顶对齐，
-                        // 新词只往下长，已出的字不上下乱跳；
-                        // 词的身份只认第几个，识别改字不重播入场
                         VoiceFlowLayout(lineSpacing: fontSize * 0.22) {
                             ForEach(Array(tokens.enumerated()),
                                     id: \.offset) { item in
                                 VoiceWordView(token: item.element,
-                                              fontSize: fontSize,
-                                              index: item.offset,
-                                              total: tokens.count)
-                                    .id(item.offset)
+                                              fontSize: fontSize)
+                                    .id("\(item.offset)-\(item.element)")
                             }
                         }
-                        .frame(maxWidth: .infinity,
-                               height: fontSize * 1.22 * 3
-                                   + fontSize * 0.22 * 2,
-                               alignment: .topLeading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .opacity(voice.cancelArmed ? 0.35 : 1)
                         .padding(.horizontal, 26)
                         Text(voice.cancelArmed
@@ -6734,58 +6450,21 @@ struct VoiceOverlay: View {
 private struct VoiceWordView: View {
     let token: String
     let fontSize: CGFloat
-    var index: Int = 0
-    var total: Int = 1
     @State private var shown = false
-    @State private var flicker = false
-    /// 层级：最新词最大最亮，往前逐层变小变淡；
-    /// 只缩放不变排版尺寸，位置不跳
-    private var tierScale: CGFloat {
-        let back = total - 1 - index
-        if back <= 0 { return 1.14 }
-        if back == 1 { return 1.0 }
-        if back == 2 { return 0.92 }
-        return 0.85
-    }
-    private var tierOpacity: Double {
-        let back = total - 1 - index
-        if back <= 0 { return 1 }
-        if back == 1 { return 0.82 }
-        if back == 2 { return 0.62 }
-        return 0.45
-    }
-    private var isLatest: Bool { index == total - 1 }
     var body: some View {
-        ZStack {
-            // 闪烁层：青/品红错位影，最新词最明显
-            Text(token)
-                .foregroundColor(Color.cyan)
-                .offset(x: flicker ? -1.6 : -0.6)
-                .opacity(isLatest ? (flicker ? 0.55 : 0.18) : 0.12)
-            Text(token)
-                .foregroundColor(Color.pink)
-                .offset(x: flicker ? 1.6 : 0.6)
-                .opacity(isLatest ? (flicker ? 0.18 : 0.55) : 0.12)
-            Text(token)
-                .foregroundColor(.white)
-        }
-        .font(.system(size: fontSize, weight: .heavy))
-        .tracking(-fontSize * 0.015)
-        .scaleEffect(tierScale, anchor: .leading)
-        .opacity(shown ? tierOpacity : 0)
-        .blur(radius: shown ? 0 : 14)
-        .offset(y: shown ? 0 : 8)
-        .animation(.easeOut(duration: 0.25), value: total)
-        .onAppear {
-            withAnimation(.timingCurve(0.22, 1, 0.36, 1,
-                                       duration: 0.55)) {
-                shown = true
+        Text(token)
+            .font(.system(size: fontSize, weight: .heavy))
+            .tracking(-fontSize * 0.015)
+            .foregroundColor(.white)
+            .opacity(shown ? 1 : 0)
+            .blur(radius: shown ? 0 : 14)
+            .offset(y: shown ? 0 : 8)
+            .onAppear {
+                withAnimation(.timingCurve(0.22, 1, 0.36, 1,
+                                           duration: 0.55)) {
+                    shown = true
+                }
             }
-            withAnimation(.easeInOut(duration: 0.09)
-                .repeatForever(autoreverses: true)) {
-                flicker = true
-            }
-        }
     }
 }
 
@@ -6827,50 +6506,5 @@ private struct VoiceFlowLayout: Layout {
             x += size.width
             rowH = max(rowH, size.height)
         }
-    }
-}
-
-/// 灵动岛展开样子：语音时顶部黑胶囊展开，
-/// 左边波形、中间识别字、右边麦克风，弹簧展开收起。
-private struct VoiceIslandView: View {
-    @ObservedObject var voice = VoiceInput.shared
-    @State private var expanded = false
-    var body: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 2.5) {
-                ForEach(Array(voice.levels.suffix(7).enumerated()),
-                        id: \.offset) { item in
-                    Capsule()
-                        .fill(Color.green)
-                        .frame(width: 3,
-                               height: max(4, item.element * 26))
-                }
-            }
-            .frame(width: 42, height: 28)
-            Text(voice.text.isEmpty ? "正在听" : voice.text)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundColor(.white)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Image(systemName: "mic.fill")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundColor(.green)
-        }
-        .padding(.horizontal, 16)
-        .frame(width: expanded ? 340 : 126,
-               height: expanded ? 54 : 37)
-        .background(Color.black, in: Capsule())
-        .overlay(Capsule().stroke(Color.white.opacity(0.14),
-                                  lineWidth: 0.5))
-        .shadow(color: .black.opacity(0.45), radius: 18, y: 6)
-        .opacity(expanded ? 1 : 0.9)
-        .onAppear {
-            withAnimation(.spring(response: 0.42,
-                                  dampingFraction: 0.78)) {
-                expanded = true
-            }
-        }
-        .animation(.linear(duration: 0.08), value: voice.levels)
     }
 }
