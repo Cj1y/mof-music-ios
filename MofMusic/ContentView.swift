@@ -4212,11 +4212,15 @@ struct PlayerView: View {
                                    startPoint: .top, endPoint: .bottom)
                 }
             }
-            // 横屏背景往四边多铺 24：第一帧容器矮一截/
-            // 原点偏一截时下方也不露背后 UI。竖屏正好一屏。
-            .frame(width: landscapeNow ? w + 48 : w,
-                   height: landscapeNow ? h + 48 : h)
+            // 横屏背景往四边多铺 32：多铺的框左上对齐，
+            // 再往左上挪 32，四边才都盖过屏边。以前只
+            // 加大不挪，多铺的全在右下，左边上边露一条
+            // 背后 UI。竖屏正好一屏，不挪。
+            .frame(width: landscapeNow ? w + 64 : w,
+                   height: landscapeNow ? h + 64 : h)
             .clipped()
+            .offset(x: landscapeNow ? -32 : 0,
+                    y: landscapeNow ? -32 : 0)
             .allowsHitTesting(false)
         }
         // 不 ignoresSafeArea 往屏外扩：扩出去的那截下拉时
