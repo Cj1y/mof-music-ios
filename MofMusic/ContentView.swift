@@ -2695,10 +2695,19 @@ struct PlayerView: View {
     init(onDismiss: @escaping () -> Void = {}) {
         self.onDismiss = onDismiss
         let shared = AppState.shared
-        let window = UIApplication.shared.connectedScenes
+        // 打开前量窗口尺寸/安全区并冻住排版：呈现后第一帧
+        // geo 尺寸/安全区会变一截，照它排版控件就位移一下。
+        // key window 拿不到时用最大的可见窗口，不让安全区变 0
+        // 再在 onAppear 补写（补写那一帧控件直接跳）。
+        let windows = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
             .flatMap { $0.windows }
-            .first { $0.isKeyWindow }
+            .filter { !$0.isHidden }
+        let window = windows.first { $0.isKeyWindow }
+            ?? windows.max {
+                $0.bounds.width * $0.bounds.height
+                    < $1.bounds.width * $1.bounds.height
+            }
         let bounds = window?.bounds ?? UIScreen.main.bounds
         let safe = window?.safeAreaInsets ?? .zero
         let landscape = bounds.width > bounds.height
@@ -3500,7 +3509,13 @@ struct PlayerView: View {
         // 克隆层钉整屏左上按屏幕坐标一步到播放页封面位。
         ZStack(alignment: .topLeading) {
         GeometryReader { geo in
-            let landscape = geo.size.width > geo.size.height
+            // 排版尺寸钉打开前量好的窗口尺寸，不跟 geo 变：
+            // 全屏呈现第一帧 geo 可能还是安全区大小，下一帧
+            // 才全屏，封面/控件就整体位移一下、看着抖。
+            // 转屏时 screenWidth/Height 按新窗口尺寸更新。
+            let layoutW = screenWidth > 0 ? screenWidth : geo.size.width
+            let layoutH = screenHeight > 0 ? screenHeight : geo.size.height
+            let landscape = layoutW > layoutH
             ZStack {
                 // 背景遮罩是整页最底一层，和内容一起跟手下移，
                 // 同时按下拉距离同步淡出：顶上露出的和遮罩
@@ -3509,8 +3524,8 @@ struct PlayerView: View {
                     .opacity(backdropOpacity)
                 if minimal, !landscape, !showLyrics, let song = player.current, !song.cover.isEmpty {
                     // 极简清晰封面：贴边铺满宽，上下渐隐融进虚化背景，无硬边
-                    CoverImage(url: song.cover, size: geo.size.width, cornerRadius: 0, onDark: true)
-                        .frame(width: geo.size.width, height: geo.size.width)
+                    CoverImage(url: song.cover, size: layoutW, cornerRadius: 0, onDark: true)
+                        .frame(width: layoutW, height: layoutW)
                         .mask {
                             // 渐隐照网页多段曲线
                             LinearGradient(stops: [
@@ -3530,11 +3545,11 @@ struct PlayerView: View {
                         }
                         // 封面顶照网页：安全区 + clamp(26, 屏高6.5%, 60)。
                         // 全屏是整页全屏，封面不贴顶，上面留取色过渡区。
-                        .frame(width: geo.size.width, height: geo.size.height,
+                        .frame(width: layoutW, height: layoutH,
                                alignment: .top)
                         .offset(x: coverDragX,
                                 y: geo.safeAreaInsets.top
-                                   + min(max(geo.size.height * 0.065, 26), 60))
+                                   + min(max(layoutH * 0.065, 26), 60))
                         .opacity(coverHiddenForFly ? 0 : 1)
                         .allowsHitTesting(false)
                 }
@@ -3585,7 +3600,7 @@ struct PlayerView: View {
 
                     if showLyrics {
                         LyricsView(minimal: minimal,
-                                   screenHeight: geo.size.height,
+                                   screenHeight: layoutH,
                                    anchorY: lyricAnchorY(geo, landscape: false),
                                    anchorOffset: lyricAnchorOffset(geo, landscape: false),
                                    immersive: immersive,
@@ -3610,8 +3625,8 @@ struct PlayerView: View {
                                 .frame(maxHeight: .infinity)
                                 .contentShape(Rectangle())
                                 .modifier(CoverTapModifier { handleCoverTap(at: $0) })
-                            CoverLyrics(minimal: true, screenHeight: geo.size.height,
-                                        screenWidth: geo.size.width,
+                            CoverLyrics(minimal: true, screenHeight: layoutH,
+                                        screenWidth: layoutW,
                                         immersive: immersive,
                                         onInteract: { pokeImmersive() },
                                         onCoverTap: { handleCoverTap(at: $0) })
@@ -3635,13 +3650,13 @@ struct PlayerView: View {
                             // 歌词在封面下 16，往下延进控件那截 116。
                             // 当前句第二行、已播只留一行、后面越远越淡。
                             // 封面后面不加遮罩。
-                            let baseSide = min(272, geo.size.width * 0.72)
-                            let immSide = min(228, geo.size.width * 0.60)
+                            let baseSide = min(272, layoutW * 0.72)
+                            let immSide = min(228, layoutW * 0.60)
                             // 封面区高 = 屏高 - 安全区 - 顶行(10+44)
                             // - 控件组 134 - 底距 28（控件整体上移后）
                             // 区真高：顶距(安全区+10)+顶行44+控件134
                             // +底距48 全扣掉，和 coverFrame 同一套数
-                            let areaH = max(geo.size.height
+                            let areaH = max(layoutH
                                             - layoutSafeInsets(geo).top - 236, 1)
                             let coverCenterY = immersive
                                 ? 14 + immSide / 2
@@ -3650,12 +3665,12 @@ struct PlayerView: View {
                             let lyricsH = max(areaH + 116 - lyricsTop, 0)
                             ZStack {
                                 ImmersiveLyrics(onInteract: { pokeImmersive() })
-                                    .frame(width: geo.size.width,
+                                    .frame(width: layoutW,
                                            height: lyricsH, alignment: .top)
                                     .clipped()
                                     .opacity(immersive ? 1 : 0)
                                     .offset(y: immersive ? 0 : 20)
-                                    .position(x: geo.size.width / 2,
+                                    .position(x: layoutW / 2,
                                               y: lyricsTop + lyricsH / 2)
                                     .allowsHitTesting(immersive)
                                     // 进：等封面升过歌词顶（340ms）才
@@ -3673,7 +3688,7 @@ struct PlayerView: View {
                                            onDark: true)
                                     .scaleEffect(immersive
                                                  ? immSide / baseSide : 1)
-                                    .position(x: geo.size.width / 2 + coverDragX,
+                                    .position(x: layoutW / 2 + coverDragX,
                                               y: coverCenterY)
                                     // 点封面由外层整块接，封面本身不
                                     // 抢点，沉浸歌词第一行才点得到字
@@ -3825,29 +3840,23 @@ struct PlayerView: View {
                 .padding(.bottom, minimal
                          ? 2 + max(layoutSafeInsets(geo).bottom, 18)
                          : 28 + max(layoutSafeInsets(geo).bottom, 20))
-                .frame(width: geo.size.width, height: geo.size.height)
+                .frame(width: layoutW, height: layoutH)
                 }
             }
             .onAppear {
-                landscapeNow = landscape
-                screenHeight = geo.size.height
-                screenWidth = geo.size.width
-                // 安全区只补 init 没读到的边，不整套覆盖：
-                // 覆盖会让封面/控件打开途中位移一下、看着抖。
-                // 落点也不再重冻，init 的终点和冻住的排版
-                // 安全区同一套数，一步到位。
-                let liveSafe = safeInsets(geo)
-                if safeTop == 0 { safeTop = liveSafe.top }
-                if safeBottom == 0 { safeBottom = liveSafe.bottom }
-                if safeLeft == 0 { safeLeft = liveSafe.leading }
-                if safeRight == 0 { safeRight = liveSafe.trailing }
                 if openPrepared {
+                    // 尺寸/安全区/方向 init 已一步定好，这里
+                    // 一个排版状态都不写，只开飞；写任何一个
+                    // 都可能让封面/控件打开途中位移一下。
                     openPrepared = false
                     startPreparedOpen(landscape: landscape,
-                                      height: geo.size.height)
+                                      height: layoutH)
                 } else {
+                    landscapeNow = landscape
+                    screenHeight = layoutH
+                    screenWidth = layoutW
                     openAnimation(landscape: landscape,
-                                  height: geo.size.height)
+                                  height: layoutH)
                 }
             }
             // 转屏动画中 geo 尺寸每帧变，逐帧写状态会整页
@@ -3867,14 +3876,21 @@ struct PlayerView: View {
             .onChange(of: landscape) { isLand in
                 landscapeNow = isLand
                 if isLand { showLyrics = false }
-                screenWidth = geo.size.width
-                screenHeight = geo.size.height
+                // 排版尺寸按新方向窗口最终尺寸一次定好，不拿
+                // 转屏半路的 geo 尺寸，不然控件转完还要跳一下
+                let winBounds = UIApplication.shared.connectedScenes
+                    .compactMap { $0 as? UIWindowScene }
+                    .flatMap { $0.windows }
+                    .first { $0.isKeyWindow }?.bounds
+                screenWidth = winBounds?.width ?? geo.size.width
+                screenHeight = winBounds?.height ?? geo.size.height
                 // 转屏安全区换了方向，重新读，不然封面落点和
                 // 竖屏歌词区还按旧方向的安全区算，整页偏一截
-                safeTop = safeInsets(geo).top
-                safeBottom = safeInsets(geo).bottom
-                safeLeft = safeInsets(geo).leading
-                safeRight = safeInsets(geo).trailing
+                let winSafe = windowSafeInsets
+                safeTop = winSafe.top
+                safeBottom = winSafe.bottom
+                safeLeft = winSafe.left
+                safeRight = winSafe.right
                 // 冻住的起落点是旧方向的，作废，关闭时按新方向重冻；
                 // 量到的横屏封面位也作废，落稳后重测
                 frozenMiniFrame = nil
@@ -3901,7 +3917,7 @@ struct PlayerView: View {
                 state.miniCoverHiddenForFly = false
             }
             // 播放页屏内：整页钳在屏幕里，封面/歌词/背景都不出边不被切
-            .frame(width: geo.size.width, height: geo.size.height)
+            .frame(width: layoutW, height: layoutH)
             .clipped()
         }
         .ignoresSafeArea()
@@ -4070,13 +4086,13 @@ struct PlayerView: View {
                                    landscape: Bool) -> CGFloat {
         let top = landscape ? 6 + layoutSafeInsets(geo).top
             : layoutSafeInsets(geo).top + 54
-        return max(geo.size.height * 0.46 - top, 0)
+        return max((screenHeight > 0 ? screenHeight : geo.size.height) * 0.46 - top, 0)
     }
 
     /// 当前句锚点照网页：屏高 46% 处，不在歌词区正中。
     /// 换算成歌词区内的比例给 scrollTo 用。
     private func lyricAnchorY(_ geo: GeometryProxy, landscape: Bool) -> CGFloat {
-        let h = geo.size.height
+        let h = screenHeight > 0 ? screenHeight : geo.size.height
         let top: CGFloat
         let reserved: CGFloat
         if landscape {
@@ -4107,8 +4123,8 @@ struct PlayerView: View {
     @ViewBuilder
     private var playerBackdrop: some View {
         GeometryReader { g in
-            let w = g.size.width
-            let h = g.size.height
+            let w = screenWidth > 0 ? screenWidth : g.size.width
+            let h = screenHeight > 0 ? screenHeight : g.size.height
             ZStack {
                 (minimal ? Color(red: 0.08, green: 0.09, blue: 0.11)
                          : Color(red: 0.17, green: 0.18, blue: 0.21))
@@ -4163,8 +4179,8 @@ struct PlayerView: View {
     /// 左端屏幕中间、右端离屏右 20、线离屏底底距+2。
     @ViewBuilder
     private func minimalLandscapePlayer(_ geo: GeometryProxy) -> some View {
-        let w = geo.size.width
-        let h = geo.size.height
+        let w = screenWidth > 0 ? screenWidth : geo.size.width
+        let h = screenHeight > 0 ? screenHeight : geo.size.height
         // 整页 ignoresSafeArea，geo 报的安全区是 0，必须读窗口
         // 真安全区，不然左右留边算少、右列往屏外偏。
         let safe = layoutSafeInsets(geo)
@@ -4190,10 +4206,12 @@ struct PlayerView: View {
             if let song = player.current {
                 CoverImage(url: song.cover, size: h, cornerRadius: 0, onDark: true)
                     .frame(width: h, height: h)
+                    .offset(x: coverDragX)
+                    // 量位置挂在 offset 后面：挂前面量到的是
+                    // 没位移的框，收回第一帧就跳一截
                     .background {
                         coverFrameReporter(expected: h, screenW: w, screenH: h)
                     }
-                    .offset(x: coverDragX)
                     .mask {
                         LinearGradient(stops: [
                             .init(color: .black, location: 0.52),
@@ -4306,8 +4324,8 @@ struct PlayerView: View {
 
     @ViewBuilder
     private func classicLandscapePlayer(_ geo: GeometryProxy) -> some View {
-        let w = geo.size.width
-        let h = geo.size.height
+        let w = screenWidth > 0 ? screenWidth : geo.size.width
+        let h = screenHeight > 0 ? screenHeight : geo.size.height
         // 网页左右留边照 --land-inset-l/r：max(56, 22 + 安全区)。
         // 整页 ignoresSafeArea，geo 报的安全区全是 0，照它算
         // 左右恒 56，有灵动岛时左右各少留一截，封面列、歌词列、
@@ -4350,12 +4368,15 @@ struct PlayerView: View {
                             // 中心落在左半屏上下正中（照网页）
                             CoverImage(url: song.cover, size: side,
                                        cornerRadius: 20, onDark: true)
+                                .opacity(coverHiddenForFly ? 0 : 1)
+                                .offset(x: coverDragX, y: 23 - safe.top / 2)
+                                // 量位置挂在 offset 后面：以前挂
+                                // 前面，量到的框比真封面高 23，
+                                // 横屏收回第一帧封面就往上跳
                                 .background {
                                     coverFrameReporter(expected: side,
                                                        screenW: w, screenH: h)
                                 }
-                                .opacity(coverHiddenForFly ? 0 : 1)
-                                .offset(x: coverDragX, y: 23 - safe.top / 2)
                         } else {
                             Color.clear
                         }
@@ -4369,7 +4390,7 @@ struct PlayerView: View {
 
                     VStack(spacing: 6) {
                         LyricsView(minimal: minimal, landscape: true,
-                                       screenHeight: geo.size.height,
+                                       screenHeight: h,
                                        anchorY: lyricAnchorY(geo, landscape: true),
                                        anchorOffset: lyricAnchorOffset(geo, landscape: true),
                                        immersive: immersive,
