@@ -650,6 +650,18 @@ struct MiniPlayer: View {
     /// 在系统槽位里时玻璃底是系统给的，自己不再垫一层；
     /// 兜底悬浮时才用 glassCapsule。
     var inAccessory: Bool = false
+    /// 量迷你封面真位置。播放页开着也要量：竖屏打开再转
+    /// 横屏，底下迷你栏已经横屏排好，不量的话收回时还拿
+    /// 竖屏旧位置（或估的位置）落，横屏落点就不准。
+    /// 呈现动画里被挤变形/缩放的框宽高不是正方形 32，
+    /// 这种不收；飞的起落点开飞时已冻住，量到新位置也
+    /// 不会让正在飞的封面半路换目标。
+    private func acceptMiniCoverFrame(_ f: CGRect) {
+        guard f.width >= 16, f.width <= 48,
+              abs(f.width - f.height) < 0.5,
+              f.minX >= -1, f.minY > 0 else { return }
+        state.miniCoverFrame = f
+    }
     var body: some View {
         if let song = player.current {
             HStack(spacing: 8) {
@@ -663,14 +675,10 @@ struct MiniPlayer: View {
                         GeometryReader { g in
                             Color.clear
                                 .onAppear {
-                                    if !state.playerPresented {
-                                        state.miniCoverFrame = g.frame(in: .global)
-                                    }
+                                    acceptMiniCoverFrame(g.frame(in: .global))
                                 }
                                 .onChange(of: g.frame(in: .global)) {
-                                    if !state.playerPresented {
-                                        state.miniCoverFrame = $0
-                                    }
+                                    acceptMiniCoverFrame($0)
                                 }
                         }
                     }
@@ -2634,6 +2642,13 @@ struct PlayerView: View {
     @State private var screenWidth: CGFloat = 0
     @State private var safeTop: CGFloat = 0
     @State private var safeBottom: CGFloat = 0
+    @State private var safeLeft: CGFloat = 0
+    @State private var safeRight: CGFloat = 0
+    // 横屏真封面量到的位置：落稳后量一次，收回/下滑时
+    // 按真位置落，不只靠算式（安全区/排版一有出入，
+    // 算的落点就和真封面差一截）。转屏作废重测。
+    @State private var measuredLandscapeCoverFrame: CGRect? = nil
+    @State private var measuredCoverScreenSize: CGSize = .zero
     @State private var closing = false
     // 双击封面收藏照网页：单击先等 260ms 双击窗口，
     // 近处第二下收藏/取消不切歌词，远处第二下立刻切歌词，
@@ -2696,6 +2711,8 @@ struct PlayerView: View {
         _screenWidth = State(initialValue: bounds.width)
         _safeTop = State(initialValue: safe.top)
         _safeBottom = State(initialValue: safe.bottom)
+        _safeLeft = State(initialValue: safe.left)
+        _safeRight = State(initialValue: safe.right)
         _pageOpacity = State(initialValue:
             reduce ? 1 : (special && minimalStyle ? 0 : 1))
         _flyVisible = State(initialValue: fly)
@@ -2847,9 +2864,72 @@ struct PlayerView: View {
                       width: side, height: side)
     }
     private var livePlayerCoverFrame: CGRect {
-        Self.coverFrame(width: screenWidth, height: screenHeight,
-                        safe: windowSafeInsets, landscape: landscapeNow,
-                        minimal: minimal, immersive: immersive)
+        // 横屏量到真封面位就按真位置落（同屏尺寸才算数，
+        // 转屏/换尺寸后的旧量值不用）
+        if landscapeNow, let m = measuredLandscapeCoverFrame,
+           abs(measuredCoverScreenSize.width - screenWidth) < 1,
+           abs(measuredCoverScreenSize.height - screenHeight) < 1 {
+            return m
+        }
+        // 安全区用排版实际读的那套（geo 与窗口取大，存
+        // 在 safeTop/Bottom/Left/Right），和横屏布局同一套数；
+        // 只读窗口的话 geo 安全区更大时落点偏一截。
+        let stored = UIEdgeInsets(top: safeTop, left: safeLeft,
+                                  bottom: safeBottom, right: safeRight)
+        let win = windowSafeInsets
+        let safe = UIEdgeInsets(
+            top: max(stored.top, win.top),
+            left: max(stored.left, win.left),
+            bottom: max(stored.bottom, win.bottom),
+            right: max(stored.right, win.right))
+        return Self.coverFrame(width: screenWidth, height: screenHeight,
+                               safe: safe, landscape: landscapeNow,
+                               minimal: minimal, immersive: immersive)
+    }
+    /// 量横屏真封面位：只在落稳（没在飞、没拖、没关页）
+    /// 时收，飞的半路整页位移/缩放会把量到的框带偏；
+    /// 尺寸和真封面边长对不上、或出屏的也不收。
+    private func acceptMeasuredCoverFrame(_ f: CGRect,
+                                          expected: CGFloat,
+                                          screenW: CGFloat,
+                                          screenH: CGFloat) {
+        guard landscapeNow, !flyVisible, !closing,
+              morphP == 0, coverDragX == 0, dragDown == 0,
+              abs(f.width - expected) < 2,
+              abs(f.height - expected) < 2,
+              f.minX >= -2, f.minY >= -2,
+              f.maxX <= screenW + 2, f.maxY <= screenH + 2
+        else { return }
+        measuredLandscapeCoverFrame = f
+        measuredCoverScreenSize = CGSize(width: screenW, height: screenH)
+    }
+    /// 挂在横屏真封面后面量位置；飞落稳那一帧 frame 可能
+    /// 没变、不会再报，所以 flyVisible 变 false 时补量一次。
+    private func coverFrameReporter(expected: CGFloat,
+                                    screenW: CGFloat,
+                                    screenH: CGFloat) -> some View {
+        GeometryReader { g in
+            Color.clear
+                .onAppear {
+                    acceptMeasuredCoverFrame(g.frame(in: .global),
+                                             expected: expected,
+                                             screenW: screenW,
+                                             screenH: screenH)
+                }
+                .onChange(of: g.frame(in: .global)) {
+                    acceptMeasuredCoverFrame($0, expected: expected,
+                                             screenW: screenW,
+                                             screenH: screenH)
+                }
+                .onChange(of: flyVisible) { flying in
+                    if !flying {
+                        acceptMeasuredCoverFrame(g.frame(in: .global),
+                                                 expected: expected,
+                                                 screenW: screenW,
+                                                 screenH: screenH)
+                    }
+                }
+        }
     }
     /// 迷你封面位：量到的真位置（全局坐标，整屏左上原点）；
     /// 没量到才按胶囊位置估。迷你封面本身是正方形，量到的框
@@ -3729,6 +3809,17 @@ struct PlayerView: View {
                 screenWidth = geo.size.width
                 safeTop = safeInsets(geo).top
                 safeBottom = safeInsets(geo).bottom
+                safeLeft = safeInsets(geo).leading
+                safeRight = safeInsets(geo).trailing
+                // init 时按窗口尺寸/安全区定的落点，开飞前
+                // 按真屏 geo 再定一次：横屏窗口尺寸或左右
+                // 安全区和真排版差一点，落点就偏一截。这时
+                // 克隆封面还在控件位（morphP=1），只换终点，
+                // 第一帧位置不动、不闪调。
+                if flyVisible, !flyClosing, morphP >= 0.999 {
+                    frozenBigFrame = livePlayerCoverFrame
+                    frozenLandscape = landscape
+                }
                 if openPrepared {
                     openPrepared = false
                     startPreparedOpen(landscape: landscape,
@@ -3745,10 +3836,15 @@ struct PlayerView: View {
                 // 竖屏歌词区还按旧方向的安全区算，整页偏一截
                 safeTop = safeInsets(geo).top
                 safeBottom = safeInsets(geo).bottom
-                // 冻住的起落点是旧方向的，作废，关闭时按新方向重冻
+                safeLeft = safeInsets(geo).leading
+                safeRight = safeInsets(geo).trailing
+                // 冻住的起落点是旧方向的，作废，关闭时按新方向重冻；
+                // 量到的横屏封面位也作废，落稳后重测
                 frozenMiniFrame = nil
                 frozenBigFrame = nil
                 frozenLandscape = nil
+                measuredLandscapeCoverFrame = nil
+                measuredCoverScreenSize = .zero
                 // 转屏两个位置都作废：照网页 resize 直接落稳，
                 // 不拿旧方向的位置继续飞
                 if flyVisible, !flyClosing {
@@ -3791,6 +3887,8 @@ struct PlayerView: View {
             frozenMiniFrame = nil
             frozenBigFrame = nil
             frozenLandscape = nil
+            measuredLandscapeCoverFrame = nil
+            measuredCoverScreenSize = .zero
             if !state.playerPresented {
                 state.miniCoverHiddenForFly = false
             }
@@ -4048,6 +4146,9 @@ struct PlayerView: View {
             if let song = player.current {
                 CoverImage(url: song.cover, size: h, cornerRadius: 0, onDark: true)
                     .frame(width: h, height: h)
+                    .background {
+                        coverFrameReporter(expected: h, screenW: w, screenH: h)
+                    }
                     .offset(x: coverDragX)
                     .mask {
                         LinearGradient(stops: [
