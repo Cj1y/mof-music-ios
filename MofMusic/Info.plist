@@ -89,6 +89,9 @@
 	<key>INIntentsSupported</key>
 	<array>
 		<string>INPlayMediaIntent</string>
+		<string>INSearchForMediaIntent</string>
+		<string>INAddMediaIntent</string>
+		<string>INUpdateMediaAffinityIntent</string>
 	</array>
 	<key>INSupportedMediaCategories</key>
 	<array>
