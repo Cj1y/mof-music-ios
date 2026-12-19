@@ -1429,7 +1429,9 @@ enum API {
     /// 读不出时长就不动本地文件，别误删好缓存。
     static func cachedDurationMatches(url: URL, song: Song) -> Bool {
         guard song.durationMs > 0 else { return true }
-        let seconds = CMTimeGetSeconds(AVURLAsset(url: url).duration)
+        guard let file = try? AVAudioFile(forReading: url),
+              file.fileFormat.sampleRate > 0 else { return true }
+        let seconds = Double(file.length) / file.fileFormat.sampleRate
         guard seconds.isFinite, seconds > 0 else { return true }
         let limit = cleanTitle(song.title).count <= 2 ? 4.0 : 6.0
         return abs(seconds - Double(song.durationMs) / 1000) <= limit
