@@ -1103,7 +1103,20 @@ enum API {
         return await task.value
     }
 
+    /// QQ 搜索歌时长常是 0：兜底认歌前先拿 qq-detail 补真时长。
+    /// 《搁浅》就是这样错的：原曲 240 秒没时长，酷我官方兜底路
+    /// 把 DJ 版标题剥成「搁浅」、歌手写周杰伦、151 秒，
+    /// 没时长可比就被当同一首抢先播了。补上时长它就对不上。
+    private static func withKnownDuration(_ song: Song) async -> Song {
+        guard song.durationMs == 0, song.source == "qq" else { return song }
+        let d = await get("/api/qq-detail?mid=\(enc(song.remoteId))", timeout: 3.5)
+        var s = song
+        s.durationMs = (d?["duration"] as? NSNumber)?.intValue ?? 0
+        return s
+    }
+
     private static func racePlayURL(song: Song) async -> URL? {
+        let song = await withKnownDuration(song)
         // kind: 0 酷我路 / 1 其他路 / 2 扣满 / 3 封顶
         await withTaskGroup(of: (Int, URL?).self, returning: URL?.self) { group in
             group.addTask { (0, await kuwoLane(song: song)) }
@@ -1153,7 +1166,7 @@ enum API {
         var seenQ = Set<String>()
         queries = queries.filter { seenQ.insert($0).inserted }
         let hits = await parallelSearch(queries: queries, source: "kuwo", as: song)
-        return await raceHitURLs(hits)
+        return await raceHitURLs(hits, as: song)
     }
 
     /// 其他路：原源、同编号镜像（网易云）、网易云/QQ 严格同歌，
@@ -1192,7 +1205,7 @@ enum API {
             for await part in group { all += part }
             return sortedHits(all, as: song)
         }
-        return await raceHitURLs(hits)
+        return await raceHitURLs(hits, as: song)
     }
 
     private static func firstArtist(_ song: Song) -> String {
@@ -1227,9 +1240,21 @@ enum API {
         }
     }
 
-    /// 候选前 3 首同时拿地址，谁先拿到用谁，不一首首串行等
-    private static func raceHitURLs(_ hits: [Song]) async -> URL? {
-        let top = Array(hits.prefix(3))
+    /// 候选前 3 首同时拿地址，谁先拿到用谁，不一首首串行等。
+    /// 只让时长最接近的那档一起竞速：正版差 0 秒时，
+    /// 差几秒的另一版不许靠拿地址快抢先播。
+    private static func raceHitURLs(_ hits: [Song], as song: Song) async -> URL? {
+        var best = Int.max
+        for hit in hits {
+            let diff = abs(song.durationMs - hit.durationMs)
+            if diff < best { best = diff }
+        }
+        if best == Int.max { best = 0 }
+        var top: [Song] = []
+        for hit in hits where abs(song.durationMs - hit.durationMs) <= best + 1000 {
+            top.append(hit)
+            if top.count >= 3 { break }
+        }
         guard !top.isEmpty else { return nil }
         return await withTaskGroup(of: URL?.self, returning: URL?.self) { group in
             for hit in top { group.addTask { await playURL(song: hit) } }
@@ -1339,7 +1364,8 @@ enum API {
     private static func warmOne(_ song: Song) async {
         var url = await playURL(song: song)
         if url == nil, song.source != "kuwo" {
-            url = await kuwoLane(song: song)
+            let known = await withKnownDuration(song)
+            url = await kuwoLane(song: known)
             if let url { storePlayURL(url, key: song.key) }
         }
         guard let url, !url.isFileURL else { return }
@@ -1392,24 +1418,17 @@ enum API {
     static func sameSong(_ c: Song, as song: Song) -> Bool {
         let title = cleanTitle(song.title)
         guard cleanTitle(c.title) == title else { return false }
-        let mine = song.artist.split(separator: "/").map {
-            normalizeName(String($0))
-        }.filter { !$0.isEmpty }
-        let theirs = c.artist.split(separator: "/").map {
-            normalizeName(String($0))
-        }.filter { !$0.isEmpty }
-        guard mine.contains(where: { m in theirs.contains { t in
-            t == m || t.contains(m) || m.contains(t)
-        } }) else { return false }
+        // 歌手整名对上才认：周杰伦♚ 这种名字里带原唱名的盗版不认
+        let mine = Set(artistTokens(song.artist))
+        let theirs = Set(artistTokens(c.artist))
+        guard !mine.intersection(theirs).isEmpty else { return false }
         guard versionMatches(c.title, song.title) else { return false }
-        if song.durationMs > 0 && c.durationMs > 0 {
-            let limit = title.count <= 2 ? 4000 : 6000
-            if abs(song.durationMs - c.durationMs) > limit { return false }
-        } else {
-            // 一边没时长（QQ 搜索歌常是 0）：全名一字不差才认，
-            // 歌名本体像、括号版本不同的不认，不拿翻唱/另一版顶
-            guard normalizeName(c.title) == normalizeName(song.title) else { return false }
-        }
+        // 两边都得有时长、差得在限内才认。没时长不认兜底：
+        // 酷我官方兜底路会把 DJ/翻唱版标题剥干净、歌手写原唱，
+        // 只看歌名歌手就会把盗版当正版（QQ《搁浅》151 秒 DJ 版）。
+        guard song.durationMs > 0, c.durationMs > 0 else { return false }
+        let limit = title.count <= 2 ? 4000 : 6000
+        if abs(song.durationMs - c.durationMs) > limit { return false }
         return true
     }
 
