@@ -3170,8 +3170,12 @@ private struct FlyingCoverModifier: AnimatableModifier {
         let miniRadius = mini.width * 0.16
         let radius = (bigRadius + (miniRadius - bigRadius) * pp)
             / max(sx, 0.01)
+        // 动态模糊：飞得最快时最糊，起落两头清晰，
+        // 打开回落都一样；模糊量按屏幕像素算，不随缩放变
+        let blur = sin(Double(pp) * .pi) * 13 / max(Double(sx), 0.08)
         return content
             .frame(width: big.width, height: big.height)
+            .blur(radius: min(blur, 70))
             .clipShape(RoundedRectangle(cornerRadius: radius,
                                         style: .continuous))
             .modifier(FlyingCoverMaskModifier(
