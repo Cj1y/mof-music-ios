@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import AppIntents
+import Intents
 import NaturalLanguage
 
 // MARK: - 艺人页（照网页最新版）
@@ -3083,5 +3084,294 @@ struct WordLyricText: View {
             out += part
         }
         return out
+    }
+}
+
+
+// MARK: - SiriKit 媒体全套
+//
+// Siri 自带媒体指令送进来的四个：播放、搜索、添加、喜欢/不喜欢。
+// 播放认歌名优先、xxx的歌认知名歌手，和应用内语音同一套规矩
+// （走 VoiceCommand）。Siri 权限免费 Apple ID 签不出来，
+// 自签包可能送不进来；代码全接好，付费证书签就能通，
+// 免费自签还有 App Shortcuts 和应用内长按语音。
+
+final class SiriMediaHandler: NSObject,
+    INPlayMediaIntentHandling,
+    INSearchForMediaIntentHandling,
+    INAddMediaIntentHandling,
+    INUpdateMediaAffinityIntentHandling {
+
+    private func mediaItem(_ song: Song) -> INMediaItem {
+        INMediaItem(
+            identifier: song.key,
+            title: song.title,
+            type: .song,
+            artwork: API.webURL(song.cover).map { INImage(url: $0) },
+            artist: song.artist)
+    }
+
+    /// 媒体搜索拼成一句话：歌手+歌名 / 专辑 / 歌名
+    private func queryText(_ search: INMediaSearch?) -> String {
+        guard let search else { return "" }
+        var parts: [String] = []
+        if let artist = search.artistName, !artist.isEmpty {
+            parts.append(artist)
+        }
+        if let name = search.mediaName, !name.isEmpty {
+            parts.append(name)
+        }
+        if parts.isEmpty, let album = search.albumName {
+            parts.append(album)
+        }
+        return parts.joined(separator: " ")
+    }
+
+    private func searchSongs(_ query: String) async -> [Song] {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        if q.isEmpty { return [] }
+        async let kuwo = API.search(q, source: "kuwo", timeout: 8)
+        async let netease = API.search(q, source: "netease", timeout: 8)
+        async let qq = API.search(q, source: "qq", timeout: 8)
+        let buckets = await [kuwo, netease, qq]
+        var seen = Set<String>()
+        var merged: [Song] = []
+        for bucket in buckets {
+            for song in bucket where seen.insert(song.key).inserted {
+                merged.append(song)
+            }
+        }
+        let ranked = merged.enumerated().sorted { a, b in
+            let sa = SearchPlayIntent.score(song: a.element, query: q)
+            let sb = SearchPlayIntent.score(song: b.element, query: q)
+            return sa != sb ? sa > sb : a.offset < b.offset
+        }.map(\.element)
+        SongEntityQuery.storeSongs(ranked)
+        return ranked
+    }
+
+    private func songsFor(items: [INMediaItem]?,
+                          search: INMediaSearch?) async -> [Song] {
+        if let items, !items.isEmpty {
+            let stored = SongEntityQuery.storedSongs()
+            let found = items.compactMap {
+                $0.identifier.flatMap { stored[$0] }
+            }
+            if !found.isEmpty { return found }
+            let titles = items.compactMap { $0.title }
+                .joined(separator: " ")
+            if !titles.isEmpty { return await searchSongs(titles) }
+        }
+        return await searchSongs(queryText(search))
+    }
+
+    // MARK: 播放
+
+    func resolveMediaItems(
+        for intent: INPlayMediaIntent,
+        with completion: @escaping (
+            [INPlayMediaMediaItemResolutionResult]) -> Void) {
+        if let items = intent.mediaItems, !items.isEmpty {
+            completion([.success(with: items)])
+            return
+        }
+        let query = queryText(intent.mediaSearch)
+        if query.isEmpty {
+            completion([.success(with: [])])
+            return
+        }
+        Task {
+            let songs = await searchSongs(query)
+            if songs.isEmpty {
+                completion([.unsupported()])
+            } else {
+                completion([.success(
+                    with: songs.prefix(10).map { mediaItem($0) })])
+            }
+        }
+    }
+
+    func confirm(intent: INPlayMediaIntent,
+                 completion: @escaping (INPlayMediaIntentResponse) -> Void) {
+        completion(INPlayMediaIntentResponse(code: .ready,
+                                             userActivity: nil))
+    }
+
+    func handle(intent: INPlayMediaIntent,
+                completion: @escaping (INPlayMediaIntentResponse) -> Void) {
+        let items = intent.mediaItems
+        let search = intent.mediaSearch
+        let shuffle = intent.playbackShuffleMode
+        let repeatMode = intent.playbackRepeatMode
+        Task { @MainActor in
+            let state = AppState.shared
+            if shuffle == .one || shuffle == .all {
+                state.player.setMode(.shuffle)
+            } else if repeatMode == .one {
+                state.player.setMode(.single)
+            } else if repeatMode == .all {
+                state.player.setMode(.sequence)
+            }
+            let songs = await songsFor(items: items, search: search)
+            if !songs.isEmpty {
+                state.player.play(songs: songs, startAt: 0)
+                completion(INPlayMediaIntentResponse(
+                    code: .success, userActivity: nil))
+                return
+            }
+            // 没带歌名：有当前歌就继续播，没有播我喜欢
+            if state.player.current != nil {
+                if !state.player.isPlaying { state.player.toggle() }
+                completion(INPlayMediaIntentResponse(
+                    code: .success, userActivity: nil))
+                return
+            }
+            _ = try? await PlayLikedIntent().perform()
+            completion(INPlayMediaIntentResponse(
+                code: state.player.current == nil ? .failure : .success,
+                userActivity: nil))
+        }
+    }
+
+    // MARK: 搜索
+
+    func resolveMediaSearch(
+        for intent: INSearchForMediaIntent,
+        with completion: @escaping (
+            INSearchForMediaMediaSearchResolutionResult) -> Void) {
+        if let search = intent.mediaSearch {
+            completion(.success(with: search))
+        } else {
+            completion(.needsValue())
+        }
+    }
+
+    func handle(intent: INSearchForMediaIntent,
+                completion: @escaping (
+                    INSearchForMediaIntentResponse) -> Void) {
+        let query = queryText(intent.mediaSearch)
+        Task {
+            let songs = await searchSongs(query)
+            let response = INSearchForMediaIntentResponse(
+                code: songs.isEmpty ? .failure : .success,
+                userActivity: nil)
+            response.mediaItems = songs.prefix(20).map { mediaItem($0) }
+            completion(response)
+        }
+    }
+
+    // MARK: 添加到歌单/资料库
+
+    func resolveMediaItems(
+        for intent: INAddMediaIntent,
+        with completion: @escaping (
+            [INAddMediaMediaItemResolutionResult]) -> Void) {
+        if let items = intent.mediaItems, !items.isEmpty {
+            completion([.success(with: items)])
+            return
+        }
+        let query = queryText(intent.mediaSearch)
+        Task {
+            let songs = await searchSongs(query)
+            completion(songs.isEmpty
+                ? [.unsupported()]
+                : [.success(with: songs.prefix(1).map { mediaItem($0) })])
+        }
+    }
+
+    func resolveMediaDestination(
+        for intent: INAddMediaIntent,
+        with completion: @escaping (
+            INAddMediaMediaDestinationResolutionResult) -> Void) {
+        if let destination = intent.mediaDestination {
+            completion(.success(with: destination))
+        } else {
+            completion(.success(with: INMediaDestination(
+                mediaDestinationType: .library, playlistName: nil)))
+        }
+    }
+
+    func handle(intent: INAddMediaIntent,
+                completion: @escaping (INAddMediaIntentResponse) -> Void) {
+        let items = intent.mediaItems
+        let search = intent.mediaSearch
+        let playlistName = intent.mediaDestination?.playlistName
+        Task { @MainActor in
+            let state = AppState.shared
+            let songs = await songsFor(items: items, search: search)
+            guard let song = songs.first else {
+                completion(INAddMediaIntentResponse(
+                    code: .failure, userActivity: nil))
+                return
+            }
+            if let playlistName,
+               let pl = state.localPlaylists.first(where: {
+                   API.normalizeName($0.name)
+                       == API.normalizeName(playlistName)
+               }) {
+                state.addToLocalPlaylist(pl.id, song: song)
+            } else if !state.isFavorite(song) {
+                state.toggleFavorite(song)
+            }
+            completion(INAddMediaIntentResponse(
+                code: .success, userActivity: nil))
+        }
+    }
+
+    // MARK: 喜欢 / 不喜欢
+
+    func resolveMediaItems(
+        for intent: INUpdateMediaAffinityIntent,
+        with completion: @escaping (
+            [INUpdateMediaAffinityMediaItemResolutionResult]) -> Void) {
+        if let items = intent.mediaItems, !items.isEmpty {
+            completion([.success(with: items)])
+            return
+        }
+        let query = queryText(intent.mediaSearch)
+        if query.isEmpty {
+            completion([.success(with: [])])
+            return
+        }
+        Task {
+            let songs = await searchSongs(query)
+            completion(songs.isEmpty
+                ? [.unsupported()]
+                : [.success(with: songs.prefix(1).map { mediaItem($0) })])
+        }
+    }
+
+    func resolveAffinityType(
+        for intent: INUpdateMediaAffinityIntent,
+        with completion: @escaping (
+            INUpdateMediaAffinityAffinityTypeResolutionResult) -> Void) {
+        completion(.success(with: intent.affinityType))
+    }
+
+    func handle(intent: INUpdateMediaAffinityIntent,
+                completion: @escaping (
+                    INUpdateMediaAffinityIntentResponse) -> Void) {
+        let items = intent.mediaItems
+        let search = intent.mediaSearch
+        let affinity = intent.affinityType
+        Task { @MainActor in
+            let state = AppState.shared
+            var songs = await songsFor(items: items, search: search)
+            if songs.isEmpty, let current = state.player.current {
+                songs = [current]
+            }
+            guard let song = songs.first else {
+                completion(INUpdateMediaAffinityIntentResponse(
+                    code: .failure, userActivity: nil))
+                return
+            }
+            if affinity == .like, !state.isFavorite(song) {
+                state.toggleFavorite(song)
+            } else if affinity == .dislike, state.isFavorite(song) {
+                state.toggleFavorite(song)
+            }
+            completion(INUpdateMediaAffinityIntentResponse(
+                code: .success, userActivity: nil))
+        }
     }
 }

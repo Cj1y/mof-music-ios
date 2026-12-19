@@ -2265,10 +2265,17 @@ final class Player: ObservableObject {
 
     func cycleMode() {
         switch mode {
-        case .sequence: mode = .single
-        case .single: mode = .shuffle; rebuildShuffle()
-        case .shuffle: mode = .sequence
+        case .sequence: setMode(.single)
+        case .single: setMode(.shuffle)
+        case .shuffle: setMode(.sequence)
         }
+    }
+
+    /// 直接定播放模式（语音用）：随机就当场打乱一份固定顺序，
+    /// 顺序/单曲回默认排序，播放列表跟着变。
+    func setMode(_ newMode: PlayMode) {
+        mode = newMode
+        if newMode == .shuffle { rebuildShuffle() }
     }
 
     /// 本地缓存文件：有且够大才算数；太小的是坏文件，删掉走网络

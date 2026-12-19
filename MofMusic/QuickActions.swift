@@ -1,5 +1,6 @@
 import UIKit
 import AppIntents
+import Intents
 
 /// 桌面图标长按快捷菜单：播放/暂停、下一首、我喜欢的音乐、搜索。
 /// 静态四项写在 Info.plist（第一次装上就有），
@@ -111,6 +112,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         // 自签重签后包名可能变，只靠包里那份登记会失效，
         // 运行时登记按当前包名走，Siri 才认得到。
         MofShortcuts.updateAppShortcutParameters()
+        // SiriKit 媒体：没问过就问一次 Siri 授权
+        if INPreferences.siriAuthorizationStatus() == .notDetermined {
+            INPreferences.requestSiriAuthorization { _ in }
+        }
         // 非场景路径兜底（正常走 SceneDelegate，这里留着不丢项）
         if let item = launchOptions?[.shortcutItem]
             as? UIApplicationShortcutItem {
@@ -129,6 +134,18 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             name: nil, sessionRole: connectingSceneSession.role)
         config.delegateClass = SceneDelegate.self
         return config
+    }
+
+    /// SiriKit 媒体指令（播放/搜索/添加/喜欢）送到这里
+    func application(_ application: UIApplication,
+                     handlerFor intent: INIntent) -> Any? {
+        switch intent {
+        case is INPlayMediaIntent, is INSearchForMediaIntent,
+             is INAddMediaIntent, is INUpdateMediaAffinityIntent:
+            return SiriMediaHandler()
+        default:
+            return nil
+        }
     }
 
     func application(
