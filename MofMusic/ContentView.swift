@@ -2816,7 +2816,11 @@ struct PlayerView: View {
     /// 淡出；极简整页不滑不缩，背景随 p 交叉淡化到列表。
     private var morphPageOffsetY: CGFloat {
         guard flyVisible, !bottomSlide else { return dragDown }
-        if minimal || flyOpening { return 0 }
+        // 横屏整页钉在最终位置，只走背景/控件淡入淡出：
+        // 关闭/下滑时整页再跟着 p 下移，横屏矮屏上背景
+        // 一淡就上下都露空隙，看着整页被抬高再回落。
+        // 竖屏照旧跟着 p 走，不动。
+        if landscapeNow || minimal || flyOpening { return 0 }
         return CGFloat(morphP) * max(screenHeight, 1) * 0.58
     }
     private var morphPageOpacity: Double {
@@ -2829,7 +2833,9 @@ struct PlayerView: View {
         return 1 - smoothstep((morphP - 0.5) / 0.5)
     }
     private var morphPageScale: CGFloat {
-        guard flyVisible, !bottomSlide, !minimal, !flyOpening else { return 1 }
+        // 横屏不缩放整页（理由同 morphPageOffsetY），竖屏照旧
+        guard flyVisible, !bottomSlide, !landscapeNow,
+              !minimal, !flyOpening else { return 1 }
         return 1 - 0.03 * CGFloat(morphP)
     }
 
@@ -3203,6 +3209,20 @@ struct PlayerView: View {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + flyCloseDur + 0.02) {
             guard seq == flySeq else { return }
+            if landscapeNow {
+                // 横屏先把克隆封面真落到控件位、画一帧，
+                // 再撤页露控件封面：直接撤页时动画尾巴
+                // 还没走完，封面停在控件上方偏高一截，
+                // 换手就被拉回控件位。竖屏照旧直接撤。
+                var t = Transaction()
+                t.disablesAnimations = true
+                withTransaction(t) { morphP = 1 }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
+                    guard seq == flySeq else { return }
+                    onDismiss()
+                }
+                return
+            }
             // 落稳同一帧克隆层随页撤掉、控件封面露出来，
             // 正好在控件那个位置换手，不跳不闪
             onDismiss()
