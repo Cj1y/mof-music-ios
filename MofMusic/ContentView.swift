@@ -844,8 +844,12 @@ struct MiniPlayer: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(song.title).font(.system(size: 15, weight: .medium))
                         .foregroundStyle(G.ink).lineLimit(1)
+                        .minimumScaleFactor(0.62)
+                        .allowsTightening(true)
                     Text(song.artist).font(.system(size: 13))
                         .foregroundStyle(G.inkSoft).lineLimit(1)
+                        .minimumScaleFactor(0.65)
+                        .allowsTightening(true)
                 }
                 .id(song.key)
                 .offset(x: infoDragX)
@@ -6285,6 +6289,7 @@ enum VoiceCommand {
     /// 应用内功能：打开页面、播歌单、换样式、收藏、快进快退。
     /// 认出来就执行回 true，不认回 false 走点歌。
     private static func appCommand(_ cmd: String) -> Bool {
+#if false
         if cmd.isEmpty { return false }
         let state = AppState.shared
         func go(_ tab: Int, _ name: String) -> Bool {
@@ -6412,6 +6417,10 @@ enum VoiceCommand {
             }
         }
         return false
+#else
+        _ = cmd
+        return false
+#endif
     }
 
     /// 「Asen的歌 / Asen的歌曲 / 歌手Asen的歌」认成只说歌手；
