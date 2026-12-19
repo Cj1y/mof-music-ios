@@ -416,6 +416,9 @@ struct ContentView: View {
         Binding(get: { showPlayer }, set: { setPlayerVisible($0) })
     }
     private func setPlayerVisible(_ visible: Bool) {
+        // 先停迷你位置测量再呈现：呈现动画里迷你栏被系统
+        // 盖住/移走，量到的框会漂会变形，不能覆盖真位置
+        state.playerPresented = visible
         var t = Transaction()
         t.disablesAnimations = true
         withTransaction(t) { showPlayer = visible }
@@ -605,9 +608,15 @@ struct MiniPlayer: View {
                     .background {
                         GeometryReader { g in
                             Color.clear
-                                .onAppear { state.miniCoverFrame = g.frame(in: .global) }
+                                .onAppear {
+                                    if !state.playerPresented {
+                                        state.miniCoverFrame = g.frame(in: .global)
+                                    }
+                                }
                                 .onChange(of: g.frame(in: .global)) {
-                                    state.miniCoverFrame = $0
+                                    if !state.playerPresented {
+                                        state.miniCoverFrame = $0
+                                    }
                                 }
                         }
                     }
@@ -2598,6 +2607,29 @@ struct PlayerView: View {
     @State private var flyClosing = false
     @State private var flyCloseDur: Double = 0.34
     @State private var flySettling = false
+    // 飞的起落点照网页 beginCoverMorph 量一次冻住，整段飞
+    // 不再重读：以前每帧重读迷你位置，全屏呈现后底下迷你栏
+    // 被系统盖住做动画，量到的框一边飞一边漂、宽高还不等，
+    // 封面就变形、落错位，整页盖在主页上看着重叠。转屏作废。
+    @State private var frozenMiniFrame: CGRect? = nil
+    @State private var frozenBigFrame: CGRect? = nil
+    @State private var frozenLandscape: Bool? = nil
+    private func captureFlyFrames() {
+        frozenMiniFrame = liveMiniCoverFrame
+        frozenBigFrame = livePlayerCoverFrame
+        frozenLandscape = landscapeNow
+    }
+    private func captureFlyFramesIfNeeded() {
+        if frozenMiniFrame == nil || frozenBigFrame == nil
+            || frozenLandscape != landscapeNow {
+            captureFlyFrames()
+        } else if !flyVisible {
+            // 迷你位冻住不动；大图位开飞前按当前样子重冻
+            // （沉浸时封面小一号，拿打开时的大图位会跳）
+            frozenBigFrame = livePlayerCoverFrame
+            frozenLandscape = landscapeNow
+        }
+    }
     /// 有封面才需要封面飞入回落。没封面、横屏「空间」/
     /// 「蒙太奇」、经典歌词页（没有大封面可飞，照网页）
     /// 整页从底部滑入滑出，不走封面飞。
@@ -2651,9 +2683,25 @@ struct PlayerView: View {
         return 1 - 0.03 * CGFloat(morphP)
     }
 
+    /// 飞的时候用冻住的起落点，不重读（见 frozenMiniFrame）
+    private var playerCoverFrame: CGRect {
+        if flyVisible, let f = frozenBigFrame,
+           frozenLandscape == landscapeNow {
+            return f
+        }
+        return livePlayerCoverFrame
+    }
+    private var miniCoverFrame: CGRect {
+        if flyVisible, let f = frozenMiniFrame,
+           frozenLandscape == landscapeNow {
+            return f
+        }
+        return liveMiniCoverFrame
+    }
+
     /// 播放页封面位（飞入终点/回落起点），按真布局算死，
     /// 和真封面一像素不差，落稳换手才不跳。
-    private var playerCoverFrame: CGRect {
+    private var livePlayerCoverFrame: CGRect {
         let w = max(screenWidth, 1), h = max(screenHeight, 1)
         if landscapeNow {
             if minimal {
@@ -2696,13 +2744,20 @@ struct PlayerView: View {
                       width: side, height: side)
     }
     /// 迷你封面位：量到的真位置（全局坐标，整屏左上原点）；
-    /// 没量到才按胶囊位置估。
-    private var miniCoverFrame: CGRect {
+    /// 没量到才按胶囊位置估。迷你封面本身是正方形，量到的框
+    /// 宽高不等就是系统动画挤的，强制收成正方形（中心不动），
+    /// 不然飞的封面横竖缩放不一样、直接变形。
+    private var liveMiniCoverFrame: CGRect {
         let f = state.miniCoverFrame
         if f.width > 0, f.height > 0, f.minX >= -1, f.minY > 0,
            screenHeight <= 0 || f.maxY <= screenHeight + 1,
            screenWidth <= 0 || f.maxX <= screenWidth + 1 {
-            return f
+            let side = min(max(f.width, f.height), 48)
+            if side >= 16 {
+                return CGRect(x: f.midX - side / 2,
+                              y: f.midY - side / 2,
+                              width: side, height: side)
+            }
         }
         return CGRect(x: 28, y: max(screenHeight - 134, 0),
                       width: 32, height: 32)
@@ -2758,6 +2813,8 @@ struct PlayerView: View {
         }
         flyClosing = false
         flySettling = false
+        // 起落点量一次冻住，整段飞不再重读（照网页）
+        captureFlyFrames()
         morphP = 1
         dragDown = 0
         pageOpacity = 1
@@ -2832,6 +2889,7 @@ struct PlayerView: View {
         }
         // 下滑跟手时 morphP 已经走了一截，从那儿接着飞；
         // 没拖直接关时 morphP=0，从大图起飞
+        captureFlyFramesIfNeeded()
         if !flyVisible { morphP = 0 }
         let remainPx = (1 - morphP) * Double(morphTravel)
         flyCloseDur = min(0.54, max(0.26, remainPx / 1150))
@@ -2875,6 +2933,7 @@ struct PlayerView: View {
         flySeq += 1
         flyClosing = false
         flySettling = false
+        captureFlyFramesIfNeeded()
         dragDown = 0
         pageOpacity = 1
         morphP = morphClamp(Double(max(dy, 0) / morphTravel))
@@ -2925,9 +2984,9 @@ struct PlayerView: View {
             let x = big.minX + (mini.minX - big.minX) * p
             let y = big.minY + (mini.minY - big.minY) * p
             let w = big.width + (mini.width - big.width) * p
-            let h = big.height + (mini.height - big.height) * p
+            // 大图小图都是正方形，只用一个缩放比例：
+            // 横竖分开缩放，量到的框宽高一不等封面就变形
             let sx = w / max(big.width, 1)
-            let sy = h / max(big.height, 1)
             let bigRadius: CGFloat = minimal ? 0 : 20
             // 迷你封面真圆角：CoverImage 默认 size*0.16，32 的图是 5.12
             let miniRadius = mini.width * 0.16
@@ -2943,7 +3002,7 @@ struct PlayerView: View {
                             : (34 * (1 - p) + 6) / max(sx, 0.01),
                         y: minimal ? 0
                             : (14 * (1 - p) + 2) / max(sx, 0.01))
-                .scaleEffect(x: sx, y: sy, anchor: .topLeading)
+                .scaleEffect(sx, anchor: .topLeading)
                 .offset(x: x, y: y)
                 // 极简歌词页下滑：克隆封面边缩边淡入（照网页）
                 .opacity(showLyrics && minimal
@@ -3508,6 +3567,10 @@ struct PlayerView: View {
                 // 竖屏歌词区还按旧方向的安全区算，整页偏一截
                 safeTop = safeInsets(geo).top
                 safeBottom = safeInsets(geo).bottom
+                // 冻住的起落点是旧方向的，作废，关闭时按新方向重冻
+                frozenMiniFrame = nil
+                frozenBigFrame = nil
+                frozenLandscape = nil
                 // 转屏两个位置都作废：照网页 resize 直接落稳，
                 // 不拿旧方向的位置继续飞
                 if flyVisible, !flyClosing {
@@ -3547,6 +3610,9 @@ struct PlayerView: View {
             flyClosing = false
             morphP = 0
             pageOpacity = 0
+            frozenMiniFrame = nil
+            frozenBigFrame = nil
+            frozenLandscape = nil
         }
         .onChange(of: showQueue) { open in
             // 播放列表开着不进沉浸；关掉重新计时

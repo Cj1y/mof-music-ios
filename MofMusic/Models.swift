@@ -2322,6 +2322,11 @@ final class AppState: ObservableObject {
     // 打开播放页封面从这里飞入、关闭飞回这里，照 Apple Music。
     // 不用 @Published，量位置不触发重画。
     var miniCoverFrame: CGRect = .zero
+    // 播放页全屏呈现期间，底下迷你栏被系统盖住/做动画，
+    // 这时量到的位置会漂、宽高还会不等。呈现期间不许覆盖
+    // 上面那个真位置，不然封面飞的目标一边飞一边变、还变形，
+    // 整页落错位盖在主页上看着重叠。关页后才恢复量。
+    var playerPresented = false
 
     init() {
         load()
