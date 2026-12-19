@@ -3,6 +3,7 @@ import PhotosUI
 import UIKit
 import AVFoundation
 import Speech
+import NaturalLanguage
 
 // MARK: - 网页液态玻璃配色（照真站 theme-glass 变量）
 enum G {
@@ -438,30 +439,58 @@ struct KeyboardTapDismissInstaller: UIViewRepresentable {
     }
 }
 
-/// 语音入口：长按右下角搜索圆钮开始听写、松手结束执行。
+/// 语音入口：按住右下角搜索圆钮开始听写、松手结束执行，
+/// 像 3D Touch 那样不用按太久，认出来震一下；按住上滑取消。
 /// 搜索钮是系统底栏的，SwiftUI 挂不上手势，就在底栏上挂
 /// 长按识别，只认最右边搜索那块；短按不拦，照常进搜索页，
-/// 长按认出来就取消这次点按，不会松手又跳进搜索页。
+/// 按住认出来就取消这次点按，不会松手又跳进搜索页。
 struct SearchVoiceLongPressInstaller: UIViewRepresentable {
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         private var started = false
+        private var startY: CGFloat = 0
+        private var cancelArmed = false
         var lastAttach = Date.distantPast
         @objc func handleLongPress(_ gr: UILongPressGestureRecognizer) {
             switch gr.state {
             case .began:
                 if started { return }
                 started = true
-                // 系统触控反馈：长按认出来震一下，知道开始听了
+                cancelArmed = false
+                startY = gr.location(in: nil).y
+                // 系统触控反馈：认出来震一下，知道开始听了
                 let haptic = UIImpactFeedbackGenerator(style: .medium)
                 haptic.prepare()
                 haptic.impactOccurred()
                 Task { @MainActor in VoiceInput.shared.start() }
-            case .ended, .cancelled, .failed:
+            case .changed:
+                if !started { return }
+                // 按住上滑取消：滑过一截进入取消，滑回来恢复
+                let up = startY - gr.location(in: nil).y
+                let armed = cancelArmed ? up > 32 : up > 64
+                if armed != cancelArmed {
+                    cancelArmed = armed
+                    UIImpactFeedbackGenerator(style: .light)
+                        .impactOccurred()
+                    Task { @MainActor in
+                        VoiceInput.shared.cancelArmed = armed
+                    }
+                }
+            case .ended:
                 if !started { return }
                 started = false
+                let cancel = cancelArmed
+                cancelArmed = false
                 // 松手结束再轻震一下，和开始那下分得开
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                Task { @MainActor in VoiceInput.shared.stopAndRun() }
+                Task { @MainActor in
+                    if cancel { VoiceInput.shared.cancel() }
+                    else { VoiceInput.shared.stopAndRun() }
+                }
+            case .cancelled, .failed:
+                if !started { return }
+                started = false
+                cancelArmed = false
+                Task { @MainActor in VoiceInput.shared.cancel() }
             default:
                 break
             }
@@ -520,8 +549,10 @@ struct SearchVoiceLongPressInstaller: UIViewRepresentable {
                 target: context.coordinator,
                 action: #selector(Coordinator.handleLongPress(_:)))
             press.name = "mofSearchVoiceLongPress"
-            press.minimumPressDuration = 0.35
-            press.allowableMovement = 24
+            // 像 3D Touch：不用按太久，0.2 秒认出来震一下；
+            // 上滑取消要能滑远，移动不设限
+            press.minimumPressDuration = 0.2
+            press.allowableMovement = 1000
             // 长按认出来就取消点按，松手不跳搜索页；短按照常进搜索
             press.cancelsTouchesInView = true
             press.delegate = context.coordinator
@@ -5582,6 +5613,8 @@ final class VoiceInput: ObservableObject {
     static let shared = VoiceInput()
     @Published var active = false
     @Published var text = ""
+    /// 按住上滑进入取消区：松手不执行，滑回来恢复
+    @Published var cancelArmed = false
     @Published var levels: [CGFloat] = Array(repeating: 0.08, count: 28)
 
     private let engine = AVAudioEngine()
@@ -5595,6 +5628,7 @@ final class VoiceInput: ObservableObject {
         if active { return }
         active = true
         stopping = false
+        cancelArmed = false
         text = ""
         levels = Array(repeating: 0.08, count: 28)
         let state = AppState.shared
@@ -5693,12 +5727,26 @@ final class VoiceInput: ObservableObject {
         }
     }
 
+    /// 上滑取消：不执行，刚才在播的恢复播
+    func cancel() {
+        if !active { return }
+        stopping = true
+        teardown()
+        active = false
+        cancelArmed = false
+        text = ""
+        if wasPlaying && !AppState.shared.player.isPlaying {
+            AppState.shared.player.toggle()
+        }
+    }
+
     func stopAndRun() {
         if !active { return }
         stopping = true
         let heard = text.trimmingCharacters(in: .whitespacesAndNewlines)
         teardown()
         active = false
+        cancelArmed = false
         text = ""
         if heard.isEmpty || heard.hasPrefix("没有") || heard.hasSuffix("不可用")
             || heard.hasSuffix("打不开") {
@@ -5847,85 +5895,166 @@ enum VoiceCommand {
     }
 }
 
+/// 语音文字照小样：左对齐大字，词一个个从模糊到清晰、
+/// 从下面 8pt 浮上来，0.55 秒；已出的词不动，新词才动。
+/// 字号 clamp(31, 屏宽 8.6%, 43)，800 粗，字距 -1.5%。
 struct VoiceOverlay: View {
     @ObservedObject var voice = VoiceInput.shared
 
+    /// 照小样分词：英文按词、中文按词段；词之间的空格标点
+    /// 跟在前一个词后面，识别什么显示什么，不丢字。
     private var tokens: [String] {
+        let text = voice.text
+        if text.isEmpty { return [] }
+        let tokenizer = NLTokenizer(unit: .word)
+        tokenizer.string = text
         var result: [String] = []
-        var word = ""
-        for ch in voice.text {
-            if ch.isASCII && (ch.isLetter || ch.isNumber) {
-                word.append(ch)
-            } else {
-                if !word.isEmpty {
-                    result.append(word)
-                    word = ""
-                }
-                if !ch.isWhitespace {
-                    result.append(String(ch))
-                }
+        var cursor = text.startIndex
+        tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) {
+            range, _ in
+            if cursor < range.lowerBound {
+                let gap = String(text[cursor..<range.lowerBound])
+                if result.isEmpty { result.append(gap) }
+                else { result[result.count - 1] += gap }
             }
+            result.append(String(text[range]))
+            cursor = range.upperBound
+            return true
         }
-        if !word.isEmpty { result.append(word) }
-        return result
-    }
-
-    private var bigText: Text {
-        if tokens.isEmpty {
-            return Text("说吧")
-                .font(.system(size: 40, weight: .bold))
-                .foregroundColor(Color.white.opacity(0.35))
+        if cursor < text.endIndex {
+            let tail = String(text[cursor..<text.endIndex])
+            if result.isEmpty { result.append(tail) }
+            else { result[result.count - 1] += tail }
         }
-        var attributed = AttributedString("")
-        for (i, token) in tokens.enumerated() {
-            let age = tokens.count - 1 - i
-            let alpha = age == 0 ? 1.0 : max(0.55, 1.0 - Double(age) * 0.04)
-            var piece = AttributedString(token)
-            piece.font = .system(size: 40, weight: .bold)
-            piece.foregroundColor = Color.white.opacity(alpha)
-            attributed.append(piece)
-            if token.first?.isASCII == true && i < tokens.count - 1 {
-                var space = AttributedString(" ")
-                space.font = .system(size: 40, weight: .bold)
-                attributed.append(space)
-            }
-        }
-        return Text(attributed)
+        return result.isEmpty ? [text] : result
     }
 
     var body: some View {
         if voice.active {
-            ZStack {
-                Color.black.opacity(0.86)
-                    .ignoresSafeArea()
-                VStack(spacing: 0) {
-                    Spacer()
-                    bigText
-                        .multilineTextAlignment(.center)
-                        .lineSpacing(8)
-                        .padding(.horizontal, 28)
-                        .animation(.easeOut(duration: 0.18), value: voice.text)
-                    Spacer()
-                    HStack(alignment: .center, spacing: 4) {
-                        ForEach(Array(voice.levels.enumerated()), id: \.offset) {
-                            item in
-                            Capsule()
-                                .fill(Color.white)
-                                .frame(width: 4,
-                                       height: 6 + item.element * 54)
+            GeometryReader { geo in
+                let fontSize = min(max(geo.size.width * 0.086, 31), 43)
+                ZStack {
+                    Color.black.opacity(0.86)
+                        .ignoresSafeArea()
+                    VStack(spacing: 0) {
+                        Spacer()
+                        VoiceFlowLayout(lineSpacing: fontSize * 0.22) {
+                            ForEach(Array(tokens.enumerated()),
+                                    id: \.offset) { item in
+                                VoiceWordView(token: item.element,
+                                              fontSize: fontSize)
+                                    .id("\(item.offset)-\(item.element)")
+                            }
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .opacity(voice.cancelArmed ? 0.35 : 1)
+                        .padding(.horizontal, 26)
+                        Text(voice.cancelArmed
+                             ? "松手取消" : "松手结束 · 上滑取消")
+                            .font(.system(size: 12.5))
+                            .tracking(0.5)
+                            .foregroundColor(voice.cancelArmed
+                                ? Color.red.opacity(0.9)
+                                : Color.white.opacity(0.34))
+                            .padding(.top, 18)
+                        HStack(alignment: .center, spacing: 0) {
+                            ForEach(Array(voice.levels.enumerated()),
+                                    id: \.offset) { item in
+                                let boost = CGFloat(0.55 + 0.45 * sin(
+                                    Double(item.offset)
+                                    / Double(max(voice.levels.count - 1, 1))
+                                    * Double.pi))
+                                Capsule()
+                                    .fill(Color.white.opacity(
+                                        0.55 + 0.45 * min(
+                                            1, Double(item.element) * 1.6)))
+                                    .frame(
+                                        width: max(
+                                            2.4,
+                                            (geo.size.width - 52)
+                                            / CGFloat(voice.levels.count)
+                                            * 0.42),
+                                        height: max(
+                                            3.2,
+                                            item.element * boost * 68))
+                                    .frame(maxWidth: .infinity)
+                            }
+                        }
+                        .frame(height: 74)
+                        .padding(.horizontal, 26)
+                        .padding(.top, 10)
+                        .animation(.linear(duration: 0.08),
+                                   value: voice.levels)
                     }
-                    .frame(height: 64)
-                    .animation(.linear(duration: 0.08), value: voice.levels)
-                    Text("松手结束")
-                        .font(.system(size: 14))
-                        .foregroundColor(Color.white.opacity(0.55))
-                        .padding(.top, 14)
-                        .padding(.bottom, 110)
+                    .padding(.bottom, 96)
                 }
             }
             .transition(.opacity)
             .allowsHitTesting(false)
+        }
+    }
+}
+
+/// 一个词的入场：模糊 14、透明、下沉 8，到清晰实心原位，
+/// 0.55 秒 cubic-bezier(.22,1,.36,1)，和小样一模一样。
+private struct VoiceWordView: View {
+    let token: String
+    let fontSize: CGFloat
+    @State private var shown = false
+    var body: some View {
+        Text(token)
+            .font(.system(size: fontSize, weight: .heavy))
+            .tracking(-fontSize * 0.015)
+            .foregroundColor(.white)
+            .opacity(shown ? 1 : 0)
+            .blur(radius: shown ? 0 : 14)
+            .offset(y: shown ? 0 : 8)
+            .onAppear {
+                withAnimation(.timingCurve(0.22, 1, 0.36, 1,
+                                           duration: 0.55)) {
+                    shown = true
+                }
+            }
+    }
+}
+
+/// 词流式排版：左对齐一行行排，排不下折行，行距照小样 1.22 倍行高。
+private struct VoiceFlowLayout: Layout {
+    var lineSpacing: CGFloat
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews,
+                      cache: inout ()) -> CGSize {
+        let maxW = proposal.width ?? 0
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowH: CGFloat = 0
+        for sub in subviews {
+            let size = sub.sizeThatFits(.unspecified)
+            if x > 0, x + size.width > maxW {
+                x = 0
+                y += rowH + lineSpacing
+                rowH = 0
+            }
+            x += size.width
+            rowH = max(rowH, size.height)
+        }
+        return CGSize(width: maxW, height: y + rowH)
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize,
+                       subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowH: CGFloat = 0
+        for sub in subviews {
+            let size = sub.sizeThatFits(.unspecified)
+            if x > bounds.minX, x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowH + lineSpacing
+                rowH = 0
+            }
+            sub.place(at: CGPoint(x: x, y: y),
+                      proposal: ProposedViewSize(size))
+            x += size.width
+            rowH = max(rowH, size.height)
         }
     }
 }
