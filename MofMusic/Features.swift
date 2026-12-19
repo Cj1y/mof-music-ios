@@ -2452,6 +2452,19 @@ struct ImportSheet: View {
 // 现在 Info.plist 开发语言改 zh-Hans，加 zh-Hans/en 两份
 // AppShortcuts.strings，每次启动 updateAppShortcutParameters
 // 按当前包名重新登记（自签重签改包名也不丢）。
+//
+// 还没通的真因（真机截图「不支持」）：「用 Mof Music
+// 播放…」这种说法先被 Siri 自带的媒体指令抢走，它去查
+// 这个 App 支不支持 SiriKit 媒体播放（INPlayMediaIntent），
+// 没接就回「不支持」，根本轮不到 App Shortcuts。而
+// SiriKit 的 Siri 权限免费 Apple ID 签不出来（付费才有），
+// 自签这条路走不通。所以说法换成媒体指令抢不走的：
+// 点歌 / 换一首 / 我喜欢的音乐（不带「播放」），旧说法
+// 留着不删。另外一句点歌的歌名只能是系统提前知道的
+// （suggestedEntities），以前现拉推荐、慢了就空，任意
+// 歌名 Siri 认不出；现在喂最近播放+Mof歌单+我喜欢
+// 缓存的本地歌，播新歌就重新登记。任意歌名走「点歌」
+// 说法，Siri 问一句再答歌名搜。
 
 struct PlayPauseIntent: AppIntent {
     static var title: LocalizedStringResource = "播放或暂停"
@@ -2646,9 +2659,29 @@ struct SongEntityQuery: EntityStringQuery {
     }
 
     func suggestedEntities() async throws -> [SongEntity] {
-        let songs = await API.recommendSongs()
-        Self.storeSongs(songs)
-        return songs.prefix(10).map {
+        // 一句点歌的歌名只能是这里提前喂给系统的。以前现拉
+        // 推荐（联网慢/失败就空），她歌单里的歌 Siri 一个都
+        // 认不出。现在只喂本地已有的：最近播放、Mof歌单、
+        // 我喜欢缓存前段，不联网、立刻有。播了新歌会重新
+        // 登记（onSongPlayed 里 updateAppShortcutParameters）。
+        let state = AppState.shared
+        var songs: [Song] = []
+        var seen = Set<String>()
+        func add(_ list: [Song]) {
+            for song in list where seen.insert(song.key).inserted {
+                songs.append(song)
+            }
+        }
+        add(state.recent)
+        add(state.localPlaylists.first?.songs ?? [])
+        add(state.favorites)
+        if let pl = state.likedPlaylist,
+           let cached = PlaylistCache.cached("pl-\(pl.id)") {
+            add(Array(cached.songs.prefix(80)))
+        }
+        let picked = Array(songs.prefix(60))
+        Self.storeSongs(picked)
+        return picked.map {
             SongEntity(id: $0.key, title: $0.title, artist: $0.artist)
         }
     }
@@ -2701,33 +2734,51 @@ struct PlaySongIntent: AppIntent {
 
 struct MofShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
+        // 带「播放/放/听」的说法会被 Siri 自带媒体指令抢走，
+        // 查不到 SiriKit 媒体支持就回「不支持」。每项都加
+        // 抢不走的说法（点歌/换一首/不带播放），旧说法保留。
         AppShortcut(intent: PlayPauseIntent(),
                     phrases: ["用 \(.applicationName) 播放或暂停",
                               "在 \(.applicationName) 播放",
-                              "用 \(.applicationName) 暂停"],
+                              "用 \(.applicationName) 暂停",
+                              "\(.applicationName) 继续听",
+                              "用 \(.applicationName) 继续",
+                              "\(.applicationName) 停一下"],
                     shortTitle: "播放或暂停", systemImageName: "playpause.fill")
         AppShortcut(intent: NextSongIntent(),
                     phrases: ["用 \(.applicationName) 下一首",
-                              "在 \(.applicationName) 切歌"],
+                              "在 \(.applicationName) 切歌",
+                              "\(.applicationName) 换一首",
+                              "用 \(.applicationName) 换歌"],
                     shortTitle: "下一首", systemImageName: "forward.fill")
         AppShortcut(intent: PreviousSongIntent(),
-                    phrases: ["用 \(.applicationName) 上一首"],
+                    phrases: ["用 \(.applicationName) 上一首",
+                              "\(.applicationName) 前一首",
+                              "用 \(.applicationName) 回上一首"],
                     shortTitle: "上一首", systemImageName: "backward.fill")
         AppShortcut(intent: PlayLikedIntent(),
                     phrases: ["用 \(.applicationName) 播放我喜欢的音乐",
                               "在 \(.applicationName) 播我喜欢的",
-                              "用 \(.applicationName) 放我喜欢的音乐"],
+                              "用 \(.applicationName) 放我喜欢的音乐",
+                              "\(.applicationName) 我喜欢的音乐",
+                              "用 \(.applicationName) 点我喜欢的音乐",
+                              "\(.applicationName) 来我喜欢的"],
                     shortTitle: "播放我喜欢的音乐", systemImageName: "heart.fill")
         AppShortcut(intent: SearchPlayIntent(),
                     phrases: ["用 \(.applicationName) 搜歌播放",
                               "在 \(.applicationName) 点歌",
                               "用 \(.applicationName) 放一首歌",
-                              "用 \(.applicationName) 播放一首歌"],
+                              "用 \(.applicationName) 播放一首歌",
+                              "\(.applicationName) 点歌",
+                              "用 \(.applicationName) 点一首",
+                              "\(.applicationName) 找一首歌"],
                     shortTitle: "搜歌播放", systemImageName: "magnifyingglass")
         AppShortcut(intent: PlaySongIntent(),
                     phrases: ["用 \(.applicationName) 播放 \(\.$song)",
                               "在 \(.applicationName) 放 \(\.$song)",
-                              "用 \(.applicationName) 听 \(\.$song)"],
+                              "用 \(.applicationName) 听 \(\.$song)",
+                              "\(.applicationName) 点 \(\.$song)",
+                              "用 \(.applicationName) 点 \(\.$song)"],
                     shortTitle: "播放歌曲", systemImageName: "music.note")
     }
 }

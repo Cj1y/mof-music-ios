@@ -21,6 +21,10 @@ targets:
       - path: MofMusic/en.lproj/AppShortcuts.strings
     info:
       path: MofMusic/Info.plist
+    entitlements:
+      path: MofMusic/MofMusic.entitlements
+      properties:
+        com.apple.developer.siri: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.mofmusic.app

@@ -2644,9 +2644,13 @@ struct PlayerView: View {
         let baseSide = min(272, w * 0.72)
         let immSide = min(228, w * 0.60)
         let side = immersive ? immSide : baseSide
-        // 封面区高照布局：屏高 - 安全区 - 顶行(10+44)
-        // - 控件组 134 - 底距 28
-        let areaH = max(h - safeTop - safeBottom - 216, 1)
+        // 真布局里 geo 安全区是 0（整页 ignoresSafeArea），
+        // 封面区高在布局代码里是 h-216，中心 (区高-64)/2，
+        // 区顶在 safeTop+54。以前这里又减了一遍窗口安全区
+        // （safeTop+safeBottom），克隆封面落点比真封面高
+        // 约 46，落稳换手就跳一截，打开回落都错。照网页
+        // 量真位置的口径：和布局代码用同一套数，不重复减。
+        let areaH = max(h - 216, 1)
         let centerY = immersive ? 14 + immSide / 2 : (areaH - 64) / 2
         return CGRect(x: w / 2 - side / 2,
                       y: safeTop + 10 + 44 + centerY - side / 2,
@@ -3452,6 +3456,17 @@ struct PlayerView: View {
             }
             .onChange(of: geo.size.height) { screenHeight = $0 }
             .onChange(of: geo.size.width) { screenWidth = $0 }
+            .onChange(of: landscape) { _ in
+                // 转屏两个位置都作废：照网页 resize 直接落稳，
+                // 不拿旧方向的位置继续飞
+                if flyVisible, !flyClosing {
+                    flySeq += 1
+                    flyVisible = false
+                    morphP = 0
+                    pageOpacity = 1
+                    dragDown = 0
+                }
+            }
             // 播放页屏内：整页钳在屏幕里，封面/歌词/背景都不出边不被切
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()

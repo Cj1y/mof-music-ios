@@ -2344,6 +2344,8 @@ final class AppState: ObservableObject {
             self.recent.insert(song, at: 0)
             if self.recent.count > 100 { self.recent = Array(self.recent.prefix(100)) }
             self.save()
+            // 最近播放变了，Siri 一句点歌能认的歌名跟着更新
+            MofShortcuts.updateAppShortcutParameters()
         }
     }
 

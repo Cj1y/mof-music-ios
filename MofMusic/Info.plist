@@ -74,6 +74,20 @@
 			<string>Mof</string>
 		</dict>
 	</array>
+	<!-- SiriKit 媒体入口：Siri 自带播放指令送 INPlayMediaIntent
+	     进来。Siri 权限免费 Apple ID 签不出来，自签可能不送，
+	     先接好；免费自签靠 App Shortcuts 点歌说法。 -->
+	<key>NSSiriUsageDescription</key>
+	<string>用 Siri 点歌、播放我喜欢的音乐。</string>
+	<key>INIntentsSupported</key>
+	<array>
+		<string>INPlayMediaIntent</string>
+	</array>
+	<key>INSupportedMediaCategories</key>
+	<array>
+		<string>INMediaCategoryMusic</string>
+		<string>INMediaCategoryGeneral</string>
+	</array>
 	<!-- 桌面图标长按快捷菜单（静态四项，之后按播放状态动态换标题） -->
 	<key>UIApplicationShortcutItems</key>
 	<array>
