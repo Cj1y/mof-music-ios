@@ -3023,30 +3023,61 @@ struct WordLyricText: View {
     let size: CGFloat
     let weight: Font.Weight
     let alignment: TextAlignment
+    var active: Bool = true
+    @EnvironmentObject var player: Player
     @EnvironmentObject var clock: PlaybackClock
+    // 进度时钟 0.5 秒才报一次真时间，逐字靠锚点往后推：
+    // 每次真时间到了记下锚，帧里用锚+流逝时间算唱到哪，
+    // 和蒙太奇一个做法，不然逐字半秒一跳、不流畅
+    @State private var anchorTime: Double = 0
+    @State private var anchorDate = Date()
     var body: some View {
-        // 逐字要细粒度时间，进度时钟 0.5 秒一跳不够，
-        // 只在当前句用 TimelineView 按帧刷
-        TimelineView(.periodic(from: .now, by: 0.05)) { _ in
-            let now = clock.time
+        // 当前句按屏幕刷新率逐帧刷（ProMotion 120 帧，
+        // Info.plist 已放开 60 帧上限）；非当前句/暂停不刷。
+        // 当前和非当前用同一个视图，换句不切换视图类型，
+        // 不然换句那一下新旧字交叉淡入淡出，部分字短暂消失
+        TimelineView(.animation(minimumInterval: nil,
+                                paused: !active || !player.isPlaying)) { ctx in
+            let now = active && player.isPlaying
+                ? anchorTime + ctx.date.timeIntervalSince(anchorDate)
+                : clock.time
             Text(attributed(now: now))
                 .font(.system(size: size, weight: weight))
                 .multilineTextAlignment(alignment)
                 .lineLimit(nil)
                 .fixedSize(horizontal: false, vertical: true)
         }
+        .onAppear {
+            anchorTime = clock.time
+            anchorDate = Date()
+        }
+        .onChange(of: clock.time) { newTime in
+            anchorTime = newTime
+            anchorDate = Date()
+        }
+        .onChange(of: player.isPlaying) { _ in
+            anchorTime = clock.time
+            anchorDate = Date()
+        }
     }
     private func attributed(now: Double) -> AttributedString {
         var out = AttributedString()
         for word in line.words {
             var part = AttributedString(word.text)
-            let p: Double
-            if word.duration > 0 {
-                p = min(max((now - word.start) / word.duration, 0), 1)
+            if active {
+                let p: Double
+                if word.duration > 0 {
+                    p = min(max((now - word.start) / word.duration, 0), 1)
+                } else {
+                    p = now >= word.start ? 1 : 0
+                }
+                // 没唱到的照网页极简 .48：以前 .35 再叠位置虚化，
+                // 换句滚动时没唱到的字淡到看不见，像短暂消失
+                part.foregroundColor = .white.opacity(0.48 + 0.52 * p)
             } else {
-                p = now >= word.start ? 1 : 0
+                // 非当前句整行一个颜色，淡由外层 foregroundStyle 管
+                part.foregroundColor = .white
             }
-            part.foregroundColor = .white.opacity(0.35 + 0.65 * p)
             out += part
         }
         return out

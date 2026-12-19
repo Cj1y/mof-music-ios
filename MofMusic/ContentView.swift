@@ -5171,10 +5171,14 @@ struct LyricsView: View {
                             // 文字只占实际宽度，行其余地方是空白热区
                             WrapWidthLayout {
                                 VStack(alignment: state.lyricLeft ? .leading : .center, spacing: 3) {
-                                    if active, line.words.count > 1 {
+                                    if line.words.count > 1 {
+                                        // 有逐字一直用逐字视图，当前/非当前
+                                        // 只换 active：换句时切换视图类型会
+                                        // 交叉淡入淡出，部分字短暂消失
                                         WordLyricText(line: line, size: size,
                                                       weight: minimal ? .heavy : .bold,
-                                                      alignment: state.lyricLeft ? .leading : .center)
+                                                      alignment: state.lyricLeft ? .leading : .center,
+                                                      active: active)
                                     } else {
                                         Text(line.text)
                                             .font(.system(size: size,
@@ -5193,8 +5197,9 @@ struct LyricsView: View {
                                     }
                                 }
                                 .foregroundStyle(active ? .white : .white.opacity(0.52))
-                                .animation(.easeInOut(duration: 0.4),
-                                           value: active)
+                                // 字号不做动画（照网页）：放大过程里
+                                // 每帧重新折行，字会抽搐、部分短暂消失；
+                                // 换句字号直接到位，整列平滑滚动
                                 // 虚化照网页：按行在可视区的位置淡，
                                 // 手动滚动时字滚到上下边自己变淡，
                                 // 只变淡不用模糊（模糊会漏色边）
