@@ -2780,8 +2780,22 @@ struct PlayerView: View {
     /// 没飞时下拉跟手同步淡，底下页面整个关闭过程都露得
     /// 出来，不等退完才消失、没有黑屏挡。
     private var backdropOpacity: Double {
+        // 横屏单独：背景先实底盖住底下迷你栏/底栏，控件
+        // 后淡入；关闭时控件先没、背景后半程才淡出露迷你栏。
+        // 以前整页一起半透明，横屏歌名/进度/暂停正好压在
+        // 迷你栏同一截，两层控件重叠错位。竖屏原样不动。
+        if landscapeNow, flyVisible, !bottomSlide {
+            return 1 - smoothstep((morphP - 0.5) / 0.5)
+        }
         if flyVisible || bottomSlide { return 1 }
         return max(0, 1 - Double(dragDown) / 200 * 0.95)
+    }
+    /// 横屏控件/歌词淡入比背景晚：打开封面飞过半程、
+    /// 背景已实底，歌名控件才出来；关闭控件先淡没，
+    /// 背景再淡出，不和迷你栏叠字。只管横屏经典/极简。
+    private var landscapeContentOpacity: Double {
+        guard landscapeNow, flyVisible, !bottomSlide else { return 1 }
+        return 1 - smoothstep((morphP - 0.30) / 0.45)
     }
     /// 下滑跟手时封面要走的纵向距离（照网页 travel）：
     /// 极简按封面顶边到迷你顶边的实际距离（至少 240），
@@ -2807,6 +2821,10 @@ struct PlayerView: View {
     }
     private var morphPageOpacity: Double {
         guard flyVisible, !bottomSlide else { return pageOpacity }
+        // 横屏整页容器不淡：背景和控件各走各的
+        // （backdropOpacity / landscapeContentOpacity），
+        // 克隆封面在同层并排，不受影响。竖屏原样。
+        if landscapeNow { return 1 }
         if minimal || flyOpening { return 1 - smoothstep(morphP) }
         return 1 - smoothstep((morphP - 0.5) / 0.5)
     }
@@ -3564,6 +3582,7 @@ struct PlayerView: View {
                         onClose: { closePlayer() })
                 } else if landscape {
                     landscapePlayer(geo)
+                        .opacity(landscapeContentOpacity)
                 } else {
                 VStack(spacing: 0) {
                     // 顶行照网页恒高 44（上边距 10 + 安全区）：封面页不放
