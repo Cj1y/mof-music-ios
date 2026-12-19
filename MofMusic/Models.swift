@@ -2299,7 +2299,9 @@ final class AppState: ObservableObject {
     @Published var cacheCustom: Bool = false
     // 默认预设（她 2026-12-18 定的）：没选过就按这些，选过记住选择
     @Published var songCoverOn: Bool = true     // 歌单内歌曲封面默认开
-    @Published var favTarget: String = "mof" { didSet { rebuildFavoriteKeys() } }    // 收藏默认进 Mof歌单（选择栏左边）
+    // 收藏到歌单：存目标歌单 id，导入/自建/Mof歌单都可选；
+    // "liked" 是我喜欢的音乐，老值 "mof" 按第一个歌单（Mof歌单）算
+    @Published var favTarget: String = "mof" { didSet { rebuildFavoriteKeys() } }
     @Published var homeMode: String = "推荐"     // 主页模式默认推荐
     @Published var homeStyle: String = "默认"    // 主页样式默认「默认」
     @Published var playerStyle: String = "经典"  // 播放器样式默认经典
@@ -2361,11 +2363,24 @@ final class AppState: ObservableObject {
     var isSynced: Bool { !uid.isEmpty }
     var likedPlaylist: PlaylistInfo? { syncedPlaylists.first { $0.liked } }
 
+    /// 收藏目标歌单：选的那个导入/自建歌单；选了我喜欢的音乐
+    /// 或歌单被删了就退回第一个（Mof歌单）
+    var favPlaylist: LocalPlaylist? {
+        guard favTarget != "liked" else { return nil }
+        return localPlaylists.first { $0.id == favTarget } ?? localPlaylists.first
+    }
+    var favTargetName: String {
+        favTarget == "liked" ? "我喜欢的音乐" : (favPlaylist?.name ?? "Mof歌单")
+    }
+    var favTargetId: String {
+        favTarget == "liked" ? "liked" : (favPlaylist?.id ?? "mof")
+    }
+
     private func rebuildFavoriteKeys() {
         // isFavorite 每行渲染都问，查集合，不扫近千首的数组
-        favoriteKeys = favTarget == "mof"
-            ? Set((localPlaylists.first?.songs ?? []).map { $0.key })
-            : Set(favorites.map { $0.key })
+        favoriteKeys = favTarget == "liked"
+            ? Set(favorites.map { $0.key })
+            : Set((favPlaylist?.songs ?? []).map { $0.key })
     }
 
     func isFavorite(_ song: Song) -> Bool {
@@ -2373,20 +2388,24 @@ final class AppState: ObservableObject {
     }
 
     func toggleFavorite(_ song: Song) {
-        if favTarget == "mof" {
+        if favTarget == "liked" {
+            if isFavorite(song) {
+                favorites.removeAll { $0.key == song.key }
+            } else {
+                favorites.insert(song, at: 0)
+            }
+        } else {
             if localPlaylists.isEmpty {
                 localPlaylists = [LocalPlaylist(id: "mof-default", name: "Mof歌单", songs: [])]
             }
+            let targetId = favPlaylist?.id ?? localPlaylists[0].id
+            guard let i = localPlaylists.firstIndex(where: { $0.id == targetId }) else { return }
             if isFavorite(song) {
-                localPlaylists[0].songs.removeAll { $0.key == song.key }
+                localPlaylists[i].songs.removeAll { $0.key == song.key }
             } else {
-                localPlaylists[0].songs.insert(song, at: 0)
-                showToast("已添加到 Mof歌单")
+                localPlaylists[i].songs.insert(song, at: 0)
+                showToast("已添加到 \(localPlaylists[i].name)")
             }
-        } else if isFavorite(song) {
-            favorites.removeAll { $0.key == song.key }
-        } else {
-            favorites.insert(song, at: 0)
         }
         save()
         pushCloud()

@@ -946,7 +946,7 @@ struct SongCardList: View {
                         if i == songs.count - 1 { onLastAppear?() }
                     }
                     .contextMenu {
-                        Button(state.isFavorite(song) ? "取消收藏" : "收藏") {
+                        Button(state.isFavorite(song) ? "取消收藏" : "收藏到歌单") {
                             state.toggleFavorite(song)
                         }
                         ForEach(Array(state.localPlaylists.enumerated()), id: \.offset) { _, pl in
@@ -2168,10 +2168,13 @@ struct SettingsView: View {
                         .onChange(of: state.songCoverOn) { _ in state.persist() }
                         .settingsRow()
                     rowDivider
-                    choiceRow("收藏功能",
-                              value: state.favTarget == "mof" ? "Mof歌单" : "我喜欢的音乐",
-                              options: [("Mof歌单", "mof"), ("我喜欢的音乐", "liked")],
-                              selected: state.favTarget) { state.favTarget = $0; state.persist() }
+                    // 收藏到歌单：每个歌单都可选，导入/自建/Mof歌单都在，
+                    // 外加我喜欢的音乐
+                    choiceRow("收藏到歌单",
+                              value: state.favTargetName,
+                              options: state.localPlaylists.map { ($0.name, $0.id) }
+                                  + [("我喜欢的音乐", "liked")],
+                              selected: state.favTargetId) { state.favTarget = $0; state.persist() }
                     rowDivider
                     choiceRow("主页模式", value: state.homeMode,
                               options: [("推荐", "推荐"), ("我喜欢的音乐", "我喜欢的音乐"),
