@@ -135,16 +135,6 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     }
 
     /// SiriKit 媒体指令（播放/搜索/添加/喜欢）送到这里
-    func application(_ application: UIApplication,
-                     handlerFor intent: INIntent) -> Any? {
-        switch intent {
-        case is INPlayMediaIntent, is INSearchForMediaIntent,
-             is INAddMediaIntent, is INUpdateMediaAffinityIntent:
-            return SiriMediaHandler()
-        default:
-            return nil
-        }
-    }
 
     func application(
         _ application: UIApplication,

@@ -6537,7 +6537,6 @@ enum VoiceCommand {
         }
     }
 
-#if false
     /// 「播放xxx」优先歌名：先认歌名完全对上的，
     /// 歌手对上只是加分，Live/DJ/翻唱版往后排；
     /// 歌名实在对不上，才当歌手名走知名歌手那条。
@@ -6615,9 +6614,6 @@ enum VoiceCommand {
             }
         }
     }
-#else
-    private static func searchAndPlay(_ query: String) {}
-#endif
 }
 
 /// 语音文字照小样：左对齐大字，词一个个从模糊到清晰、
@@ -6762,7 +6758,7 @@ private struct VoiceWordView: View {
                 .offset(x: flicker ? -1.6 : -0.6)
                 .opacity(isLatest ? (flicker ? 0.55 : 0.18) : 0.12)
             Text(token)
-                .foregroundColor(Color.magenta)
+                .foregroundColor(Color.pink)
                 .offset(x: flicker ? 1.6 : 0.6)
                 .opacity(isLatest ? (flicker ? 0.18 : 0.55) : 0.12)
             Text(token)
