@@ -2637,6 +2637,213 @@ private struct ClipUnlessLandscape: ViewModifier {
     }
 }
 
+/// 封面飞入回落的 120 帧驱动：Info.plist 的开关只是放开
+/// 上限，系统按正在跑的动画自己定刷新率，整页虚化背景+
+/// 歌词+控件一起淡的时候它只给 60 帧，看着顶多 60。
+/// 飞的这半秒挂一个只要 120 帧的 CADisplayLink（照瀑布
+/// 那套 preferredFrameRateRange），系统把刷新率抬到 120，
+/// SwiftUI 弹簧跟着按 120 帧走；飞完立刻撤，不常驻耗电。
+/// 回调本身不做事，位置还是弹簧算，不改动画样子和落点。
+private final class MorphFrameRateDriver: NSObject {
+    static let shared = MorphFrameRateDriver()
+    private var link: CADisplayLink?
+    private var stopWork: DispatchWorkItem?
+    private var lastTimestamp: CFTimeInterval = 0
+
+    func run(seconds: Double) {
+        stopWork?.cancel()
+        if link == nil {
+            let link = CADisplayLink(
+                target: self, selector: #selector(tick(_:)))
+            link.preferredFrameRateRange = CAFrameRateRange(
+                minimum: 80, maximum: 120, preferred: 120)
+            link.add(to: .main, forMode: .common)
+            self.link = link
+        }
+        let work = DispatchWorkItem { [weak self] in self?.stop() }
+        stopWork = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + max(seconds, 0.1), execute: work)
+    }
+
+    func stop() {
+        stopWork?.cancel()
+        stopWork = nil
+        link?.invalidate()
+        link = nil
+    }
+
+    @objc private func tick(_ link: CADisplayLink) {
+        lastTimestamp = link.timestamp
+    }
+}
+
+/// 整页跟着 morphP 走的那几下（位移/缩放/淡入淡出、背景
+/// 淡、横屏控件淡）单独做成 AnimatableModifier：以前
+/// morphP 一变，播放页整棵视图树跟着重算，虚化背景、歌词
+/// 列、控件全刷一遍，120 帧每帧只有 8 毫秒，算不完就
+/// 掉回 60。现在只有这个 modifier 按帧插值，里面的内容
+/// 原样不动，只动 transform 和透明度，GPU 直接合成。
+/// 公式和以前一模一样，位置落点不变。
+private struct MorphPageModifier: AnimatableModifier {
+    enum Mode { case page, backdrop, landscapeContent }
+    var mode: Mode
+    var p: Double
+    var dragDown: CGFloat
+    var pageOpacity: Double
+    var landscape: Bool
+    var minimal: Bool
+    var flyOpening: Bool
+    var flyVisible: Bool
+    var bottomSlide: Bool
+    var screenHeight: CGFloat
+
+    var animatableData: AnimatablePair<Double,
+        AnimatablePair<CGFloat, Double>> {
+        get { AnimatablePair(p, AnimatablePair(dragDown, pageOpacity)) }
+        set {
+            p = newValue.first
+            dragDown = newValue.second.first
+            pageOpacity = newValue.second.second
+        }
+    }
+
+    private func clamp(_ v: Double) -> Double { min(max(v, 0), 1) }
+    private func smoothstep(_ v: Double) -> Double {
+        let t = clamp(v)
+        return t * t * (3 - 2 * t)
+    }
+
+    func body(content: Content) -> some View {
+        let opacity: Double
+        var scale: CGFloat = 1
+        var offsetY: CGFloat = 0
+        switch mode {
+        case .page:
+            if flyVisible, !bottomSlide {
+                opacity = landscape ? 1
+                    : (minimal || flyOpening)
+                        ? 1 - smoothstep(p)
+                        : 1 - smoothstep((p - 0.5) / 0.5)
+                if !landscape, !minimal, !flyOpening {
+                    scale = 1 - 0.03 * CGFloat(clamp(p))
+                    offsetY = CGFloat(p) * max(screenHeight, 1) * 0.58
+                }
+            } else {
+                opacity = pageOpacity
+                offsetY = dragDown
+            }
+        case .backdrop:
+            if landscape, flyVisible, !bottomSlide {
+                opacity = 1 - smoothstep((p - 0.5) / 0.5)
+            } else if flyVisible || bottomSlide {
+                opacity = 1
+            } else {
+                opacity = max(0, 1 - Double(dragDown) / 200 * 0.95)
+            }
+        case .landscapeContent:
+            opacity = (landscape && flyVisible && !bottomSlide)
+                ? 1 - smoothstep((p - 0.30) / 0.45) : 1
+        }
+        return content
+            .scaleEffect(scale, anchor: .bottom)
+            .offset(y: offsetY)
+            .opacity(opacity)
+    }
+}
+
+/// 极简克隆封面的渐隐 mask 随进度收掉（照网页 --morph-p）：
+/// p=0 和真清晰封面一模一样，p=1 收成完整小图，落到迷你
+/// 图上不跳。经典不带 mask：以前经典也挂一层纯黑 mask，
+/// 等于每帧多一遍全图离屏合成，拖帧；不挂样子一模一样。
+private struct FlyingCoverMaskModifier: ViewModifier {
+    var minimal: Bool
+    var landscape: Bool
+    var p: CGFloat
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if minimal, landscape {
+            content.mask {
+                LinearGradient(
+                    stops: ([(1, 0.52), (0.90, 0.63), (0.70, 0.73),
+                            (0.44, 0.82), (0.20, 0.90), (0.06, 0.96),
+                            (0, 1)] as [(Double, CGFloat)]).map {
+                        .init(color: .black.opacity($0.0),
+                              location: 1 - (1 - $0.1) * (1 - p))
+                    },
+                    startPoint: .leading, endPoint: .trailing)
+            }
+        } else if minimal {
+            content.mask {
+                LinearGradient(
+                    stops: ([(0, 0), (0.10, 0.04), (0.32, 0.09),
+                            (0.62, 0.15), (0.86, 0.20), (1, 0.26)] as [(Double, CGFloat)]).map {
+                        .init(color: .black.opacity($0.0),
+                              location: $0.1 * (1 - p))
+                    } + ([(1, 0.58), (0.88, 0.70), (0.62, 0.80),
+                         (0.34, 0.89), (0.12, 0.96), (0, 1)] as [(Double, CGFloat)]).map {
+                        .init(color: .black.opacity($0.0),
+                              location: 1 - (1 - $0.1) * (1 - p))
+                    },
+                    startPoint: .top, endPoint: .bottom)
+            }
+        } else {
+            content
+        }
+    }
+}
+
+/// 飞的封面单独 AnimatableModifier：位置/缩放/圆角/mask
+/// 只在这里按帧插值，封面图本身不重建、不重解码。以前
+/// morphP 一变整页跟着重算，封面层也陪着刷，帧率上不去。
+/// 起落点、圆角、缩放和以前同一套数，一像素不动。
+private struct FlyingCoverModifier: AnimatableModifier {
+    var p: Double
+    var big: CGRect
+    var mini: CGRect
+    var minimal: Bool
+    var landscape: Bool
+    var showLyrics: Bool
+    var screenWidth: CGFloat
+    var screenHeight: CGFloat
+
+    var animatableData: Double {
+        get { p }
+        set { p = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        let pp = CGFloat(min(max(p, 0), 1))
+        let x = big.minX + (mini.minX - big.minX) * pp
+        let y = big.minY + (mini.minY - big.minY) * pp
+        let w = big.width + (mini.width - big.width) * pp
+        // 大图小图都是正方形，只用一个缩放比例，封面不变形
+        let sx = w / max(big.width, 1)
+        let bigRadius: CGFloat = minimal ? 0 : 20
+        // 迷你封面真圆角：CoverImage 默认 size*0.16
+        let miniRadius = mini.width * 0.16
+        let radius = (bigRadius + (miniRadius - bigRadius) * pp)
+            / max(sx, 0.01)
+        return content
+            .frame(width: big.width, height: big.height)
+            .clipShape(RoundedRectangle(cornerRadius: radius,
+                                        style: .continuous))
+            .modifier(FlyingCoverMaskModifier(
+                minimal: minimal, landscape: landscape, p: pp))
+            // 不带阴影：真封面、控件封面都没阴影，克隆层带了
+            // 落稳换手就会闪一下
+            .scaleEffect(sx, anchor: .topLeading)
+            .offset(x: x, y: y)
+            // 极简歌词页下滑：克隆封面边缩边淡入（照网页）
+            .opacity(showLyrics && minimal
+                     ? min(max(p * 2.4, 0), 1) : 1)
+            .frame(width: max(screenWidth, 1),
+                   height: max(screenHeight, 1),
+                   alignment: .topLeading)
+    }
+}
+
 struct PlayerView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
@@ -2649,7 +2856,6 @@ struct PlayerView: View {
     @State private var coverDragX: CGFloat = 0
     @State private var immersive = false
     @State private var immersiveTask: Task<Void, Never>? = nil
-    @State private var wakeSwallowDrag = false
     @State private var landscapeNow = false
     @State private var screenHeight: CGFloat = 0
     @State private var screenWidth: CGFloat = 0
@@ -2800,27 +3006,20 @@ struct PlayerView: View {
         landscapeSpecial || !hasCover || (showLyrics && !minimal)
     }
     private var coverHiddenForFly: Bool { flyVisible && !bottomSlide }
-    /// 背景遮罩透明度：飞的时候整页透明度由 morphP 算（见
-    /// morphPageOpacity），遮罩本身保持实底，不叠两层淡；
-    /// 没飞时下拉跟手同步淡，底下页面整个关闭过程都露得
-    /// 出来，不等退完才消失、没有黑屏挡。
-    private var backdropOpacity: Double {
-        // 横屏单独：背景先实底盖住底下迷你栏/底栏，控件
-        // 后淡入；关闭时控件先没、背景后半程才淡出露迷你栏。
-        // 以前整页一起半透明，横屏歌名/进度/暂停正好压在
-        // 迷你栏同一截，两层控件重叠错位。竖屏原样不动。
-        if landscapeNow, flyVisible, !bottomSlide {
-            return 1 - smoothstep((morphP - 0.5) / 0.5)
-        }
-        if flyVisible || bottomSlide { return 1 }
-        return max(0, 1 - Double(dragDown) / 200 * 0.95)
-    }
-    /// 横屏控件/歌词淡入比背景晚：打开封面飞过半程、
-    /// 背景已实底，歌名控件才出来；关闭控件先淡没，
-    /// 背景再淡出，不和迷你栏叠字。只管横屏经典/极简。
-    private var landscapeContentOpacity: Double {
-        guard landscapeNow, flyVisible, !bottomSlide else { return 1 }
-        return 1 - smoothstep((morphP - 0.30) / 0.45)
+    /// 整页/背景/横屏控件跟着 morphP 走的位移缩放淡入淡出
+    /// 全在 MorphPageModifier 里按帧插值（公式照旧：横屏
+    /// 背景先实底、控件晚淡，竖屏经典下移缩小后半程淡，
+    /// 极简只交叉淡），这里只把当前状态递过去，不再让
+    /// morphP 一变整页重算拖掉帧率。
+    private func morphModifier(
+        _ mode: MorphPageModifier.Mode) -> MorphPageModifier {
+        MorphPageModifier(mode: mode, p: morphP, dragDown: dragDown,
+                          pageOpacity: pageOpacity,
+                          landscape: landscapeNow, minimal: minimal,
+                          flyOpening: flyOpening,
+                          flyVisible: flyVisible,
+                          bottomSlide: bottomSlide,
+                          screenHeight: screenHeight)
     }
     /// 下滑跟手时封面要走的纵向距离（照网页 travel）：
     /// 极简按封面顶边到迷你顶边的实际距离（至少 240），
@@ -2832,38 +3031,6 @@ struct PlayerView: View {
         return max(screenHeight, 1) * 0.58
     }
     private func morphClamp(_ v: Double) -> Double { min(max(v, 0), 1) }
-    private func smoothstep(_ v: Double) -> Double {
-        let t = morphClamp(v)
-        return t * t * (3 - 2 * t)
-    }
-    /// 整页跟着 p 走（照网页 paintCoverMorph）：经典下移
-    /// p*屏高*0.58、微微缩小 1-0.03p、前半程不透明后半程
-    /// 淡出；极简整页不滑不缩，背景随 p 交叉淡化到列表。
-    private var morphPageOffsetY: CGFloat {
-        guard flyVisible, !bottomSlide else { return dragDown }
-        // 横屏整页钉在最终位置，只走背景/控件淡入淡出：
-        // 关闭/下滑时整页再跟着 p 下移，横屏矮屏上背景
-        // 一淡就上下都露空隙，看着整页被抬高再回落。
-        // 竖屏照旧跟着 p 走，不动。
-        if landscapeNow || minimal || flyOpening { return 0 }
-        return CGFloat(morphP) * max(screenHeight, 1) * 0.58
-    }
-    private var morphPageOpacity: Double {
-        guard flyVisible, !bottomSlide else { return pageOpacity }
-        // 横屏整页容器不淡：背景和控件各走各的
-        // （backdropOpacity / landscapeContentOpacity），
-        // 克隆封面在同层并排，不受影响。竖屏原样。
-        if landscapeNow { return 1 }
-        if minimal || flyOpening { return 1 - smoothstep(morphP) }
-        return 1 - smoothstep((morphP - 0.5) / 0.5)
-    }
-    private var morphPageScale: CGFloat {
-        // 横屏不缩放整页（理由同 morphPageOffsetY），竖屏照旧
-        guard flyVisible, !bottomSlide, !landscapeNow,
-              !minimal, !flyOpening else { return 1 }
-        return 1 - 0.03 * CGFloat(morphP)
-    }
-
     /// 飞的时候用冻住的起落点，不重读（见 frozenMiniFrame）
     private var playerCoverFrame: CGRect {
         if flyVisible, let f = frozenBigFrame,
@@ -3026,8 +3193,9 @@ struct PlayerView: View {
     /// iOS 打开/退出应用那套：打开 response 0.24、收回
     /// response 0.336，阻尼都是 1（临界阻尼，非线性快起步
     /// 长尾落稳，不回弹、不过冲）。不再用网页贝塞尔曲线仿。
-    /// 120 帧靠 Info.plist 的 CADisableMinimumFrameDurationOnPhone
-    /// 放开 iPhone 的 60 帧上限，ProMotion 屏上系统按 120 帧跑。
+    /// 120 帧：Info.plist 开关放开上限还不够，飞的时候再
+    /// 挂 MorphFrameRateDriver 要 120 帧，整页和封面只动
+    /// transform/透明度，系统才真按 120 帧跑，不掉回 60。
     private func morphAnimation(opening: Bool) -> Animation {
         .spring(response: opening ? 0.24 : 0.336,
                 dampingFraction: 1)
@@ -3059,6 +3227,7 @@ struct PlayerView: View {
                 dragDown = 28
                 DispatchQueue.main.async {
                     guard seq == flySeq else { return }
+                    MorphFrameRateDriver.shared.run(seconds: 0.6)
                     withAnimation(.timingCurve(0.32, 0.72, 0.24, 1,
                                                duration: 0.46)) {
                         pageOpacity = 1
@@ -3070,6 +3239,7 @@ struct PlayerView: View {
                 dragDown = max(height, 1)
                 DispatchQueue.main.async {
                     guard seq == flySeq else { return }
+                    MorphFrameRateDriver.shared.run(seconds: 0.6)
                     withAnimation(.timingCurve(0.32, 0.72, 0.24, 1,
                                                duration: 0.44)) {
                         dragDown = 0
@@ -3114,6 +3284,7 @@ struct PlayerView: View {
             morphP = 0
             DispatchQueue.main.async {
                 guard seq == flySeq else { return }
+                MorphFrameRateDriver.shared.run(seconds: 0.6)
                 if minimal {
                     withAnimation(.timingCurve(0.32, 0.72, 0.24, 1,
                                                duration: 0.46)) {
@@ -3138,6 +3309,7 @@ struct PlayerView: View {
     }
     private func startOpenFly(seq: Int) {
         guard seq == flySeq, flyVisible, !flyClosing else { return }
+        MorphFrameRateDriver.shared.run(seconds: 0.65)
         withAnimation(morphAnimation(opening: true)) {
             morphP = 0
         }
@@ -3182,6 +3354,7 @@ struct PlayerView: View {
             let h = max(screenHeight, 1)
             let remain = max(0, h - dragDown)
             let dur = min(0.52, max(0.24, Double(remain) / 1050))
+            MorphFrameRateDriver.shared.run(seconds: dur + 0.15)
             if minimal {
                 withAnimation(.timingCurve(0.32, 0.72, 0.24, 1,
                                            duration: dur)) {
@@ -3236,6 +3409,7 @@ struct PlayerView: View {
     }
     private func startCloseFly(seq: Int) {
         guard seq == flySeq, flyVisible, flyClosing else { return }
+        MorphFrameRateDriver.shared.run(seconds: flyCloseDur + 0.15)
         withAnimation(morphAnimation(opening: false)) {
             morphP = 1
         }
@@ -3267,6 +3441,7 @@ struct PlayerView: View {
         dragDown = 0
         pageOpacity = 1
         morphP = morphClamp(Double(max(dy, 0) / morphTravel))
+        MorphFrameRateDriver.shared.run(seconds: 0.3)
         if !flyVisible { flyVisible = true }
     }
     /// 拖了没够收起：用打开那根弹簧从当前进度飞回大图，
@@ -3285,6 +3460,7 @@ struct PlayerView: View {
         let seq = flySeq
         flyClosing = false
         let dur = 0.34 + 0.14 * morphP
+        MorphFrameRateDriver.shared.run(seconds: dur + 0.15)
         withAnimation(morphAnimation(opening: true)) {
             morphP = 0
             coverDragX = 0
@@ -3299,95 +3475,49 @@ struct PlayerView: View {
         }
     }
     /// 飞的封面层（克隆层）：按播放页封面尺寸画，靠缩放+
-    /// 左上 offset 飞，不改尺寸重解码。位置/大小/圆角/阴影/
-    /// 渐隐 mask 全按 morphP 在大图和迷你图之间插值，照
-    /// 网页 paintCoverMorph。整层钉整屏左上，坐标就是屏幕
-    /// 坐标，不再用 .position（坐标系不对，飞去左下角）。
+    /// 左上 offset 飞，不改尺寸重解码。位置/大小/圆角/渐隐
+    /// mask 全在 FlyingCoverModifier 里按 morphP 插值，照
+    /// 网页 paintCoverMorph，整页不陪着重算。整层钉整屏
+    /// 左上，坐标就是屏幕坐标。内存里有够大的图直接摆那张，
+    /// 不再走 CoverImage 的加载状态，飞的半路不换图不闪；
+    /// 没有才走 CoverImage 现下。
     @ViewBuilder
     private var flyingCover: some View {
         if flyVisible, !bottomSlide, let song = player.current {
             let big = playerCoverFrame
             let mini = miniCoverFrame
-            let p = CGFloat(morphClamp(morphP))
-            let x = big.minX + (mini.minX - big.minX) * p
-            let y = big.minY + (mini.minY - big.minY) * p
-            let w = big.width + (mini.width - big.width) * p
-            // 大图小图都是正方形，只用一个缩放比例：
-            // 横竖分开缩放，量到的框宽高一不等封面就变形
-            let sx = w / max(big.width, 1)
-            let bigRadius: CGFloat = minimal ? 0 : 20
-            // 迷你封面真圆角：CoverImage 默认 size*0.16，32 的图是 5.12
-            let miniRadius = mini.width * 0.16
-            let radius = (bigRadius + (miniRadius - bigRadius) * p)
-                / max(sx, 0.01)
-            CoverImage(url: song.cover, size: big.width,
-                       cornerRadius: radius, onDark: true)
-                .frame(width: big.width, height: big.height)
-                .mask { morphMask(p: p) }
-                // 不带阴影：播放页真封面、控件封面都没阴影，
-                // 克隆层带了落稳换手就会闪一下
-                .scaleEffect(sx, anchor: .topLeading)
-                .offset(x: x, y: y)
-                // 极简歌词页下滑：克隆封面边缩边淡入（照网页）
-                .opacity(showLyrics && minimal
-                         ? morphClamp(morphP * 2.4) : 1)
-                .frame(width: max(screenWidth, 1),
-                       height: max(screenHeight, 1),
-                       alignment: .topLeading)
-                .allowsHitTesting(false)
-                .onAppear {
-                    // 先让首帧真画出来（打开在控件位、关闭在
-                    // 播放页封面位），下一拍才开飞。onAppear 同拍
-                    // 开动画，首帧会被动画吞掉，看着没一步定位、
-                    // 直接从半路飞，落稳还要跳一下。
-                    let seq = flySeq
-                    DispatchQueue.main.async {
-                        guard seq == flySeq, flyVisible else { return }
-                        if flyClosing {
-                            startCloseFly(seq: seq)
-                        } else if morphP >= 0.999 {
-                            startOpenFly(seq: seq)
-                        }
+            Group {
+                if let img = CoverMemory.cache.object(
+                    forKey: CoverMemory.normalize(song.cover) as NSString),
+                   img.size.width * img.scale >= big.width * 2 {
+                    Image(uiImage: img).resizable().scaledToFill()
+                        .frame(width: big.width, height: big.height)
+                        .clipped()
+                } else {
+                    CoverImage(url: song.cover, size: big.width,
+                               cornerRadius: 0, onDark: true)
+                }
+            }
+            .modifier(FlyingCoverModifier(
+                p: morphP, big: big, mini: mini, minimal: minimal,
+                landscape: landscapeNow, showLyrics: showLyrics,
+                screenWidth: screenWidth, screenHeight: screenHeight))
+            .allowsHitTesting(false)
+            .onAppear {
+                // 先让首帧真画出来（打开在控件位、关闭在
+                // 播放页封面位），下一拍才开飞。onAppear 同拍
+                // 开动画，首帧会被动画吞掉，看着没一步定位、
+                // 直接从半路飞，落稳还要跳一下。
+                let seq = flySeq
+                DispatchQueue.main.async {
+                    guard seq == flySeq, flyVisible else { return }
+                    if flyClosing {
+                        startCloseFly(seq: seq)
+                    } else if morphP >= 0.999 {
+                        startOpenFly(seq: seq)
                     }
                 }
-        }
-    }
-    /// 极简克隆层渐隐 mask 随进度收掉（照网页 --morph-p）：
-    /// p=0 和真清晰封面一模一样，p=1 收成完整小图，
-    /// 落到迷你图上不跳。经典不带 mask。
-    @ViewBuilder
-    private func morphMask(p: CGFloat) -> some View {
-        if minimal, landscapeNow {
-            let stops: [(Double, CGFloat)] = [
-                (1, 0.52), (0.90, 0.63), (0.70, 0.73), (0.44, 0.82),
-                (0.20, 0.90), (0.06, 0.96), (0, 1),
-            ]
-            LinearGradient(
-                stops: stops.map {
-                    .init(color: .black.opacity($0.0),
-                          location: 1 - (1 - $0.1) * (1 - p))
-                },
-                startPoint: .leading, endPoint: .trailing)
-        } else if minimal {
-            let top: [(Double, CGFloat)] = [
-                (0, 0), (0.10, 0.04), (0.32, 0.09), (0.62, 0.15),
-                (0.86, 0.20), (1, 0.26),
-            ]
-            let bottom: [(Double, CGFloat)] = [
-                (1, 0.58), (0.88, 0.70), (0.62, 0.80),
-                (0.34, 0.89), (0.12, 0.96), (0, 1),
-            ]
-            LinearGradient(
-                stops: top.map {
-                    .init(color: .black.opacity($0.0),
-                          location: $0.1 * (1 - p))
-                } + bottom.map {
-                    .init(color: .black.opacity($0.0),
-                          location: 1 - (1 - $0.1) * (1 - p))
-                },
-                startPoint: .top, endPoint: .bottom)
-        } else {
-            Color.black
+            }
         }
     }
 
@@ -3583,7 +3713,7 @@ struct PlayerView: View {
                 // 同时按下拉距离同步淡出：顶上露出的和遮罩
                 // 透出的都是底下页面，整个关闭过程不黑屏。
                 playerBackdrop
-                    .opacity(backdropOpacity)
+                    .modifier(morphModifier(.backdrop))
                 if minimal, !landscape, !showLyrics, let song = player.current, !song.cover.isEmpty {
                     // 极简清晰封面：贴边铺满宽，上下渐隐融进虚化背景，无硬边
                     CoverImage(url: song.cover, size: layoutW, cornerRadius: 0, onDark: true)
@@ -3626,7 +3756,7 @@ struct PlayerView: View {
                         onClose: { closePlayer() })
                 } else if landscape {
                     landscapePlayer(geo)
-                        .opacity(landscapeContentOpacity)
+                        .modifier(morphModifier(.landscapeContent))
                 } else {
                 VStack(spacing: 0) {
                     // 顶行照网页恒高 44（上边距 10 + 安全区）：封面页不放
@@ -3727,7 +3857,17 @@ struct PlayerView: View {
                             let lyricsTop = 14 + immSide + 16
                             let lyricsH = max(areaH + 116 - lyricsTop, 0)
                             ZStack {
-                                ImmersiveLyrics(onInteract: { pokeImmersive() })
+                                Group {
+                                    // 飞的时候沉浸歌词本来就透明，
+                                    // 干脆不画，少一层拖帧；落稳
+                                    // 后照常在，进沉浸淡入不变
+                                    if !flyVisible || immersive {
+                                        ImmersiveLyrics(
+                                            onInteract: { pokeImmersive() })
+                                    } else {
+                                        Color.clear
+                                    }
+                                }
                                     .frame(width: layoutW,
                                            height: lyricsH, alignment: .top)
                                     .clipped()
@@ -3968,6 +4108,7 @@ struct PlayerView: View {
                 // 作废，留黑屏卡住出不去。关一半转屏就取消
                 // 关闭，页留着，用户再关一次。
                 flySeq += 1
+                MorphFrameRateDriver.shared.stop()
                 flyVisible = false
                 flyClosing = false
                 flyOpening = false
@@ -3984,9 +4125,7 @@ struct PlayerView: View {
             // 抬高、下方留空隙，落稳再突然下移。
             .frame(width: layoutW, height: layoutH, alignment: .topLeading)
             .modifier(ClipUnlessLandscape(landscape: landscape))
-            .scaleEffect(morphPageScale, anchor: .bottom)
-            .offset(y: morphPageOffsetY)
-            .opacity(morphPageOpacity)
+            .modifier(morphModifier(.page))
             flyingCover
             }
             .offset(x: landscape ? -geo.frame(in: .global).minX : 0,
@@ -3995,6 +4134,7 @@ struct PlayerView: View {
         .ignoresSafeArea()
         .onAppear { scheduleImmersive() }
         .onDisappear {
+            MorphFrameRateDriver.shared.stop()
             cancelCoverTapPending()
             favPopTask?.cancel()
             favPopTask = nil
@@ -4033,20 +4173,13 @@ struct PlayerView: View {
         // 封面左右滑切歌照网页：左滑下一首、右滑上一首，封面跟手打六折
         // 最多 ±48 封面不出屏，松手过 46 切歌弹回；上滑过 56 呼出播放列表，页面不动。
         // 歌词页不挂这个手势，免得和歌词滚动打架；点空白回封面页再滑。
-        // 沉浸时第一次滑只唤醒，这一下不切歌、不开列表、不关页（照网页）。
+        // 沉浸时上下左右滑直接触发，不先唤醒控件再滑第二次。
         .ignoresSafeArea()
         .overlay { favPopOverlay }
         .gesture(
             DragGesture(minimumDistance: 24)
                 .onChanged { v in
-                    if immersive {
-                        wakeSwallowDrag = true
-                        wakeImmersive()
-                        dragDown = 0
-                        coverDragX = 0
-                        return
-                    }
-                    if !wakeSwallowDrag {
+                    do {
                         // 滑起来了（切歌/下滑收起）就取消等双击，
                         // 松手那下不切歌词（照网页 coverSuppressClick）
                         cancelCoverTapPending()
@@ -4079,21 +4212,18 @@ struct PlayerView: View {
                 .onEnded { v in
                     let dx = v.translation.width
                     let dy = v.translation.height
-                    if wakeSwallowDrag {
-                        wakeSwallowDrag = false
-                        dragDown = 0
-                        coverDragX = 0
-                        if flyVisible, !bottomSlide { morphSettleBack() }
-                    } else if abs(dx) >= 46, abs(dx) > abs(dy) {
+                    if abs(dx) >= 46, abs(dx) > abs(dy) {
                         // 左滑下一首、右滑上一首（上一首不看播了几秒）
-                        pokeImmersive()
+                        // 沉浸时直接切，不唤醒控件
+                        if !immersive { pokeImmersive() }
                         if dx < 0 { player.next() } else { player.previous(force: true) }
                         withAnimation(.easeOut(duration: 0.18)) {
                             coverDragX = 0
                             dragDown = 0
                         }
                     } else if dy <= -56, abs(dy) > abs(dx) {
-                        pokeImmersive()
+                        // 上滑直接开列表，沉浸时不先唤醒
+                        if !immersive { pokeImmersive() }
                         coverDragX = 0
                         dragDown = 0
                         showQueue = true
