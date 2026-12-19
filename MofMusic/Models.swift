@@ -2240,6 +2240,7 @@ final class Player: ObservableObject {
 
     init() {
         setupRemoteCommands()
+        setupHeadphoneRoute()
     }
 
     /// 摘耳机暂停、戴上恢复：耳机/蓝牙断开时正在播就暂停并记下，

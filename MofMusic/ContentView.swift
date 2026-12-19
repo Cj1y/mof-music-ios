@@ -6442,6 +6442,7 @@ enum VoiceCommand {
         return nil
     }
 
+#if false
     /// 歌手整名对上才算他的歌；他是主唱排前面，
     /// 只是合作/feat 的排后面，不混别人的歌。
     private static func artistRank(_ song: Song, want: String) -> Int? {
@@ -6521,6 +6522,11 @@ enum VoiceCommand {
         }
     }
 
+#else
+    private static func artistRank(_ song: Song, want: String) -> Int? { nil }
+    private static func rankedArtistSongs(_ songs: [Song], want: String) -> [Song] { [] }
+    private static func searchArtistAndPlay(_ rawArtist: String, wasPlaying: Bool) {}
+#endif
     private static func playLiked() {
         let state = AppState.shared
         Task { @MainActor in
