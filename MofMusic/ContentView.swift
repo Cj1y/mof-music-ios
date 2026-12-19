@@ -26,6 +26,15 @@ enum G {
         ? UIColor(red: 0.39, green: 0.39, blue: 0.40, alpha: 1)   // #636366
         : UIColor(red: 0.68, green: 0.68, blue: 0.70, alpha: 1) }) // #AEAEB2
     static let blue = Color(red: 0.04, green: 0.52, blue: 1.0)    // #0A84FF
+    /// 设置/同步这类分组页：浅色白底、深色苹果黑底，
+    /// 不要深色纯黑整页（看着像没改、像盖了遮罩），
+    /// 卡片浅一档分得清。深浅都照这一套，不要各页自己配。
+    static let groupedBg = Color(UIColor { $0.userInterfaceStyle == .dark
+        ? UIColor(red: 0.11, green: 0.11, blue: 0.12, alpha: 1)   // #1D1D1F
+        : UIColor(red: 1, green: 1, blue: 1, alpha: 1) })
+    static let groupedCard = Color(UIColor { $0.userInterfaceStyle == .dark
+        ? UIColor(red: 0.17, green: 0.17, blue: 0.18, alpha: 1)   // #2C2C2E
+        : UIColor(red: 0.96, green: 0.96, blue: 0.97, alpha: 1) }) // #F5F5F7
 }
 
 /// 真玻璃：系统 Liquid Glass，真折射，不是自己画的毛玻璃。
@@ -335,11 +344,26 @@ struct GlassBackTrailingModifier<Trailing: View>: ViewModifier {
     }
 }
 extension View {
+    /// 滚动内容从返回键/底栏下面过时边缘柔化，
+    /// 字不直接压在玻璃键下面重叠（设置页滚动时最明显）。
+    /// 所有带返回键的滚动页都一样，不要只补设置页。
+    @ViewBuilder
+    func softScrollEdges() -> some View {
+#if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            self.scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
+        } else {
+            self
+        }
+#else
+        self
+#endif
+    }
     func iosGlassBack() -> some View {
-        modifier(GlassBackModifier())
+        modifier(GlassBackModifier()).softScrollEdges()
     }
     func iosGlassBack<Trailing: View>(@ViewBuilder trailing: () -> Trailing) -> some View {
-        modifier(GlassBackTrailingModifier(trailing: trailing))
+        modifier(GlassBackTrailingModifier(trailing: trailing)).softScrollEdges()
     }
 }
 
@@ -2118,10 +2142,10 @@ struct SettingsView: View {
     @State private var customText = ""
     @State private var statsTick = 0
 
-    // 白底（和主页一致）、浅卡片大圆角、行高舒展、分割线内缩。
-    // 不要系统分组灰底：整页发灰看着像盖了层遮罩
-    private var groupedBG: Color { G.bg }
-    private var cardBG: Color { G.cardSoft }
+    // 分组页配色走 G.groupedBg/groupedCard：浅色白底、
+    // 深色苹果黑底，不要纯黑整页、不要系统分组灰底
+    private var groupedBG: Color { G.groupedBg }
+    private var cardBG: Color { G.groupedCard }
 
     var body: some View {
         ScrollView {
@@ -2237,10 +2261,11 @@ struct SettingsView: View {
             .padding(.horizontal, 16)
             .padding(.bottom, 56)
         }
-        // 底下留出迷你播放器+底栏的高度，最后一组不被盖住；
+        // 不要给 ScrollView 本身加底部 padding：那会把滚动区
+        // 截短，内容硬切、下面留一条黑带看着像重叠。
+        // 迷你播放器+底栏的高度系统安全区已经算了，
+        // 内容自己留的底部 padding 够最后一组滚出来。
         // 背景铺满整屏，横屏上下左右不露底下页面
-        // safeAreaPadding 是 iOS 17 的，最低系统 16.1 编不过，用 padding 代
-        .padding(.bottom, 64)
         .background { groupedBG.ignoresSafeArea() }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
@@ -2327,9 +2352,9 @@ struct SyncView: View {
     @State private var syncing = false
     @State private var error = ""
 
-    // 白底（和设置页一致）、浅卡片大圆角、组名在框外、行高舒展、分割线内缩
-    private var groupedBG: Color { G.bg }
-    private var cardBG: Color { G.cardSoft }
+    // 和设置页同一套分组配色，深浅都一样
+    private var groupedBG: Color { G.groupedBg }
+    private var cardBG: Color { G.groupedCard }
 
     var body: some View {
         NavigationStack {
@@ -2392,7 +2417,7 @@ struct SyncView: View {
                 .padding(.top, 16)
                 .padding(.bottom, 32)
             }
-            .background(groupedBG)
+            .background { groupedBG.ignoresSafeArea() }
             .navigationTitle("同步")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -3579,7 +3604,7 @@ struct PlayerView: View {
                                 .offset(y: immersive ? 14 : 0)
                                 .allowsHitTesting(!immersive)
                             HStack(alignment: .bottom, spacing: 12) {
-                                titleBlock(size: 19, sub: 15,
+                                titleBlock(size: 17, sub: 13,
                                            titleLine: 23.75, subLine: 18, spacing: 3)
                                     .padding(.bottom, 10)
                                     .opacity(immersive ? 0 : 1)
@@ -3653,7 +3678,7 @@ struct PlayerView: View {
                                 .frame(height: 78)
                                 .padding(.top, 4)
                             }
-                            titleBlock(size: 17, sub: 13,
+                            titleBlock(size: 15, sub: 12,
                                        titleLine: 21.25, subLine: 16, spacing: 2)
                                 .padding(.leading, 22)
                                 .padding(.bottom, 122)
@@ -4069,9 +4094,9 @@ struct PlayerView: View {
                 .clipped()
                 .offset(x: rightX, y: lyricsTop)
             // 歌名行：左距 18、给右下播放键留 88，行高 38，
-            // 歌名 18/行高20、歌手 13/行高16
+            // 歌名 16/行高20、歌手 12/行高16
             HStack(alignment: .center, spacing: 6) {
-                titleBlock(size: 18, sub: 13, titleLine: 20, subLine: 16,
+                titleBlock(size: 16, sub: 12, titleLine: 20, subLine: 16,
                            spacing: 2)
                 if player.loading, !immersive {
                     Text("加载中").font(.system(size: 13))
@@ -4208,13 +4233,13 @@ struct PlayerView: View {
                             // 经典横屏歌词平时延进歌名行 -44，
                             // 沉浸延到离屏底约 12（-78），照网页
                             .padding(.bottom, minimal ? 0 : (immersive ? -78 : -44))
-                        // 歌名行高 38：经典歌名 16/行高 20、歌手 13/行高 16，
+                        // 歌名行高 38：经典歌名 14/行高 20、歌手 12/行高 16，
                         // 爱心盒 44x38 图标 30、播放盒 46x38 图标 34，
                         // 间距 6、整组离右列右缘 20，三者中心同一条线。
-                        // 横屏不放播放列表键。极简歌名 18、播放键不在
+                        // 横屏不放播放列表键。极简歌名 16、播放键不在
                         // 这一行，单独钉右下（见下面 overlay）。
                         HStack(alignment: .center, spacing: 6) {
-                            titleBlock(size: minimal ? 18 : 16, sub: 13,
+                            titleBlock(size: minimal ? 16 : 14, sub: 12,
                                        titleLine: 20,
                                        subLine: 16, spacing: 2)
                                 .opacity(immersive ? 0 : 1)
@@ -4336,8 +4361,8 @@ struct PlayerView: View {
 
     @ViewBuilder
     /// 歌名/歌手行高照网页写死，底边才和控件对得齐：
-    /// 经典竖屏 17/21.25 + 2 + 13/16，极简竖屏 19/23.75 + 3 + 15/18，
-    /// 经典横屏 16/20 + 2 + 13/16（整行 38），极简横屏 18/20 + 2 + 13/16
+    /// 经典竖屏 15/21.25 + 2 + 12/16，极简竖屏 17/23.75 + 3 + 13/18，
+    /// 经典横屏 14/20 + 2 + 12/16（整行 38），极简横屏 16/20 + 2 + 12/16
     /// （整行也是 38，照网页玻璃横屏行高；以前写 22.5，歌名在 38 行里偏下）。
     private func titleBlock(size: CGFloat, sub: CGFloat,
                             titleLine: CGFloat, subLine: CGFloat,
