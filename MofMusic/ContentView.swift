@@ -2624,6 +2624,19 @@ struct CoverTapModifier: ViewModifier {
     }
 }
 
+/// 横屏不钳整页：背景要往屏外多铺一截盖住下方空隙，
+/// 钳住就把多铺的那截切掉、空隙还在。竖屏照旧钳住。
+private struct ClipUnlessLandscape: ViewModifier {
+    let landscape: Bool
+    func body(content: Content) -> some View {
+        if landscape {
+            content
+        } else {
+            content.clipped()
+        }
+    }
+}
+
 struct PlayerView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
@@ -2708,9 +2721,21 @@ struct PlayerView: View {
                 $0.bounds.width * $0.bounds.height
                     < $1.bounds.width * $1.bounds.height
             }
-        let bounds = window?.bounds ?? UIScreen.main.bounds
+        let windowBounds = window?.bounds ?? UIScreen.main.bounds
         let safe = window?.safeAreaInsets ?? .zero
-        let landscape = bounds.width > bounds.height
+        let landscape = windowBounds.width > windowBounds.height
+        // 横屏第一帧整页抬高、下方露背后：呈现那一帧窗口
+        // 尺寸可能比真屏矮一截，照它排版整页就短一截，
+        // 呈现落稳尺寸变回真屏，整页突然下移。横屏排版
+        // 尺寸直接按真屏长短边定死，第一帧就是最终位置。
+        // 竖屏原样用窗口尺寸，不动。
+        let bounds = landscape
+            ? CGRect(x: 0, y: 0,
+                     width: max(UIScreen.main.bounds.width,
+                                UIScreen.main.bounds.height),
+                     height: min(UIScreen.main.bounds.width,
+                                 UIScreen.main.bounds.height))
+            : windowBounds
         let minimalStyle = shared.playerStyle == "极简"
         let hasCoverNow = !(shared.player.current?.cover
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3209,22 +3234,11 @@ struct PlayerView: View {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + flyCloseDur + 0.02) {
             guard seq == flySeq else { return }
-            if landscapeNow {
-                // 横屏先把克隆封面真落到控件位、画一帧，
-                // 再撤页露控件封面：直接撤页时动画尾巴
-                // 还没走完，封面停在控件上方偏高一截，
-                // 换手就被拉回控件位。竖屏照旧直接撤。
-                var t = Transaction()
-                t.disablesAnimations = true
-                withTransaction(t) { morphP = 1 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-                    guard seq == flySeq else { return }
-                    onDismiss()
-                }
-                return
-            }
             // 落稳同一帧克隆层随页撤掉、控件封面露出来，
-            // 正好在控件那个位置换手，不跳不闪
+            // 正好在控件那个位置换手，不跳不闪。横屏以前
+            // 还多停 0.04 秒画一帧，封面偏高停住再被拉回
+            // 控件位；整页钉回真屏坐标后克隆封面落点就是
+            // 控件位，不停留、自然换手。
             onDismiss()
         }
     }
@@ -3545,7 +3559,6 @@ struct PlayerView: View {
         // 整页位移/缩放后面，克隆坐标会被整页 offset/scale 再带
         // 一遍，首帧不在控件位、落点还要二次调整。整页自己动，
         // 克隆层钉整屏左上按屏幕坐标一步到播放页封面位。
-        ZStack(alignment: .topLeading) {
         GeometryReader { geo in
             // 排版尺寸钉打开前量好的窗口尺寸，不跟 geo 变：
             // 全屏呈现第一帧 geo 可能还是安全区大小，下一帧
@@ -3554,6 +3567,12 @@ struct PlayerView: View {
             let layoutW = screenWidth > 0 ? screenWidth : geo.size.width
             let layoutH = screenHeight > 0 ? screenHeight : geo.size.height
             let landscape = layoutW > layoutH
+            // 横屏第一帧整页抬高、下方空隙露背后，呈现落稳
+            // 又突然下移：呈现容器第一帧原点不在真屏左上，
+            // 整页跟着偏。横屏把整页+克隆封面按 geo 全局
+            // 原点反向钉回真屏左上，第一帧就是正确位置，
+            // 封面回落也正好落控件位。竖屏不加这个偏移。
+            ZStack(alignment: .topLeading) {
             ZStack {
                 // 背景遮罩是整页最底一层，和内容一起跟手下移，
                 // 同时按下拉距离同步淡出：顶上露出的和遮罩
@@ -3955,9 +3974,18 @@ struct PlayerView: View {
                 coverDragX = 0
                 state.miniCoverHiddenForFly = false
             }
-            // 播放页屏内：整页钳在屏幕里，封面/歌词/背景都不出边不被切
-            .frame(width: layoutW, height: layoutH)
-            .clipped()
+            // 播放页屏内：整页钳在屏幕里，封面/歌词/背景都不出边不被切。
+            // 钉左上不居中：第一帧容器矮一截时居中会把整页
+            // 抬高、下方留空隙，落稳再突然下移。
+            .frame(width: layoutW, height: layoutH, alignment: .topLeading)
+            .modifier(ClipUnlessLandscape(landscape: landscape))
+            .scaleEffect(morphPageScale, anchor: .bottom)
+            .offset(y: morphPageOffsetY)
+            .opacity(morphPageOpacity)
+            flyingCover
+            }
+            .offset(x: landscape ? -geo.frame(in: .global).minX : 0,
+                    y: landscape ? -geo.frame(in: .global).minY : 0)
         }
         .ignoresSafeArea()
         .onAppear { scheduleImmersive() }
@@ -4001,11 +4029,6 @@ struct PlayerView: View {
         // 最多 ±48 封面不出屏，松手过 46 切歌弹回；上滑过 56 呼出播放列表，页面不动。
         // 歌词页不挂这个手势，免得和歌词滚动打架；点空白回封面页再滑。
         // 沉浸时第一次滑只唤醒，这一下不切歌、不开列表、不关页（照网页）。
-        .scaleEffect(morphPageScale, anchor: .bottom)
-        .offset(y: morphPageOffsetY)
-        .opacity(morphPageOpacity)
-        flyingCover
-        }
         .ignoresSafeArea()
         .overlay { favPopOverlay }
         .gesture(
@@ -4189,13 +4212,17 @@ struct PlayerView: View {
                                    startPoint: .top, endPoint: .bottom)
                 }
             }
-            .frame(width: w, height: h)
+            // 横屏背景往四边多铺 24：第一帧容器矮一截/
+            // 原点偏一截时下方也不露背后 UI。竖屏正好一屏。
+            .frame(width: landscapeNow ? w + 48 : w,
+                   height: landscapeNow ? h + 48 : h)
             .clipped()
             .allowsHitTesting(false)
         }
         // 不 ignoresSafeArea 往屏外扩：扩出去的那截下拉时
         // 还盖在顶上，就是之前背后黑屏的来源。正好一屏，
-        // 跟整页一起走、一起淡。
+        // 跟整页一起走、一起淡。横屏多铺的那截随整页
+        // 一起淡出关闭，不残留。
     }
 
     @ViewBuilder
