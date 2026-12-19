@@ -3172,21 +3172,21 @@ final class SiriMediaHandler: NSObject,
         with completion: @escaping (
             [INPlayMediaMediaItemResolutionResult]) -> Void) {
         if let items = intent.mediaItems, !items.isEmpty {
-            completion([.success(with: items)])
+            completion(.successes(with: items))
             return
         }
         let query = queryText(intent.mediaSearch)
         if query.isEmpty {
-            completion([.success(with: [])])
+            completion(.successes(with: []))
             return
         }
         Task {
             let songs = await searchSongs(query)
             if songs.isEmpty {
-                completion([.unsupported()])
+                completion([.unsupported(forReason: .notExplicitlyBeingSought)])
             } else {
-                completion([.success(
-                    with: songs.prefix(10).map { mediaItem($0) })])
+                completion(.successes(
+                    with: songs.prefix(10).map { mediaItem($0) }))
             }
         }
     }
@@ -3201,11 +3201,11 @@ final class SiriMediaHandler: NSObject,
                 completion: @escaping (INPlayMediaIntentResponse) -> Void) {
         let items = intent.mediaItems
         let search = intent.mediaSearch
-        let shuffle = intent.playbackShuffleMode
+        let shuffle = intent.playShuffled
         let repeatMode = intent.playbackRepeatMode
         Task { @MainActor in
             let state = AppState.shared
-            if shuffle == .one || shuffle == .all {
+            if shuffle == true {
                 state.player.setMode(.shuffle)
             } else if repeatMode == .one {
                 state.player.setMode(.single)
@@ -3235,14 +3235,19 @@ final class SiriMediaHandler: NSObject,
 
     // MARK: 搜索
 
-    func resolveMediaSearch(
+    func resolveMediaItems(
         for intent: INSearchForMediaIntent,
         with completion: @escaping (
-            INSearchForMediaMediaSearchResolutionResult) -> Void) {
-        if let search = intent.mediaSearch {
-            completion(.success(with: search))
-        } else {
-            completion(.needsValue())
+            [INSearchForMediaMediaItemResolutionResult]) -> Void) {
+        if let items = intent.mediaItems, !items.isEmpty {
+            completion(.successes(with: items))
+            return
+        }
+        let query = queryText(intent.mediaSearch)
+        Task {
+            let songs = await searchSongs(query)
+            completion(.successes(
+                with: songs.prefix(20).map { mediaItem($0) }))
         }
     }
 
@@ -3267,15 +3272,15 @@ final class SiriMediaHandler: NSObject,
         with completion: @escaping (
             [INAddMediaMediaItemResolutionResult]) -> Void) {
         if let items = intent.mediaItems, !items.isEmpty {
-            completion([.success(with: items)])
+            completion(.successes(with: items))
             return
         }
         let query = queryText(intent.mediaSearch)
         Task {
             let songs = await searchSongs(query)
             completion(songs.isEmpty
-                ? [.unsupported()]
-                : [.success(with: songs.prefix(1).map { mediaItem($0) })])
+                ? [.unsupported]
+                : .successes(with: songs.prefix(1).map { mediaItem($0) }))
         }
     }
 
@@ -3286,8 +3291,7 @@ final class SiriMediaHandler: NSObject,
         if let destination = intent.mediaDestination {
             completion(.success(with: destination))
         } else {
-            completion(.success(with: INMediaDestination(
-                mediaDestinationType: .library, playlistName: nil)))
+            completion(.success(with: .libraryDestination))
         }
     }
 
@@ -3325,26 +3329,26 @@ final class SiriMediaHandler: NSObject,
         with completion: @escaping (
             [INUpdateMediaAffinityMediaItemResolutionResult]) -> Void) {
         if let items = intent.mediaItems, !items.isEmpty {
-            completion([.success(with: items)])
+            completion(.successes(with: items))
             return
         }
         let query = queryText(intent.mediaSearch)
         if query.isEmpty {
-            completion([.success(with: [])])
+            completion(.successes(with: []))
             return
         }
         Task {
             let songs = await searchSongs(query)
             completion(songs.isEmpty
-                ? [.unsupported()]
-                : [.success(with: songs.prefix(1).map { mediaItem($0) })])
+                ? [.unsupported]
+                : .successes(with: songs.prefix(1).map { mediaItem($0) }))
         }
     }
 
     func resolveAffinityType(
         for intent: INUpdateMediaAffinityIntent,
         with completion: @escaping (
-            INUpdateMediaAffinityAffinityTypeResolutionResult) -> Void) {
+            INMediaAffinityTypeResolutionResult) -> Void) {
         completion(.success(with: intent.affinityType))
     }
 
