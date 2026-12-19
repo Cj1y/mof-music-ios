@@ -2857,7 +2857,10 @@ struct PlayerView: View {
         // （safeTop+safeBottom），克隆封面落点比真封面高
         // 约 46，落稳换手就跳一截，打开回落都错。照网页
         // 量真位置的口径：和布局代码用同一套数，不重复减。
-        let areaH = max(h - 216, 1)
+        // 封面区真高 = 屏高 - 安全区 - 顶距10 - 顶行44
+        // - 控件组134 - 底距48，和下面布局同一套数；
+        // 以前少减 20+安全区，封面中心低约 33，缩放落点不准
+        let areaH = max(h - safe.top - 236, 1)
         let centerY = immersive ? 14 + immSide / 2 : (areaH - 64) / 2
         return CGRect(x: w / 2 - side / 2,
                       y: safe.top + 10 + 44 + centerY - side / 2,
@@ -2894,6 +2897,7 @@ struct PlayerView: View {
                                           screenW: CGFloat,
                                           screenH: CGFloat) {
         guard landscapeNow, !flyVisible, !closing,
+              measuredLandscapeCoverFrame != f,
               morphP == 0, coverDragX == 0, dragDown == 0,
               abs(f.width - expected) < 2,
               abs(f.height - expected) < 2,
@@ -3610,9 +3614,10 @@ struct PlayerView: View {
                             let immSide = min(228, geo.size.width * 0.60)
                             // 封面区高 = 屏高 - 安全区 - 顶行(10+44)
                             // - 控件组 134 - 底距 28（控件整体上移后）
+                            // 区真高：顶距(安全区+10)+顶行44+控件134
+                            // +底距48 全扣掉，和 coverFrame 同一套数
                             let areaH = max(geo.size.height
-                                            - geo.safeAreaInsets.top
-                                            - geo.safeAreaInsets.bottom - 216, 1)
+                                            - safeInsets(geo).top - 236, 1)
                             let coverCenterY = immersive
                                 ? 14 + immSide / 2
                                 : (areaH - 64) / 2
@@ -3798,11 +3803,6 @@ struct PlayerView: View {
                 .frame(width: geo.size.width, height: geo.size.height)
                 }
             }
-            .onChange(of: landscape) { isLand in
-                landscapeNow = isLand
-                // 横屏封面和歌词同屏，不再分封面页/歌词页
-                if isLand { showLyrics = false }
-            }
             .onAppear {
                 landscapeNow = landscape
                 screenHeight = geo.size.height
@@ -3829,9 +3829,25 @@ struct PlayerView: View {
                                   height: geo.size.height)
                 }
             }
-            .onChange(of: geo.size.height) { screenHeight = $0 }
-            .onChange(of: geo.size.width) { screenWidth = $0 }
-            .onChange(of: landscape) { _ in
+            // 转屏动画中 geo 尺寸每帧变，逐帧写状态会整页
+            // 重算（背景虚化+歌词全刷）卡死；只在尺寸落稳
+            // （等于窗口最终尺寸）时写一次
+            .onChange(of: geo.size) { size in
+                let win = UIApplication.shared.connectedScenes
+                    .compactMap { $0 as? UIWindowScene }
+                    .flatMap { $0.windows }
+                    .first { $0.isKeyWindow }?.bounds.size ?? size
+                if abs(size.width - win.width) < 1,
+                   abs(size.height - win.height) < 1 {
+                    if screenWidth != size.width { screenWidth = size.width }
+                    if screenHeight != size.height { screenHeight = size.height }
+                }
+            }
+            .onChange(of: landscape) { isLand in
+                landscapeNow = isLand
+                if isLand { showLyrics = false }
+                screenWidth = geo.size.width
+                screenHeight = geo.size.height
                 // 转屏安全区换了方向，重新读，不然封面落点和
                 // 竖屏歌词区还按旧方向的安全区算，整页偏一截
                 safeTop = safeInsets(geo).top
@@ -3847,20 +3863,20 @@ struct PlayerView: View {
                 measuredCoverScreenSize = .zero
                 // 转屏两个位置都作废：照网页 resize 直接落稳，
                 // 不拿旧方向的位置继续飞
-                if flyVisible, !flyClosing {
-                    flySeq += 1
-                    flyVisible = false
-                    morphP = 0
-                    pageOpacity = 1
-                    dragDown = 0
-                } else if !closing {
-                    // 没在飞也把打开动画的半透明/下滑位清掉：
-                    // 竖屏打开一半转横屏，旧动画的 dragDown/
-                    // pageOpacity 留着，播放页半透明错位盖在
-                    // 设置页上，看着两页重叠
-                    pageOpacity = 1
-                    dragDown = 0
-                }
+                // 转屏一律落稳：飞/关/下滑的半截状态全清，
+                // 不然 morphP 停在 1 整页透明、或关闭回调被
+                // 作废，留黑屏卡住出不去。关一半转屏就取消
+                // 关闭，页留着，用户再关一次。
+                flySeq += 1
+                flyVisible = false
+                flyClosing = false
+                flySettling = false
+                closing = false
+                morphP = 0
+                pageOpacity = 1
+                dragDown = 0
+                coverDragX = 0
+                state.miniCoverHiddenForFly = false
             }
             // 播放页屏内：整页钳在屏幕里，封面/歌词/背景都不出边不被切
             .frame(width: geo.size.width, height: geo.size.height)
@@ -4075,12 +4091,17 @@ struct PlayerView: View {
                          : Color(red: 0.17, green: 0.18, blue: 0.21))
                 if let song = player.current, !song.cover.isEmpty {
                     // 背景只用小图虚化，不拿原图大图虚化（爆内存闪退）
+                    // 固定小尺寸虚化：以前按屏宽高算，转屏每帧
+                    // 换尺寸重解码+整屏 blur55 重画，整页卡死黑屏
                     CoverImage(url: song.cover,
-                               size: max(w, g.size.height) * 1.15,
+                               size: 360,
                                cornerRadius: 0, onDark: true,
-                               maxPixelCap: 640)
-                        .blur(radius: 55)
+                               maxPixelCap: 480, minPixel: 360)
+                        .blur(radius: 26)
                         .drawingGroup()
+                        .transaction { $0.animation = nil }
+                        // 小图放大铺满屏，虚化后看不出
+                        .scaleEffect(max(w, h) * 1.15 / 360)
                         .opacity(minimal ? 0.75 : 0.6)
                         .frame(width: w, height: h)
                         .clipped()
@@ -4306,6 +4327,10 @@ struct PlayerView: View {
                             // 中心落在左半屏上下正中（照网页）
                             CoverImage(url: song.cover, size: side,
                                        cornerRadius: 20, onDark: true)
+                                .background {
+                                    coverFrameReporter(expected: side,
+                                                       screenW: w, screenH: h)
+                                }
                                 .opacity(coverHiddenForFly ? 0 : 1)
                                 .offset(x: coverDragX, y: 23 - safe.top / 2)
                         } else {
@@ -4731,13 +4756,14 @@ struct ImmersiveLyrics: View {
                 attributes: [.font: font], context: nil)
             return ceil(rect.height)
         }
-        var content = textHeight(line.text, size: 27,
+        let fs = 27 * scale(for: offset)
+        var content = textHeight(line.text, size: fs,
                                  weight: offset == 0 ? .bold : .semibold)
         if player.showTranslation && !line.translation.isEmpty {
-            content += 1 + textHeight(line.translation, size: 27 * 0.62,
+            content += 1 + textHeight(line.translation, size: fs * 0.62,
                                        weight: .semibold)
         }
-        return max(rowH, (content + 14) * scale(for: offset))
+        return max(rowH * scale(for: offset), content + 14)
     }
     @ViewBuilder
     private func lineView(_ line: LyricLine, offset: Int,
@@ -4757,7 +4783,7 @@ struct ImmersiveLyrics: View {
         WrapWidthLayout {
             VStack(alignment: .center, spacing: 1) {
                 Text(line.text)
-                    .font(.system(size: 27,
+                    .font(.system(size: 27 * scale,
                                   weight: offset == 0 ? .bold : .semibold))
                     .foregroundStyle(.white)
                     .multilineTextAlignment(.center)
@@ -4767,7 +4793,7 @@ struct ImmersiveLyrics: View {
                     .fixedSize(horizontal: false, vertical: true)
                 if player.showTranslation && !line.translation.isEmpty {
                     Text(line.translation)
-                        .font(.system(size: 27 * 0.62, weight: .semibold))
+                        .font(.system(size: 27 * scale * 0.62, weight: .semibold))
                         .foregroundStyle(.white.opacity(offset == 0 ? 0.88 : 0.55))
                         .multilineTextAlignment(.center)
                         .lineLimit(nil)
@@ -4783,10 +4809,10 @@ struct ImmersiveLyrics: View {
         // 行高自适应：短句 56，长句按量出的折行高，
         // 内容居中缩放后正好填满这一行，不截断
         .frame(height: height, alignment: .center)
-        .scaleEffect(scale)
+        // 真字号不用 scaleEffect：缩放量宽和显示宽对不上，
+        // 邻句缩成一小团、行高也不准；逐行 blur 还拖帧卡死。
+        // 只变淡，照网页。
         .opacity(opacity)
-        // 虚化照歌词页：离当前句越远越糊，换句时跟着慢慢变
-        .blur(radius: offset == 0 ? 0 : min(CGFloat(dist) * 1.1, 5))
     }
 }
 
@@ -4976,11 +5002,10 @@ struct LyricFadeModifier: ViewModifier {
                 let half = max(screenHeight * 0.35, 1)
                 let d = min(1.0, Double(abs(center - anchor) / half))
                 let p = center > anchor ? pow(d, 1.7) * 0.97 : pow(d, 1.2)
-                return effect.opacity(max(0, 1 - p)).blur(radius: CGFloat(pow(p, 1.5) * 6))
+                return effect.opacity(max(0, 1 - p))
             }
         } else {
             content.opacity(fallbackOpacity)
-                .blur(radius: CGFloat(pow(max(0, 1 - fallbackOpacity), 1.5) * 6))
         }
     }
 }
