@@ -1083,6 +1083,12 @@ struct SpacePlayerView: View {
     @State private var dragging = false
     @State private var lastDrag = CGSize.zero
     @State private var lastDragAt = Date()
+    // 避让框平滑：换句时歌词宽高跳变，避让框跟着慢慢变，
+    // 不然压字的封面一帧被推开/淡出、下一帧又回来，就是闪
+    @State private var avoidHalfW: Double = 246
+    @State private var avoidHalfH: Double = 62
+    @State private var avoidTargetW: Double = 246
+    @State private var avoidTargetH: Double = 62
 
     private var dark: Bool { scheme == .dark }
     private var bg: Color {
@@ -1099,6 +1105,20 @@ struct SpacePlayerView: View {
             return line.text
         }
         return player.current?.title ?? ""
+    }
+    /// 歌词避让框（照网页 offsetWidth/Height 一半 + 边距），
+    /// 长句折行后按真行数算高，不再只算一行
+    private func lyricBox(width: CGFloat) -> (Double, Double) {
+        let fs = fontSize(currentText)
+        let rawW = currentText.reduce(0.0) {
+            $0 + ($1.isASCII ? 0.55 : 1)
+        } * Double(fs)
+        let maxW = min(Double(width) * 0.72, 740)
+        let lines = max(1, min(3, Int(ceil(rawW / max(maxW, 1)))))
+        let halfW = min(rawW, maxW) / 2 * 0.94 * Double(zoom) + 26
+        let halfH = Double(fs) * 0.61 * Double(lines)
+            * 0.94 * Double(zoom) + 22
+        return (halfW, halfH)
     }
     private func fontSize(_ text: String) -> CGFloat {
         let n = text.reduce(0.0) { $0 + ($1.isASCII ? 0.55 : 1) }
@@ -1132,6 +1152,20 @@ struct SpacePlayerView: View {
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .contentShape(Rectangle())
+            .onAppear {
+                let box = lyricBox(width: geo.size.width)
+                avoidTargetW = box.0; avoidTargetH = box.1
+                avoidHalfW = box.0; avoidHalfH = box.1
+            }
+            .onChange(of: currentText) { _ in
+                let box = lyricBox(width: geo.size.width)
+                avoidTargetW = box.0; avoidTargetH = box.1
+                if !coversShown { avoidHalfW = box.0; avoidHalfH = box.1 }
+            }
+            .onChange(of: zoom) { _ in
+                let box = lyricBox(width: geo.size.width)
+                avoidTargetW = box.0; avoidTargetH = box.1
+            }
             .onTapGesture { handleTap() }
             .gesture(
                 DragGesture(minimumDistance: 10)
@@ -1143,11 +1177,11 @@ struct SpacePlayerView: View {
                             lastDragAt = Date()
                             vel = 0
                         }
-                        // 增量跟手：滑动方向反向、封面跟着手指走
+                        // 增量跟手：左右方向反过来，封面跟着手指走
                         let dx = v.translation.width - lastDrag.width
                         let dy = v.translation.height - lastDrag.height
                         lastDrag = v.translation
-                        let dAng = -(Double(dx) * 0.22 + Double(dy) * 0.13)
+                        let dAng = Double(dx) * 0.22 - Double(dy) * 0.13
                         angle += dAng
                         let now = Date()
                         let dt = now.timeIntervalSince(lastDragAt)
@@ -1157,10 +1191,10 @@ struct SpacePlayerView: View {
                         }
                         lastDragAt = now
                         if abs(vel) > 4 { driftDir = vel > 0 ? 1 : -1 }
-                        tiltY = min(max(-Double(v.translation.width) * 0.18, -38), 38)
+                        tiltY = min(max(Double(v.translation.width) * 0.18, -38), 38)
                         tiltX = min(max(Double(v.translation.height) * 0.14, -28), 28)
-                        tiltZ = min(max(-Double(v.translation.width
-                            + v.translation.height) * 0.016, -8), 8)
+                        tiltZ = min(max(Double(v.translation.width
+                            - v.translation.height) * 0.016, -8), 8)
                         sceneTiltTo = -3 + min(max(-Double(v.translation.height)
                             * 0.055, -16), 16)
                     }
@@ -1212,6 +1246,7 @@ struct SpacePlayerView: View {
                 loopTask?.cancel()
             } else {
                 buildSlots()
+                avoidHalfW = avoidTargetW; avoidHalfH = avoidTargetH
                 coversShown = true
                 withAnimation(.easeOut(duration: 0.7)) { show = 1 }
                 startLoop()
@@ -1250,6 +1285,16 @@ struct SpacePlayerView: View {
                     sceneTiltTo = -3 + sin(t / 1.4) * 2.6
                 }
                 sceneTiltX += (sceneTiltTo - sceneTiltX) * min(1, dt * 7)
+                // 避让框慢慢跟上新句，封面推开/淡出都平滑不闪
+                let ease = min(1, dt * 8)
+                avoidHalfW += (avoidTargetW - avoidHalfW) * ease
+                avoidHalfH += (avoidTargetH - avoidHalfH) * ease
+                if abs(avoidTargetW - avoidHalfW) < 0.3 {
+                    avoidHalfW = avoidTargetW
+                }
+                if abs(avoidTargetH - avoidHalfH) < 0.3 {
+                    avoidHalfH = avoidTargetH
+                }
             }
         }
     }
@@ -1306,6 +1351,7 @@ struct SpacePlayerView: View {
     }
 
     private struct CoverTile {
+        var id: Int
         var song: Song
         var slot: Slot
         var px: Double
@@ -1362,14 +1408,19 @@ struct SpacePlayerView: View {
                     let push = max(0, min(exitX, exitY))
                     px += dirX * push
                     py += dirY * push
-                    fade = max(0, min(1, 1 - min(overX, overY) / 52))
+                    // 淡出走平滑曲线，进出避让区不跳
+                    let depth = max(0, min(1, min(overX, overY) / 52))
+                    fade = 1 - depth * depth * (3 - 2 * depth)
                 }
             }
-            if facing > -0.02, fade > 0.01 {
-                tiles.append(CoverTile(song: song, slot: slot, px: px,
-                                       py: py, persp: persp, tiE: tiE,
-                                       fade: fade, facing: facing))
-            }
+            // 两侧转到背面时慢慢淡没，不在边缘突然消失；
+            // 60 张一直都在、不进出视图，不然身份一换图就闪
+            let edge = max(0, min(1, (facing + 0.02) / 0.14))
+            fade *= edge * edge * (3 - 2 * edge)
+            tiles.append(CoverTile(id: i, song: song, slot: slot,
+                                   px: px, py: py, persp: persp,
+                                   tiE: tiE, fade: fade,
+                                   facing: facing))
         }
         return tiles
     }
@@ -1382,19 +1433,15 @@ struct SpacePlayerView: View {
         let kE: CGFloat = 1 - pow(1 - k, 3)
         let sceneScale = (0.9 + 0.1 * kE) * zoom
         let sceneAngle = angle - 26 * Double(1 - kE)
-        // 歌词范围（照网页：字宽一半 + 26、字高一半 + 22）
-        let fs = fontSize(currentText)
-        let textW = min(currentText.reduce(0.0) {
-            $0 + ($1.isASCII ? 0.55 : 1)
-        } * Double(fs), Double(geo.size.width * 0.72))
-        let lyricHalfW = (textW / 2 * 0.94 * Double(zoom)) + 26
-        let lyricHalfH = (Double(fs) * 0.61 * 0.94 * Double(zoom)) + 22
+        // 歌词范围用平滑后的避让框，换句不跳
+        let lyricHalfW = avoidHalfW
+        let lyricHalfH = avoidHalfH
         let tiles = coverTiles(sceneScale: sceneScale,
                                sceneAngle: sceneAngle,
                                lyricHalfW: lyricHalfW,
                                lyricHalfH: lyricHalfH)
         ZStack {
-            ForEach(Array(tiles.enumerated()), id: \.offset) { _, tile in
+            ForEach(tiles, id: \.id) { tile in
                 CoverImage(url: tile.song.cover, size: 112,
                            cornerRadius: 14, onDark: true,
                            minPixel: 336)
@@ -1402,7 +1449,7 @@ struct SpacePlayerView: View {
                             radius: 17, y: 8)
                     // 真转身：按所在经度绕 Y 轴转，侧面收窄
                     .rotation3DEffect(
-                        .degrees(-(tile.slot.lon + sceneAngle)),
+                        .degrees(tile.slot.lon + sceneAngle),
                         axis: (x: 0, y: 1, z: 0), perspective: 0.35)
                     .rotation3DEffect(
                         .degrees(tile.slot.y > 0 ? 9 : -9),
@@ -1412,6 +1459,8 @@ struct SpacePlayerView: View {
                     .position(x: cx + CGFloat(tile.px),
                               y: cy + CGFloat(tile.py))
                     .zIndex(tile.facing)
+                    .allowsHitTesting(tile.facing > 0.25
+                                      && tile.fade > 0.5)
                     .onTapGesture {
                         if tile.facing > 0.25, tile.fade > 0.5,
                            tile.slot.idx != player.index {
@@ -1502,13 +1551,181 @@ struct MontageFlowLayout: Layout {
     }
 }
 
+/// 蒙太奇专辑取色缓存：色先备好、记下来，打开第一帧就是
+/// 专辑色。以前底色初始写死第一版默认红，打开后才异步取色
+/// 再渐变过去，每次打开都先闪一下红。
+enum MontageColorCache {
+    struct Entry {
+        var r: Double
+        var g: Double
+        var b: Double
+        var darkText: Bool {
+            func lin(_ c: Double) -> Double {
+                c <= 0.03928 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+            }
+            // 相对亮度 > 0.179 用黑字，否则白字
+            return 0.2126 * lin(r) + 0.7152 * lin(g)
+                + 0.0722 * lin(b) > 0.179
+        }
+        var color: Color { Color(red: r, green: g, blue: b) }
+    }
+
+    static let fallback = Entry(r: 0.91, g: 0, b: 0.05)  // #E8000D
+    private static let defaultsKey = "montageCoverColorsV1"
+    private static var memory: [String: Entry] = [:]
+    private static var loaded = false
+    private static var last: Entry?
+    private static let lock = NSLock()
+
+    private static func ensureLoadedLocked() {
+        guard !loaded else { return }
+        loaded = true
+        let saved = UserDefaults.standard
+            .dictionary(forKey: defaultsKey) as? [String: [Int]] ?? [:]
+        for (k, v) in saved where v.count == 3 {
+            memory[k] = Entry(r: Double(v[0]) / 255,
+                              g: Double(v[1]) / 255,
+                              b: Double(v[2]) / 255)
+        }
+    }
+
+    static func cached(cover: String) -> Entry? {
+        guard !cover.isEmpty else { return nil }
+        let key = CoverMemory.normalize(cover)
+        lock.lock(); defer { lock.unlock() }
+        ensureLoadedLocked()
+        return memory[key]
+    }
+
+    /// 上一首的色：新歌色还没备好时先垫着，不闪红
+    static var lastEntry: Entry? {
+        lock.lock(); defer { lock.unlock() }
+        return last
+    }
+
+    static func store(cover: String, entry: Entry) {
+        guard !cover.isEmpty else { return }
+        let key = CoverMemory.normalize(cover)
+        lock.lock()
+        ensureLoadedLocked()
+        memory[key] = entry
+        last = entry
+        if memory.count > 600 {
+            for k in Array(memory.keys.prefix(memory.count - 500))
+            where k != key {
+                memory.removeValue(forKey: k)
+            }
+        }
+        let saved = memory.mapValues {
+            [Int(($0.r * 255).rounded()), Int(($0.g * 255).rounded()),
+             Int(($0.b * 255).rounded())]
+        }
+        lock.unlock()
+        UserDefaults.standard.set(saved, forKey: defaultsKey)
+    }
+
+    /// 打开前同步拿色：记下的色直接用；没记过但封面已在
+    /// 内存/本地的，当场算好记下。都不走网络、不等异步，
+    /// 第一帧就是专辑色。封面还没下到的返回 nil。
+    static func seed(cover: String) -> Entry? {
+        if let hit = cached(cover: cover) { return hit }
+        guard !cover.isEmpty else { return nil }
+        let key = CoverMemory.normalize(cover)
+        var img = CoverMemory.cache.object(forKey: key as NSString)
+        if img == nil,
+           let file = AppState.shared.coverCache
+               .peekURL(for: "cover:" + key),
+           let data = try? Data(contentsOf: file) {
+            img = downsampledImage(data: data, maxPixel: 48)
+        }
+        guard let img, let entry = entry(from: img) else { return nil }
+        store(cover: cover, entry: entry)
+        return entry
+    }
+
+    /// 切歌时后台先备色（只用本地封面，不另外下图）：
+    /// 转到蒙太奇时色已经记好了。
+    static func prewarm(cover: String) {
+        guard !cover.isEmpty, cached(cover: cover) == nil else { return }
+        Task.detached(priority: .utility) { _ = seed(cover: cover) }
+    }
+
+    /// 24×24 采样取主色，面积为主、鲜艳略加权（照网页 redDominant）
+    static func entry(from img: UIImage) -> Entry? {
+        guard let cg = img.cgImage else { return nil }
+        let w = 24, h = 24
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        guard let ctx = CGContext(
+            data: &pixels, width: w, height: h,
+            bitsPerComponent: 8, bytesPerRow: w * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        var buckets: [Int: (n: Double, r: Double, g: Double, b: Double)] = [:]
+        for i in 0..<(w * h) {
+            if pixels[i * 4 + 3] < 200 { continue }
+            let r = Double(pixels[i * 4])
+            let g = Double(pixels[i * 4 + 1])
+            let b = Double(pixels[i * 4 + 2])
+            let bucket = (Int(r) >> 5) << 6 | (Int(g) >> 5) << 3
+                | (Int(b) >> 5)
+            var e = buckets[bucket] ?? (0, 0, 0, 0)
+            e.n += 1; e.r += r; e.g += g; e.b += b
+            buckets[bucket] = e
+        }
+        var best: (r: Double, g: Double, b: Double)?
+        var bestScore = -1.0
+        for e in buckets.values {
+            let r = e.r / e.n, g = e.g / e.n, b = e.b / e.n
+            let mx = max(r, g, b), mn = min(r, g, b)
+            let sat = mx > 0 ? (mx - mn) / mx : 0
+            let score = e.n * (0.72 + 0.55 * sat)
+            if score > bestScore { bestScore = score; best = (r, g, b) }
+        }
+        guard let best else { return nil }
+        return Entry(r: best.r / 255, g: best.g / 255, b: best.b / 255)
+    }
+}
+
 struct MontagePlayerView: View {
     @EnvironmentObject var player: Player
     @EnvironmentObject var clock: PlaybackClock
     var onQueue: () -> Void = {}
     var onClose: () -> Void = {}
-    @State private var bgColor = Color(red: 0.91, green: 0, blue: 0.05)  // #E8000D
-    @State private var darkText = true
+    @State private var bgColor: Color
+    @State private var darkText: Bool
+    /// 当前底色是哪张封面的（归一地址），对上了就不重取
+    @State private var colorCoverKey: String
+
+    init(initialCover: String = "",
+         onQueue: @escaping () -> Void = {},
+         onClose: @escaping () -> Void = {}) {
+        self.onQueue = onQueue
+        self.onClose = onClose
+        // 第一帧就摆专辑色：缓存色/本地封面当场算，不先摆红。
+        // 没封面才红底；封面还没下到先垫上一首的色（没有就
+        // 深色），取到再渐变过去，全程不闪默认红。
+        if initialCover.isEmpty {
+            _bgColor = State(initialValue: MontageColorCache.fallback.color)
+            _darkText = State(initialValue: true)
+            _colorCoverKey = State(initialValue: "")
+        } else if let entry = MontageColorCache.seed(cover: initialCover) {
+            _bgColor = State(initialValue: entry.color)
+            _darkText = State(initialValue: entry.darkText)
+            _colorCoverKey = State(
+                initialValue: CoverMemory.normalize(initialCover))
+        } else if let last = MontageColorCache.lastEntry {
+            _bgColor = State(initialValue: last.color)
+            _darkText = State(initialValue: last.darkText)
+            _colorCoverKey = State(initialValue: "")
+        } else {
+            _bgColor = State(initialValue: Color(red: 0.07, green: 0.07,
+                                                 blue: 0.08))
+            _darkText = State(initialValue: false)
+            _colorCoverKey = State(initialValue: "")
+        }
+    }
     // clock 0.5 秒才跳一次，逐词蹦出要靠锚点往前推时间，
     // 不然几个词挤在同一拍一起蹦（网页是逐帧跟唱）。
     @State private var anchorTime: Double = 0
@@ -1951,19 +2168,45 @@ struct MontagePlayerView: View {
         }
     }
 
+    private func applyColor(_ entry: MontageColorCache.Entry,
+                            coverKey: String, animated: Bool) {
+        colorCoverKey = coverKey
+        if animated {
+            withAnimation(.easeInOut(duration: 0.65)) {
+                bgColor = entry.color
+                darkText = entry.darkText
+            }
+        } else {
+            bgColor = entry.color
+            darkText = entry.darkText
+        }
+    }
+
     private func loadColor() async {
         guard let song = player.current, !song.cover.isEmpty,
               let url = API.webURL(song.cover) else {
+            // 真没封面才回退红底
+            colorCoverKey = ""
             withAnimation(.easeInOut(duration: 0.65)) {
-                bgColor = Color(red: 0.91, green: 0, blue: 0.05)
+                bgColor = MontageColorCache.fallback.color
                 darkText = true
             }
             return
         }
-        let key = "cover:" + CoverMemory.normalize(song.cover)
+        let coverKey = CoverMemory.normalize(song.cover)
+        // 打开时已同步摆好这张的色，不重取、不渐变、不闪
+        if colorCoverKey == coverKey { return }
+        // 记下的色/本地封面当场算：切歌也直接是新专辑色，
+        // 中间不经过默认红
+        if let entry = MontageColorCache.seed(cover: song.cover) {
+            applyColor(entry, coverKey: coverKey, animated: true)
+            return
+        }
+        // 封面还没下到：底色先留着现在的，下好算好再渐变；
+        // 下不到才回退红底
+        let key = "cover:" + coverKey
         let disk = AppState.shared.coverCache
         let data = await Task.detached(priority: .utility) { () -> Data? in
-            // 先读本地封面，断网取色也对；没有才下并存本地
             if let d = disk.data(for: key) { return d }
             guard let (raw, resp) = try? await URLSession.shared.data(from: url),
                   (resp as? HTTPURLResponse)?.statusCode == 200,
@@ -1973,47 +2216,16 @@ struct MontagePlayerView: View {
             disk.store(data: jpg, for: key)
             return jpg
         }.value
-        guard player.current?.key == song.key,
-              let data, let img = downsampledImage(data: data, maxPixel: 48),
-              let cg = img.cgImage else { return }
-        // 24×24 采样取主色，面积为主、鲜艳略加权（照网页 redDominant）
-        let w = 24, h = 24
-        var pixels = [UInt8](repeating: 0, count: w * h * 4)
-        guard let ctx = CGContext(data: &pixels, width: w, height: h,
-                                  bitsPerComponent: 8, bytesPerRow: w * 4,
-                                  space: CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        else { return }
-        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
-        var buckets: [Int: (n: Double, r: Double, g: Double, b: Double)] = [:]
-        for i in 0..<(w * h) {
-            if pixels[i * 4 + 3] < 200 { continue }
-            let r = Double(pixels[i * 4])
-            let g = Double(pixels[i * 4 + 1])
-            let b = Double(pixels[i * 4 + 2])
-            let key2 = (Int(r) >> 5) << 6 | (Int(g) >> 5) << 3 | (Int(b) >> 5)
-            var e = buckets[key2] ?? (0, 0, 0, 0)
-            e.n += 1; e.r += r; e.g += g; e.b += b
-            buckets[key2] = e
+        guard player.current?.key == song.key else { return }
+        guard let data,
+              let img = downsampledImage(data: data, maxPixel: 48),
+              let entry = MontageColorCache.entry(from: img) else {
+            applyColor(MontageColorCache.fallback, coverKey: "",
+                       animated: true)
+            return
         }
-        var best: (r: Double, g: Double, b: Double)?
-        var bestScore = -1.0
-        for e in buckets.values {
-            let r = e.r / e.n, g = e.g / e.n, b = e.b / e.n
-            let mx = max(r, g, b), mn = min(r, g, b)
-            let sat = mx > 0 ? (mx - mn) / mx : 0
-            let score = e.n * (0.72 + 0.55 * sat)
-            if score > bestScore { bestScore = score; best = (r, g, b) }
-        }
-        guard let best else { return }
-        let r = best.r / 255, g = best.g / 255, b = best.b / 255
-        // 相对亮度 > 0.179 用黑字，否则白字
-        func lin(_ c: Double) -> Double { c <= 0.03928 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4) }
-        let lum = 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
-        withAnimation(.easeInOut(duration: 0.65)) {
-            bgColor = Color(red: r, green: g, blue: b)
-            darkText = lum > 0.179
-        }
+        MontageColorCache.store(cover: song.cover, entry: entry)
+        applyColor(entry, coverKey: coverKey, animated: true)
     }
 }
 

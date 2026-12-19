@@ -1862,6 +1862,9 @@ final class Player: ObservableObject {
         isPlaying = true
         // 本地歌词同步摆上，不先空着等网络
         lyrics = API.cachedLyrics(song: song) ?? []
+        // 蒙太奇专辑色后台先备好，转过去打开第一帧就是专辑色，
+        // 不先闪默认红（只用本地封面，不另外下图）
+        MontageColorCache.prewarm(cover: song.cover)
         // 切歌同步图标长按菜单标题
         QuickAction.refresh(isPlaying: true, hasCurrent: true)
         if !retrying {

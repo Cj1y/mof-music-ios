@@ -3153,8 +3153,10 @@ struct PlayerView: View {
                     SpacePlayerView(onQueue: { showQueue = true },
                                     onClose: { closePlayer() })
                 } else if landscape, state.landStyle == "蒙太奇" {
-                    MontagePlayerView(onQueue: { showQueue = true },
-                                      onClose: { closePlayer() })
+                    MontagePlayerView(
+                        initialCover: player.current?.cover ?? "",
+                        onQueue: { showQueue = true },
+                        onClose: { closePlayer() })
                 } else if landscape {
                     landscapePlayer(geo)
                 } else {
