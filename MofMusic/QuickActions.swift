@@ -120,21 +120,6 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         return true
     }
 
-    /// SiriKit 媒体入口：Siri 自带「播放…」指令走这里
-    /// （INPlayMediaIntent）。注意 Siri 权限
-    /// （com.apple.developer.siri）免费 Apple ID 签不出来，
-    /// 自签时系统可能根本不把媒体指令送进来；代码和
-    /// Info.plist 先接好，付费证书签就能用，免费自签靠
-    /// App Shortcuts 的「点歌」说法（见 Features.swift）。
-    func application(
-        _ application: UIApplication,
-        handlerFor intent: INIntent) -> Any? {
-        if intent is INPlayMediaIntent {
-            return PlayMediaIntentHandler()
-        }
-        return nil
-    }
-
     /// 关键：把场景代理指到 SceneDelegate，不然长按菜单永远送不进来。
     /// 窗口仍由 SwiftUI WindowGroup 管，SceneDelegate 只收快捷项。
     func application(
