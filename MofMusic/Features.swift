@@ -2664,22 +2664,25 @@ struct SongEntityQuery: EntityStringQuery {
         // 认不出。现在只喂本地已有的：最近播放、Mof歌单、
         // 我喜欢缓存前段，不联网、立刻有。播了新歌会重新
         // 登记（onSongPlayed 里 updateAppShortcutParameters）。
-        let state = AppState.shared
-        var songs: [Song] = []
-        var seen = Set<String>()
-        func add(_ list: [Song]) {
-            for song in list where seen.insert(song.key).inserted {
-                songs.append(song)
+        // AppState 在主线程，系统问歌名时切回主线程读
+        let picked: [Song] = await MainActor.run {
+            let state = AppState.shared
+            var songs: [Song] = []
+            var seen = Set<String>()
+            func add(_ list: [Song]) {
+                for song in list where seen.insert(song.key).inserted {
+                    songs.append(song)
+                }
             }
+            add(state.recent)
+            add(state.localPlaylists.first?.songs ?? [])
+            add(state.favorites)
+            if let pl = state.likedPlaylist,
+               let cached = PlaylistCache.cached("pl-\(pl.id)") {
+                add(Array(cached.songs.prefix(80)))
+            }
+            return Array(songs.prefix(60))
         }
-        add(state.recent)
-        add(state.localPlaylists.first?.songs ?? [])
-        add(state.favorites)
-        if let pl = state.likedPlaylist,
-           let cached = PlaylistCache.cached("pl-\(pl.id)") {
-            add(Array(cached.songs.prefix(80)))
-        }
-        let picked = Array(songs.prefix(60))
         Self.storeSongs(picked)
         return picked.map {
             SongEntity(id: $0.key, title: $0.title, artist: $0.artist)
