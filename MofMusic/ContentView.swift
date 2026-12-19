@@ -5623,9 +5623,47 @@ final class VoiceInput: ObservableObject {
     private var task: SFSpeechRecognitionTask?
     private var wasPlaying = false
     private var stopping = false
+    /// 同步歌单（我喜欢等）的歌，后台备好做语音词表，
+    /// 长按时不等它，备好了下一次就用上
+    private(set) var cachedSyncedSongs: [Song] = []
+    private var refreshingVocabulary = false
+
+    init() {
+        refreshVocabulary()
+    }
+
+    /// 歌单歌手歌名做词表：同步歌单先读本机缓存，
+    /// 没缓存后台拿一次存下来，不堵长按唤醒
+    func refreshVocabulary() {
+        if refreshingVocabulary { return }
+        refreshingVocabulary = true
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            defer { self.refreshingVocabulary = false }
+            var songs: [Song] = []
+            for playlist in AppState.shared.syncedPlaylists {
+                if let cached = await PlaylistCache.load(
+                    "pl-\(playlist.id)") {
+                    songs += cached.songs
+                } else {
+                    let fresh = await API.playlistSongs(id: playlist.id)
+                    if !fresh.songs.isEmpty {
+                        PlaylistCache.save(
+                            key: "pl-\(playlist.id)",
+                            name: fresh.name.isEmpty
+                                ? playlist.name : fresh.name,
+                            cover: fresh.cover, songs: fresh.songs)
+                        songs += fresh.songs
+                    }
+                }
+            }
+            if !songs.isEmpty { self.cachedSyncedSongs = songs }
+        }
+    }
 
     func start() {
         if active { return }
+        refreshVocabulary()
         active = true
         stopping = false
         cancelArmed = false
@@ -5657,7 +5695,6 @@ final class VoiceInput: ObservableObject {
     }
 
     private func beginListening() {
-        let state = AppState.shared
         recognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN"))
         guard let recognizer = recognizer, recognizer.isAvailable else {
             text = "语音识别不可用"
@@ -5675,16 +5712,10 @@ final class VoiceInput: ObservableObject {
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
         req.requiresOnDeviceRecognition = false
-        var hints = ["播放", "播放我喜欢的音乐", "下一首", "上一首", "暂停"]
-        for song in state.recent.prefix(30) {
-            hints.append(song.title)
-            hints.append(song.artist)
-        }
-        for song in state.favorites.prefix(30) {
-            hints.append(song.title)
-            hints.append(song.artist)
-        }
-        req.contextualStrings = hints
+        // 歌单歌手歌名做词表给识别器（系统上限 100 个，
+        // 按歌手出现次数和最近歌名排，见 VoiceCommand.hints）
+        req.contextualStrings = VoiceCommand.hints(
+            songs: VoiceCommand.playlistSongs())
         request = req
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
@@ -5722,7 +5753,12 @@ final class VoiceInput: ObservableObject {
             let heard = result.bestTranscription.formattedString
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
-                if self.active { self.text = heard }
+                // 显示就按歌单词表纠正：Asen 不写 Eason，
+                // GALI 不写咖喱，歌单里的歌手歌名写回真名
+                if self.active {
+                    self.text = VoiceCommand.corrected(
+                        heard, songs: VoiceCommand.playlistSongs())
+                }
             }
         }
     }
@@ -5773,9 +5809,217 @@ final class VoiceInput: ObservableObject {
 
 @MainActor
 enum VoiceCommand {
+    /// 歌手名纠正：说 Asen 识别成 Eason、说 GALI 识别成咖喱、
+    /// 说 SASIOVERLXRD 识别成 size overall，显示和执行都换回真名。
+    /// 英文前后不能再连英文字母，不碰 Galil 这种像的名字；
+    /// 紧贴中文也换（中文算词字，用 \b 会换不到）。
+    /// 歌单词表来源：最近播放、我喜欢、本地歌单（Mof/自建/导入）、
+    /// 同步歌单（我喜欢的音乐等，后台备好的）。同一首只算一次。
+    static func playlistSongs() -> [Song] {
+        let state = AppState.shared
+        var seen = Set<String>()
+        var out: [Song] = []
+        let groups = [state.recent, state.favorites,
+                      state.localPlaylists.flatMap { $0.songs },
+                      VoiceInput.shared.cachedSyncedSongs]
+        for group in groups {
+            for song in group where seen.insert(song.key).inserted {
+                out.append(song)
+            }
+        }
+        return out
+    }
+
+    /// 歌手名拆开认：合作曲「A / B」拆成 A、B，保留真写法
+    nonisolated private static func artistNames(
+        _ songs: [Song]) -> [String] {
+        var counts: [String: Int] = [:]
+        var firstSeen: [String: Int] = [:]
+        var order = 0
+        for song in songs {
+            var text = song.artist.replacingOccurrences(of: "\\&", with: "/")
+            for sep in [" feat. ", " feat ", " ft. ", " featuring "] {
+                text = text.replacingOccurrences(
+                    of: sep, with: "/", options: .caseInsensitive)
+            }
+            for part in text.components(
+                separatedBy: CharacterSet(charactersIn: "/&、,，;；+")) {
+                let name = part.trimmingCharacters(in: .whitespaces)
+                if name.isEmpty { continue }
+                counts[name, default: 0] += 1
+                if firstSeen[name] == nil {
+                    firstSeen[name] = order
+                    order += 1
+                }
+            }
+        }
+        return counts.keys.sorted {
+            let a = counts[$0] ?? 0, b = counts[$1] ?? 0
+            if a != b { return a > b }
+            return (firstSeen[$0] ?? 0) < (firstSeen[$1] ?? 0)
+        }
+    }
+
+    /// 给识别器的词表：系统上限 100 个。先固定指令和点名的
+    /// 三个歌手，再按出现次数排歌单歌手，最后按最近顺序补歌名。
+    nonisolated static func hints(songs: [Song]) -> [String] {
+        var hints = ["播放", "播放我喜欢的音乐", "下一首", "上一首", "暂停",
+                     "Asen", "播放Asen的歌", "GALI", "播放GALI的歌",
+                     "SASIOVERLXRD", "播放SASIOVERLXRD的歌"]
+        var seen = Set(hints.map { API.normalizeName($0) })
+        func add(_ word: String) {
+            let key = API.normalizeName(word)
+            if !key.isEmpty && seen.insert(key).inserted {
+                hints.append(word)
+            }
+        }
+        for artist in artistNames(songs) where hints.count < 60 {
+            add(artist)
+        }
+        for song in songs where hints.count < 100 {
+            let title = song.title.trimmingCharacters(in: .whitespaces)
+            if title.count <= 24 { add(title) }
+        }
+        return Array(hints.prefix(100))
+    }
+
+    nonisolated static func corrected(_ text: String,
+                                      songs: [Song] = []) -> String {
+        var out = text
+        for (pattern, name) in [
+            ("(?<![A-Za-z])size\\s*overall(?![A-Za-z])", "SASIOVERLXRD"),
+            ("(?<![A-Za-z])Eason(?![A-Za-z])", "Asen"),
+            ("(?<![A-Za-z])Asen(?![A-Za-z])", "Asen"),
+            ("(?<![A-Za-z])Gali(?![A-Za-z])", "GALI")] {
+            if let regex = try? NSRegularExpression(
+                pattern: pattern, options: [.caseInsensitive]) {
+                out = regex.stringByReplacingMatches(
+                    in: out, range: NSRange(out.startIndex..., in: out),
+                    withTemplate: name)
+            }
+        }
+        out = out.replacingOccurrences(of: "咖喱", with: "GALI")
+            .replacingOccurrences(of: "咖哩", with: "GALI")
+        if songs.isEmpty { return out }
+        // 再按歌单词表纠正：歌手、歌名听差一个字也写回真名
+        let artists = artistNames(songs)
+        var seenTitles = Set<String>()
+        let titles = songs.compactMap { song -> String? in
+            let title = song.title.trimmingCharacters(in: .whitespaces)
+            if title.isEmpty || !seenTitles.insert(
+                API.normalizeName(title)).inserted { return nil }
+            return title
+        }
+        return vocabularyCorrected(out, artists: artists, titles: titles)
+    }
+
+    /// 按指令样子拆开纠正：「播放X的歌」X 认歌手，
+    /// 「播放X的Y」X 认歌手、Y 认歌名，「播放Y」歌手歌名一起认。
+    /// 只认差得很少、且只有一个最像的，不乱改。
+    nonisolated private static func vocabularyCorrected(
+        _ text: String, artists: [String], titles: [String]) -> String {
+        let prefixes = ["请播放一下", "我想听一下", "播放一下", "请播放",
+                        "我想听", "听一下", "播放歌曲", "播放歌", "点歌",
+                        "来一首", "放一首", "来点", "放点", "播放", "放", "听"]
+        var prefix = ""
+        var rest = text.trimmingCharacters(in: .whitespaces)
+        for candidate in prefixes where rest.hasPrefix(candidate) {
+            prefix = candidate
+            rest = String(rest.dropFirst(candidate.count))
+                .trimmingCharacters(in: .whitespaces)
+            break
+        }
+        if rest.isEmpty { return text }
+        if let range = rest.range(of: "的", options: .backwards) {
+            let left = String(rest[..<range.lowerBound])
+                .trimmingCharacters(in: .whitespaces)
+            let right = String(rest[range.upperBound...])
+                .trimmingCharacters(in: .whitespaces)
+            if ["歌", "歌曲", "音乐", "歌儿"].contains(right) {
+                let artist = bestMatch(left, in: artists) ?? left
+                return prefix + artist + "的" + right
+            }
+            if !left.isEmpty && !right.isEmpty {
+                let artist = bestMatch(left, in: artists) ?? left
+                let title = bestMatch(right, in: titles) ?? right
+                return prefix + artist + "的" + title
+            }
+        }
+        // 没「的」但以歌单歌手名开头：后面那截认歌名
+        if let artist = artists.filter({ rest.hasPrefix($0) })
+            .max(by: { $0.count < $1.count }),
+           rest.count > artist.count {
+            let tail = String(rest.dropFirst(artist.count))
+                .trimmingCharacters(in: .whitespaces)
+            if !tail.isEmpty {
+                return prefix + artist + (bestMatch(tail, in: titles) ?? tail)
+            }
+        }
+        let fixed = bestMatch(rest, in: artists + titles) ?? rest
+        return prefix + fixed
+    }
+
+    /// 词表里找最像的真名：完全对上直接用真写法；
+    /// 中文只认同字数差一个字，英文长名可差两个字母，
+    /// 且最像的只有一个才换，两个一样像就不动。
+    nonisolated private static func bestMatch(
+        _ segment: String, in candidates: [String]) -> String? {
+        let want = API.normalizeName(segment)
+        if want.isEmpty { return nil }
+        for candidate in candidates
+        where API.normalizeName(candidate) == want {
+            return candidate
+        }
+        if want.count < 3 { return nil }
+        let hasChinese = want.unicodeScalars.contains {
+            (0x4E00...0x9FFF).contains(Int($0.value))
+        }
+        let limit = !hasChinese && want.count >= 6 ? 2 : 1
+        var best: String?
+        var bestDistance = Int.max
+        var secondDistance = Int.max
+        for candidate in candidates {
+            let key = API.normalizeName(candidate)
+            if hasChinese && key.count != want.count { continue }
+            if abs(key.count - want.count) > limit { continue }
+            let distance = editDistance(want, key)
+            if distance < bestDistance {
+                secondDistance = bestDistance
+                bestDistance = distance
+                best = candidate
+            } else if distance < secondDistance {
+                secondDistance = distance
+            }
+        }
+        if bestDistance <= limit && secondDistance > bestDistance {
+            return best
+        }
+        return nil
+    }
+
+    nonisolated private static func editDistance(
+        _ a: String, _ b: String) -> Int {
+        let left = Array(a), right = Array(b)
+        if left.isEmpty { return right.count }
+        if right.isEmpty { return left.count }
+        var previous = Array(0...right.count)
+        var current = [Int](repeating: 0, count: right.count + 1)
+        for i in 1...left.count {
+            current[0] = i
+            for j in 1...right.count {
+                let cost = left[i - 1] == right[j - 1] ? 0 : 1
+                current[j] = min(previous[j] + 1, current[j - 1] + 1,
+                                 previous[j - 1] + cost)
+            }
+            swap(&previous, &current)
+        }
+        return previous[right.count]
+    }
+
     static func run(_ raw: String, wasPlaying: Bool) {
         let state = AppState.shared
-        var cmd = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var cmd = corrected(raw, songs: playlistSongs())
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         for mark in ["。", "，", ",", ".", "！", "!", "？", "?"] {
             cmd = cmd.replacingOccurrences(of: mark, with: "")
         }
@@ -5798,8 +6042,9 @@ enum VoiceCommand {
             return
         }
         var query = cmd
-        let prefixes = ["请播放一下", "播放一下", "请播放", "播放歌曲",
-                        "播放歌", "点歌", "来一首", "放一首", "播放", "放"]
+        let prefixes = ["请播放一下", "我想听一下", "播放一下", "请播放",
+                        "我想听", "听一下", "播放歌曲", "播放歌", "点歌",
+                        "来一首", "放一首", "来点", "放点", "播放", "放", "听"]
         for prefix in prefixes {
             if query.hasPrefix(prefix) {
                 query = String(query.dropFirst(prefix.count))
@@ -5821,7 +6066,79 @@ enum VoiceCommand {
             }
             return
         }
+        // 播放Asen的歌：按歌手播他的歌，不把「歌」当歌名搜
+        if let artist = artistOnlyName(query) {
+            searchArtistAndPlay(artist, wasPlaying: wasPlaying)
+            return
+        }
         searchAndPlay(query)
+    }
+
+    /// 「Asen的歌 / Asen的歌曲 / 歌手Asen的歌」认成只说歌手；
+    /// 单说 Asen / GALI 也按歌手播。带具体歌名的不走这里。
+    private static func artistOnlyName(_ query: String) -> String? {
+        var name = query.trimmingCharacters(in: .whitespaces)
+        if name == "Asen" || name == "GALI" || name == "SASIOVERLXRD" {
+            return name
+        }
+        if name.hasPrefix("歌手") {
+            name = String(name.dropFirst(2))
+                .trimmingCharacters(in: .whitespaces)
+        }
+        for suffix in ["的歌曲", "的音乐", "的歌儿", "的歌", "歌曲"] {
+            guard name.hasSuffix(suffix) else { continue }
+            let artist = String(name.dropLast(suffix.count))
+                .trimmingCharacters(in: .whitespaces)
+            if !artist.isEmpty && artist.count <= 20
+                && !artist.contains("的") {
+                return corrected(artist)
+            }
+            return nil
+        }
+        return nil
+    }
+
+    /// 按歌手名搜，只留歌手整名对上的歌排成队列播，
+    /// 不混别人的歌。网易云没有再酷我、QQ，还没有认艺人页。
+    private static func searchArtistAndPlay(_ rawArtist: String,
+                                            wasPlaying: Bool) {
+        let state = AppState.shared
+        let artist = corrected(rawArtist)
+            .trimmingCharacters(in: .whitespaces)
+        let want = API.normalizeName(artist)
+        Task { @MainActor in
+            for source in ["netease", "kuwo", "qq"] {
+                let hits = await API.search(artist, source: source,
+                                            timeout: 6)
+                let songs = hits.filter { song in
+                    API.artistTokens(song.artist).contains { token in
+                        token == want
+                            || (want.count >= 3 && token.hasSuffix(want))
+                    }
+                }
+                if !songs.isEmpty {
+                    state.player.play(songs: songs, startAt: 0)
+                    return
+                }
+            }
+            let artists = await API.searchArtists(artist)
+            if let match = artists.first(where: {
+                API.normalizeName($0.name) == want
+                    || API.normalizeName($0.alias) == want
+            }) {
+                let result = await API.artistSongs(
+                    id: match.id, name: match.name, alias: match.alias)
+                if !result.songs.isEmpty {
+                    state.player.play(songs: result.songs, startAt: 0)
+                    return
+                }
+            }
+            state.showToast("没找到" + artist + "的歌")
+            if wasPlaying && state.player.current != nil
+                && !state.player.isPlaying {
+                state.player.toggle()
+            }
+        }
     }
 
     private static func playLiked() {
