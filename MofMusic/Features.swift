@@ -3216,19 +3216,20 @@ final class SiriMediaHandler: NSObject,
             if !songs.isEmpty {
                 state.player.play(songs: songs, startAt: 0)
                 completion(INPlayMediaIntentResponse(
-                    code: .success, userActivity: nil))
+                    code: .handleInApp, userActivity: nil))
                 return
             }
             // 没带歌名：有当前歌就继续播，没有播我喜欢
             if state.player.current != nil {
                 if !state.player.isPlaying { state.player.toggle() }
                 completion(INPlayMediaIntentResponse(
-                    code: .success, userActivity: nil))
+                    code: .handleInApp, userActivity: nil))
                 return
             }
             _ = try? await PlayLikedIntent().perform()
             completion(INPlayMediaIntentResponse(
-                code: state.player.current == nil ? .failure : .success,
+                code: state.player.current == nil
+                    ? .failure : .handleInApp,
                 userActivity: nil))
         }
     }
