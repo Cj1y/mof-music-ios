@@ -3181,12 +3181,12 @@ final class SiriMediaHandler: NSObject,
             return
         }
         Task {
-            let songs = await searchSongs(query)
+            let songs = await self.searchSongs(query)
             if songs.isEmpty {
                 completion([.unsupported(forReason: .notExplicitlyBeingSought)])
             } else {
                 completion(.successes(
-                    with: songs.prefix(10).map { mediaItem($0) }))
+                    with: songs.prefix(10).map { self.mediaItem($0) }))
             }
         }
     }
@@ -3207,7 +3207,7 @@ final class SiriMediaHandler: NSObject,
             } else if repeatMode == .all {
                 state.player.setMode(.sequence)
             }
-            let songs = await songsFor(items: items, search: search)
+            let songs = await self.songsFor(items: items, search: search)
             if !songs.isEmpty {
                 state.player.play(songs: songs, startAt: 0)
                 completion(INPlayMediaIntentResponse(
@@ -3240,9 +3240,9 @@ final class SiriMediaHandler: NSObject,
         }
         let query = queryText(intent.mediaSearch)
         Task {
-            let songs = await searchSongs(query)
+            let songs = await self.searchSongs(query)
             completion(.successes(
-                with: songs.prefix(20).map { mediaItem($0) }))
+                with: songs.prefix(20).map { self.mediaItem($0) }))
         }
     }
 
@@ -3251,11 +3251,11 @@ final class SiriMediaHandler: NSObject,
                     INSearchForMediaIntentResponse) -> Void) {
         let query = queryText(intent.mediaSearch)
         Task {
-            let songs = await searchSongs(query)
+            let songs = await self.searchSongs(query)
             let response = INSearchForMediaIntentResponse(
                 code: songs.isEmpty ? .failure : .success,
                 userActivity: nil)
-            response.mediaItems = songs.prefix(20).map { mediaItem($0) }
+            response.mediaItems = songs.prefix(20).map { self.mediaItem($0) }
             completion(response)
         }
     }
@@ -3272,10 +3272,10 @@ final class SiriMediaHandler: NSObject,
         }
         let query = queryText(intent.mediaSearch)
         Task {
-            let songs = await searchSongs(query)
+            let songs = await self.searchSongs(query)
             completion(songs.isEmpty
                 ? .successes(with: [])
-                : .successes(with: songs.prefix(1).map { mediaItem($0) }))
+                : .successes(with: songs.prefix(1).map { self.mediaItem($0) }))
         }
     }
 
@@ -3287,7 +3287,7 @@ final class SiriMediaHandler: NSObject,
         let playlistName = intent.mediaDestination?.playlistName
         Task { @MainActor in
             let state = AppState.shared
-            let songs = await songsFor(items: items, search: search)
+            let songs = await self.songsFor(items: items, search: search)
             guard let song = songs.first else {
                 completion(INAddMediaIntentResponse(
                     code: .failure, userActivity: nil))
@@ -3323,10 +3323,10 @@ final class SiriMediaHandler: NSObject,
             return
         }
         Task {
-            let songs = await searchSongs(query)
+            let songs = await self.searchSongs(query)
             completion(songs.isEmpty
                 ? .successes(with: [])
-                : .successes(with: songs.prefix(1).map { mediaItem($0) }))
+                : .successes(with: songs.prefix(1).map { self.mediaItem($0) }))
         }
     }
 
@@ -3339,7 +3339,7 @@ final class SiriMediaHandler: NSObject,
         let affinity = intent.affinityType
         Task { @MainActor in
             let state = AppState.shared
-            var songs = await songsFor(items: items, search: search)
+            var songs = await self.songsFor(items: items, search: search)
             if songs.isEmpty, let current = state.player.current {
                 songs = [current]
             }
