@@ -924,6 +924,10 @@ struct MiniPlayer: View {
         if let song = player.current {
             HStack(spacing: 8) {
                 CoverImage(url: song.cover, size: 32)
+                    // 滑动切歌时歌名/歌手从封面底下走：封面层级
+                    // 压在文字上面，文字拖到封面位置被封面盖住，
+                    // 不从封面脸上滑过去
+                    .zIndex(1)
                     // 飞的时候控件上不留自己的封面，只留播放页
                     // 封面缩小放过来的那一张；位置照样占着量。
                     .opacity(state.miniCoverHiddenForFly ? 0 : 1)
