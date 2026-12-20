@@ -103,13 +103,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     /// 不把界面顶到前台）。找不到歌 handler 回 failure，
     /// 不假装能播。免费自签 Siri 权限签不出来时系统可能
     /// 不送进来，代码先全接好。
+    private let siriMediaHandler = SiriMediaHandler()
 
     func application(_ application: UIApplication,
                      handlerFor intent: INIntent) -> Any? {
         switch intent {
         case is INPlayMediaIntent, is INSearchForMediaIntent,
              is INAddMediaIntent, is INUpdateMediaAffinityIntent:
-            return nil
+            return siriMediaHandler
         default:
             return nil
         }
