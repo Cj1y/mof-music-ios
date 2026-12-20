@@ -105,30 +105,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     /// 不送进来，代码先全接好。
     private let siriMediaHandler = SiriMediaHandler()
 
-    func application(
-        _ application: UIApplication,
-        handle intent: INIntent,
-        completionHandler: @escaping (INIntentResponse) -> Void) {
+    func application(_ application: UIApplication,
+                     handlerFor intent: INIntent) -> Any? {
         switch intent {
-        case let mediaIntent as INPlayMediaIntent:
-            siriMediaHandler.handle(intent: mediaIntent) { response in
-                completionHandler(response)
-            }
-        case let searchIntent as INSearchForMediaIntent:
-            siriMediaHandler.handle(intent: searchIntent) { response in
-                completionHandler(response)
-            }
-        case let addIntent as INAddMediaIntent:
-            siriMediaHandler.handle(intent: addIntent) { response in
-                completionHandler(response)
-            }
-        case let affinityIntent as INUpdateMediaAffinityIntent:
-            siriMediaHandler.handle(intent: affinityIntent) { response in
-                completionHandler(response)
-            }
+        case is INPlayMediaIntent, is INSearchForMediaIntent,
+             is INAddMediaIntent, is INUpdateMediaAffinityIntent:
+            return siriMediaHandler
         default:
-            completionHandler(
-                INIntentResponse(code: .unspecified, userActivity: nil))
+            return nil
         }
     }
 
