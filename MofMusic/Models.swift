@@ -6298,8 +6298,8 @@ enum QQLogin {
             let value = PJSON.str(data[field])
             if !value.isEmpty { merged[field] = value }
         }
-        if let uin = PJSON.str(data["loginUin"] ?? data["uin"]) as String?,
-           !uin.isEmpty, merged["uin"] == nil {
+        let uin = PJSON.str(data["loginUin"] ?? data["uin"])
+        if !uin.isEmpty, merged["uin"] == nil {
             merged["uin"] = uin
         }
         return await QQDirect.account(cookies: merged)
