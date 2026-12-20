@@ -3212,7 +3212,6 @@ struct FlowChips: View {
 struct MineView: View {
     @EnvironmentObject var state: AppState
     @Binding var showPlayer: Bool
-    @State private var showSync = false
     @State private var showLogout = false
     @State private var showAccounts = false
     var body: some View {
@@ -3282,11 +3281,6 @@ struct MineView: View {
                             } label: {
                                 menuRow("最近播放")
                             }
-                            Divider().overlay(G.line).padding(.leading, 16)
-                            Button { showSync = true } label: {
-                                menuRow(state.isSynced ? "网易云 UID 同步" : "网易云 UID 同步（免登录）")
-                            }
-                            .buttonStyle(.plain)
                         }
                         .background(G.card)
                         .overlay {
@@ -3301,7 +3295,6 @@ struct MineView: View {
                 }
                 .background(G.bg)
                 .toolbar(.hidden, for: .navigationBar)
-                .sheet(isPresented: $showSync) { SyncView().environmentObject(state).environmentObject(state.player).environmentObject(state.player.clock) }
                 .sheet(isPresented: $showAccounts) { AccountsView().environmentObject(state).environmentObject(state.player).environmentObject(state.player.clock) }
                 .confirmationDialog("登出后只解绑 UID，已同步歌单保留。", isPresented: $showLogout) {
                     Button("登出", role: .destructive) { state.logout() }
@@ -8029,6 +8022,7 @@ struct AccountsView: View {
     @Environment(\.dismiss) var dismiss
     @State private var loginPlatform: String? = nil
     @State private var removeTarget: MusicAccount? = nil
+    @State private var showSync = false
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -8089,6 +8083,25 @@ struct AccountsView: View {
                             .buttonStyle(.plain)
                         }
                     }
+                    VStack(spacing: 0) {
+                        Button { showSync = true } label: {
+                            HStack {
+                                Text(state.isSynced ? "网易云 UID 同步" : "网易云 UID 同步（免登录）")
+                                    .font(.system(size: 17))
+                                    .foregroundStyle(G.ink)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(G.inkFaint)
+                            }
+                            .padding(.horizontal, 16).frame(height: 54)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .background(G.groupedCard)
+                    .clipShape(RoundedRectangle(cornerRadius: 28,
+                                                style: .continuous))
                 }
                 .padding(.horizontal, 16).padding(.top, 16)
                 .padding(.bottom, 32)
@@ -8105,6 +8118,12 @@ struct AccountsView: View {
                 get: { loginPlatform.map { LoginTarget(platform: $0) } },
                 set: { loginPlatform = $0?.platform })) { target in
                 LoginSheet(platform: target.platform)
+                    .environmentObject(state)
+                    .environmentObject(state.player)
+                    .environmentObject(state.player.clock)
+            }
+            .sheet(isPresented: $showSync) {
+                SyncView()
                     .environmentObject(state)
                     .environmentObject(state.player)
                     .environmentObject(state.player.clock)
