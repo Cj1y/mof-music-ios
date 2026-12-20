@@ -2432,7 +2432,7 @@ struct PlaylistsView: View {
     @State private var showNew = false
     @State private var showImport = false
     @State private var showExportAll = false
-    // 右上「选择」多选歌单折叠：选中的收进页面最下面的
+    // 更多菜单里「选择」多选歌单折叠：选中的收进页面最下面的
     // 「已折叠」，默认折叠，点开才展示；折叠名单存本机，
     // 关掉 App 再打开还是折着。已折叠的也能多选展开回来。
     @State private var selecting = false
@@ -2561,20 +2561,13 @@ struct PlaylistsView: View {
                                     .disabled(selectedKeys.isEmpty)
                                     .accessibilityLabel(foldActionTitle)
                                 } else {
-                                    Button {
-                                        selecting = true
-                                        selectedKeys = []
-                                    } label: {
-                                        Text("选择")
-                                            .font(.system(size: 15, weight: .semibold))
-                                            .foregroundStyle(G.ink)
-                                            .padding(.horizontal, 14)
-                                            .frame(height: 40)
-                                            .glassCapsule()
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel("选择歌单")
                                     GlassCircleMenu {
+                                        Button {
+                                            selecting = true
+                                            selectedKeys = []
+                                        } label: {
+                                            Label("选择", systemImage: "checkmark.circle")
+                                        }
                                         Button { showNew = true } label: {
                                             Label("新建歌单", systemImage: "plus")
                                         }
