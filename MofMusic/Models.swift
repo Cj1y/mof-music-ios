@@ -6909,6 +6909,8 @@ final class Player: ObservableObject {
     private var lockArtworkID: String = ""
     private var lockArtworkInfo: [String: Any] = [:]
     private var lockArtworkBox: LockArtworkBox?
+    /// 锁屏控件当前显示的歌词句，换句才重写系统信息
+    private var lockLyricLine: String = ""
 
     init() {
         setupRemoteCommands()
@@ -7112,6 +7114,7 @@ final class Player: ObservableObject {
         isPlaying = true
         // 本地歌词同步摆上，不先空着等网络
         lyrics = API.cachedLyrics(song: song) ?? []
+        lockLyricLine = ""
         // 蒙太奇专辑色后台先备好，转过去打开第一帧就是专辑色，
         // 不先闪默认红（只用本地封面，不另外下图）
         MontageColorCache.prewarm(cover: song.cover)
@@ -7245,6 +7248,7 @@ final class Player: ObservableObject {
         if let local = API.cachedLyrics(song: song) {
             if token == playToken {
                 lyrics = local
+                updateLockLyric()
             }
             return
         }
@@ -7252,6 +7256,7 @@ final class Player: ObservableObject {
             let lines = await API.lyrics(song: song)
             if token == playToken {
                 lyrics = lines
+                updateLockLyric()
             }
         }
     }
@@ -7354,6 +7359,7 @@ final class Player: ObservableObject {
                 // 加载中 rate 本来就是 0，不许把播放意图翻成暂停；
                 // 真暂停走 toggle，播完走 handleEnded
                 if (self.avPlayer?.rate ?? 0) > 0 { self.isPlaying = true }
+                self.updateLockLyric()
             }
         }
         endObserver = NotificationCenter.default.addObserver(
@@ -7521,10 +7527,44 @@ final class Player: ObservableObject {
         center.seekBackwardCommand.isEnabled = false
     }
 
+    /// 锁屏控件实时歌词：系统没有歌词字段，当前句放标题位，
+    /// 歌名歌手放歌手位；没歌词/前奏照旧歌名歌手。
+    private var lockLyricText: String {
+        var text = ""
+        for line in lyrics {
+            if line.time <= currentTime + 0.15 {
+                if !line.text.isEmpty { text = line.text }
+            } else { break }
+        }
+        return text
+    }
+    private func lockTitleArtist(song: Song) -> (String, String) {
+        let lyric = lockLyricText
+        if lyric.isEmpty { return (song.title, song.artist) }
+        return (lyric, "\(song.title) · \(song.artist)")
+    }
+    private func updateLockLyric() {
+        guard let song = current else { return }
+        let lyric = lockLyricText
+        guard lyric != lockLyricLine else { return }
+        lockLyricLine = lyric
+        guard var info = MPNowPlayingInfoCenter.default()
+            .nowPlayingInfo else { return }
+        let (title, artist) = lockTitleArtist(song: song)
+        info[MPMediaItemPropertyTitle] = title
+        info[MPMediaItemPropertyArtist] = artist
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentTime
+        info[MPNowPlayingInfoPropertyPlaybackRate] =
+            isPlaying ? 1.0 : 0.0
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
     private func updateNowPlaying(song: Song) {
+        let (lockTitle, lockArtist) = lockTitleArtist(song: song)
+        lockLyricLine = lockLyricText
         var info: [String: Any] = [
-            MPMediaItemPropertyTitle: song.title,
-            MPMediaItemPropertyArtist: song.artist,
+            MPMediaItemPropertyTitle: lockTitle,
+            MPMediaItemPropertyArtist: lockArtist,
             MPMediaItemPropertyPlaybackDuration: duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
@@ -8121,6 +8161,12 @@ final class Player: ObservableObject {
 
     private func updateNowPlayingState() {
         guard var info = MPNowPlayingInfoCenter.default().nowPlayingInfo else { return }
+        if let song = current {
+            let (title, artist) = lockTitleArtist(song: song)
+            info[MPMediaItemPropertyTitle] = title
+            info[MPMediaItemPropertyArtist] = artist
+            lockLyricLine = lockLyricText
+        }
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentTime
         info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
         info[MPMediaItemPropertyPlaybackDuration] = duration
