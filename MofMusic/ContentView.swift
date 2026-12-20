@@ -7001,15 +7001,11 @@ private struct VoiceFlowLayout: Layout {
 /// 中间没有分割线。语音字和波形都在岛里面。
 private struct VoiceIslandView: View {
     let tokens: [String]
-    let cancelling: Bool
-    let level: CGFloat
-    let expanded: Bool
-    let contentShown: Bool
-    let width: CGFloat
-    let height: CGFloat
+    let maxWidth: CGFloat
+    let closing: Bool
     var body: some View {
         RoundedRectangle(cornerRadius: 48, style: .continuous)
             .fill(.black.opacity(0.85))
-            .frame(width: width, height: height)
+            .frame(width: maxWidth, height: 174)
     }
 }
