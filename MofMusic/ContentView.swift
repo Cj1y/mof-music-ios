@@ -891,6 +891,64 @@ struct MiniSwipeInstaller: UIViewRepresentable {
     }
 }
 
+/// 播放控件文字：字号固定不缩小，放不下就横向滚动展示
+private struct MiniMarqueeText: View {
+    let text: String
+    let font: Font
+    let color: Color
+    let height: CGFloat
+    @State private var textWidth: CGFloat = 0
+    @State private var offset: CGFloat = 0
+
+    private var label: some View {
+        Text(text)
+            .font(font)
+            .foregroundStyle(color)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .background {
+                GeometryReader { g in
+                    Color.clear
+                        .onAppear { textWidth = g.size.width }
+                        .onChange(of: g.size.width) { textWidth = $0 }
+                }
+            }
+    }
+
+    private func start(container: CGFloat) {
+        withTransaction(Transaction(animation: nil)) { offset = 0 }
+        guard textWidth > container + 1 else { return }
+        let cycle = textWidth + 24
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            withAnimation(.linear(duration: Double(cycle / 32))
+                .repeatForever(autoreverses: false)) {
+                offset = -cycle
+            }
+        }
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            HStack(spacing: 24) {
+                label
+                if textWidth > geo.size.width + 1 { label }
+            }
+            .offset(x: offset)
+            .frame(width: geo.size.width, height: height,
+                   alignment: .leading)
+            .clipped()
+            .onAppear { start(container: geo.size.width) }
+            .onChange(of: textWidth) { _ in
+                start(container: geo.size.width)
+            }
+            .onChange(of: geo.size.width) {
+                start(container: $0)
+            }
+        }
+        .frame(height: height)
+    }
+}
+
 struct MiniPlayer: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
@@ -945,21 +1003,21 @@ struct MiniPlayer: View {
                         }
                     }
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(song.title).font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(G.ink).lineLimit(1)
-                        .minimumScaleFactor(0.45)
-                        .allowsTightening(true)
-                    Text(song.artist).font(.system(size: 13))
-                        .foregroundStyle(G.inkSoft).lineLimit(1)
-                        .minimumScaleFactor(0.5)
-                        .allowsTightening(true)
+                    MiniMarqueeText(
+                        text: song.title,
+                        font: .system(size: 15, weight: .medium),
+                        color: G.ink, height: 18)
+                    MiniMarqueeText(
+                        text: song.artist,
+                        font: .system(size: 13),
+                        color: G.inkSoft, height: 16)
                 }
+                // 文字区一直显示到播放按钮左边一点，不留空
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .id(song.key)
                 .offset(x: infoDragX)
                 .opacity(Double(1 - min(abs(infoDragX) / 220, 0.45)))
                 .transition(infoTransition)
-                Spacer()
                 Button { player.toggle() } label: {
                     PlayPauseIcon(isPlaying: player.isPlaying, size: 20)
                         .foregroundStyle(G.ink)
