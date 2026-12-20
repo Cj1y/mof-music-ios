@@ -6289,6 +6289,10 @@ final class VoiceInput: ObservableObject {
     /// 按住上滑进入取消区：松手不执行，滑回来恢复
     @Published var cancelArmed = false
     @Published var levels: [CGFloat] = Array(repeating: 0.08, count: 28)
+    /// 松手后的反馈字（如「开始播放」）：非空时岛停留不关，
+    /// 歌加载出声了才清掉关岛
+    @Published var feedback = ""
+    private var feedbackTask: Task<Void, Never>?
 
     private let engine = AVAudioEngine()
     private var recognizer: SFSpeechRecognizer?
@@ -6337,7 +6341,10 @@ final class VoiceInput: ObservableObject {
     func start() {
         if active { return }
         refreshVocabulary()
+        feedbackTask?.cancel()
+        feedbackTask = nil
         active = true
+        feedback = ""
         stopping = false
         cancelArmed = false
         text = ""
@@ -6441,6 +6448,9 @@ final class VoiceInput: ObservableObject {
         if !active { return }
         stopping = true
         teardown()
+        feedbackTask?.cancel()
+        feedbackTask = nil
+        feedback = ""
         active = false
         cancelArmed = false
         text = ""
@@ -6454,17 +6464,66 @@ final class VoiceInput: ObservableObject {
         stopping = true
         let heard = text.trimmingCharacters(in: .whitespacesAndNewlines)
         teardown()
-        active = false
         cancelArmed = false
-        text = ""
         if heard.isEmpty || heard.hasPrefix("没有") || heard.hasSuffix("不可用")
             || heard.hasSuffix("打不开") {
+            feedback = ""
+            active = false
+            text = ""
             if wasPlaying && !AppState.shared.player.isPlaying {
                 AppState.shared.player.toggle()
             }
             return
         }
+        // 反馈停留：松手岛不马上关，居中显示反馈字
+        // （如「开始播放」），波纹落平；歌加载出声后关岛。
+        // 先设反馈再关听写，岛不会闪一下
+        let player = AppState.shared.player
+        let startKey = player.current?.key
+        let startTime = player.currentTime
+        feedback = Self.feedbackText(heard)
+        text = feedback
+        levels = Array(repeating: 0.08, count: 28)
+        active = false
         VoiceCommand.run(heard, wasPlaying: wasPlaying)
+        feedbackTask?.cancel()
+        feedbackTask = Task { @MainActor [weak self] in
+            // 先停留 0.9 秒看清反馈，再等加载
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            var sawReset = startTime <= 0.3
+            // 最多等 6 秒：搜不到/加载太久也不把岛挂死
+            for _ in 0..<51 {
+                guard let self = self, !Task.isCancelled else { return }
+                let player = AppState.shared.player
+                if self.feedback == "已暂停" { break }
+                if player.currentTime < 0.3
+                    || player.currentTime < startTime - 0.5 {
+                    sawReset = true
+                }
+                let loaded = player.isPlaying
+                    && player.currentTime > 0.3
+                    && (player.current?.key != startKey || sawReset)
+                if loaded { break }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            guard let self = self, !Task.isCancelled else { return }
+            self.feedback = ""
+            self.text = ""
+        }
+    }
+
+    /// 松手后岛上显示的反馈字
+    private static func feedbackText(_ heard: String) -> String {
+        if heard.contains("暂停") || heard == "停"
+            || heard.contains("停止") {
+            return "已暂停"
+        }
+        if heard.contains("下一") || heard.contains("切歌")
+            || heard.contains("换一首") {
+            return "下一首"
+        }
+        if heard.contains("上一") { return "上一首" }
+        return "开始播放"
     }
 
     private func teardown() {
@@ -7166,18 +7225,23 @@ struct VoiceOverlay: View {
             .allowsHitTesting(false)
         }
         }
-        .onChange(of: voice.active) { active in
-            if active {
-                closing = false
-                shown = true
-            } else if shown {
-                closing = true
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + 0.44) {
-                    if !voice.active {
-                        shown = false
-                        closing = false
-                    }
+        .onChange(of: voice.active) { _ in updateShown() }
+        .onChange(of: voice.feedback) { _ in updateShown() }
+    }
+
+    /// 听写中或反馈停留时岛都开着；反馈清掉
+    /// （歌加载出声了）才缩回关岛
+    private func updateShown() {
+        if voice.active || !voice.feedback.isEmpty {
+            closing = false
+            shown = true
+        } else if shown {
+            closing = true
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.44) {
+                if !voice.active && voice.feedback.isEmpty {
+                    shown = false
+                    closing = false
                 }
             }
         }
