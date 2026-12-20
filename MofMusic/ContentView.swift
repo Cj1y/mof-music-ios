@@ -891,7 +891,7 @@ struct MiniSwipeInstaller: UIViewRepresentable {
     }
 }
 
-/// 播放控件文字：字号固定不缩小，放不下就横向滚动展示
+/// 播放控件/播放页文字：字号固定不缩小，放不下就横向滚动展示
 private struct MiniMarqueeText: View {
     let text: String
     let font: Font
@@ -5742,17 +5742,17 @@ struct PlayerView: View {
                             spacing: CGFloat) -> some View {
         if let song = player.current {
             VStack(alignment: .leading, spacing: spacing) {
-                Text(song.title)
-                    .font(.system(size: size, weight: .bold))
-                    .foregroundStyle(.white).lineLimit(1)
-                    .minimumScaleFactor(0.5).allowsTightening(true)
-                    .frame(height: titleLine, alignment: .leading)
-                Text(song.artist)
-                    .font(.system(size: sub))
-                    .foregroundStyle(.white.opacity(0.72)).lineLimit(1)
-                    .minimumScaleFactor(0.6).allowsTightening(true)
-                    .frame(height: subLine, alignment: .leading)
+                // 播放页信息不缩小字：字号固定，放不下横向滚动
+                MiniMarqueeText(
+                    text: song.title,
+                    font: .system(size: size, weight: .bold),
+                    color: .white, height: titleLine)
+                MiniMarqueeText(
+                    text: song.artist,
+                    font: .system(size: sub),
+                    color: .white.opacity(0.72), height: subLine)
             }
+            .id(song.key)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
