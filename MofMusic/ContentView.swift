@@ -1364,6 +1364,7 @@ struct SongCardList: View {
     }
 }
 
+#if false
 /// 播放列表专用：切模式换顺序时不整单一次全画。
 /// 先只摆当前歌附近几十首，马上能上下滑；滑到离已摆
 /// 边缘还十几首时就提前往那个方向补一大段，滚动跟得上；
@@ -1512,6 +1513,8 @@ struct QueueWindowList: View {
         }
     }
 }
+
+#endif
 
 struct SectionHead: View {
     let title: String
@@ -4969,22 +4972,15 @@ struct PlayerView: View {
                     // 点歌按打乱顺序对应的原下标跳。切模式不整单
                     // 一次全画：先摆当前歌附近，滚动提前补，
                     // 后台静默依次补完（见 QueueWindowList）。
-                    QueueWindowList(
-                        songs: player.queue,
-                        order: player.queueOrder,
-                        currentPos: player.queueOrder
-                            .firstIndex(of: player.index) ?? 0,
-                        version: player.queueOrderVersion,
-                        onTapIndex: { i in
-                            let order = player.queueOrder
-                            if order.indices.contains(i) {
-                                player.jump(to: order[i])
-                            }
-                            showQueue = false
-                        },
-                        onOrderReset: {
-                            scrollQueueToCurrent(proxy)
-                        })
+                    SongCardList(songs: player.displayQueue,
+                                 showPlayer: .constant(false),
+                                 onTapIndex: { i in
+                                     let order = player.queueOrder
+                                     if order.indices.contains(i) {
+                                         player.jump(to: order[i])
+                                     }
+                                     showQueue = false
+                                 })
                         .padding(.horizontal, 16).padding(.top, 12)
                         .padding(.bottom, 84)
                 }
