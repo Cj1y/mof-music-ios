@@ -368,12 +368,11 @@ artist: song.artist)
 let found: [String: String] = ["netease": await neTask,
 "qq": await qqTask,
 "apple": await appleTask]
-let order = song.source == "qq"
-? ["qq", "netease", "apple"]: ["netease", "qq", "apple"]
-let url = order.compactMap { found[$0]}.first {!$0.isEmpty}?? ""
+let order = song.source == "qq" ? ["qq", "netease", "apple"] : ["netease", "qq", "apple"]
+let url = order.compactMap { found[$0] }.first { !$0.isEmpty } ?? ""
 dynLock.lock()
 dynCoverCache[key] = (url, Date().addingTimeInterval(
-url.isEmpty? 6 * 3600: 20 * 60))
+url.isEmpty ? 6 * 3600 : 20 * 60))
 dynLock.unlock()
 return url
 }
@@ -388,7 +387,7 @@ cleanTitle(c.title) == cleanTitle(song.title),
 cleanTitle(song.title).count > 2,
 versionMatches(c.title, song.title)
 else { return false}
-return!Set(artistTokens(c.artist))
+return !Set(artistTokens(c.artist))
 .intersection(Set(artistTokens(song.artist))).isEmpty
 }
 
@@ -445,10 +444,9 @@ let inner = d["data"] as? [String: Any],
 let v = inner["videoPlayUrl"] as? String,
 let host = URL(string: v)?.host?.lowercased(),
 host.hasSuffix(".music.126.net"),
-webURL(v)!= nil
+webURL(v) != nil
 else { return (code, "")}
-return (code, v.hasPrefix("http://")
-? "https://" + v.dropFirst(7): v)
+return (code, v.hasPrefix("http://") ? "https://" + v.dropFirst(7) : v)
 }
 
 /// 网易云游客身份：/api/register/anonimous 发 MUSIC_A，
@@ -527,7 +525,7 @@ guard let cookie = cookies.first(
 where: { $0.name == "MUSIC_A" &&!$0.value.isEmpty})
 else { return nil}
 return (cookie.value,
-cookie.expiresDate?? Date().addingTimeInterval(150 * 86_400))
+cookie.expiresDate ?? Date().addingTimeInterval(150 * 86_400))
 }
 
 // MARK: QQ 音乐动态封面（专辑级）
@@ -551,7 +549,7 @@ private static func qqAlbumMid(fromCover cover: String) -> String {
 guard let r = cover.range(of: "M000") else { return ""}
 let tail = cover[r.upperBound...]
 let mid = tail.prefix { $0.isLetter || $0.isNumber}
-return mid.count >= 10? String(mid): ""
+return mid.count >= 10 ? String(mid) : ""
 }
 
 private static func qqAlbumMid(songMid: String) async -> String {
@@ -562,7 +560,7 @@ let d = await externalJSON(
 + "&platform=yqq.json&needNewCode=0",
 referer: "https://y.qq.com/", timeout: 6)
 let first = (d?["data"] as? [[String: Any]])?.first
-return (first?["album"] as? [String: Any])?["mid"] as? String?? ""
+return (first?["album"] as? [String: Any])?["mid"] as? String ?? ""
 }
 
 private static func qqMusicu(body: [String: Any]) async -> [String: Any]? {
@@ -599,15 +597,14 @@ let d = await qqMusicu(body: [
 let byVid = (d?["req"] as? [String: Any])?["data"]
 as? [String: Any]
 let files = (byVid?[vid] as? [String: Any])?["mp4"]
-as? [[String: Any]]?? []
+as? [[String: Any]] ?? []
 var byType: [Int: String] = [:]
 for f in files {
 guard let type = (f["filetype"] as? NSNumber)?.intValue,
 let raw = (f["freeflow_url"] as? [String])?.first,
 webURL(raw)!= nil
 else { continue}
-byType[type] = raw.hasPrefix("http://")
-? "https://" + raw.dropFirst(7): raw
+byType[type] = raw.hasPrefix("http://") ? "https://" + raw.dropFirst(7) : raw
 }
 for type in [30, 20, 40, 10, 60] {
 if let url = byType[type] { return url}
@@ -645,7 +642,7 @@ if parts.count == 3 {
 var b64 = String(parts[1])
 .replacingOccurrences(of: "-", with: "+")
 .replacingOccurrences(of: "_", with: "/")
-while b64.count % 4!= 0 { b64 += "="}
+while b64.count % 4 != 0 { b64 += "="}
 if let data = Data(base64Encoded: b64),
 let payload = (try? JSONSerialization.jsonObject(with: data))
 as? [String: Any],
@@ -686,7 +683,7 @@ as? [String: Any]
 /// 对名：去空格标点、去括号里的版本字，大小写不分
 private static func dynNorm(_ s: String) -> String {
 var t = s.lowercased()
-for pair in [("（", "）"), ("(", ")"), (""), ("[", "]")] {
+for pair in [("（", "）"), ("(", ")"), ("[", "]")] {
 while let a = t.range(of: pair.0),
 let b = t.range(of: pair.1,
 range: a.upperBound..<t.endIndex) {
@@ -701,7 +698,7 @@ artist: String) async -> String {
 guard let token = await appleWebToken() else { return ""}
 let wantTitle = dynNorm(title)
 let wantArtist = dynNorm(artist)
-guard!wantTitle.isEmpty,!wantArtist.isEmpty else { return ""}
+guard !wantTitle.isEmpty, !wantArtist.isEmpty else { return ""}
 for region in ["cn", "us", "hk", "tw"] {
 let term = enc(artist + " " + title)
 guard let d = await appleGet(
@@ -713,9 +710,9 @@ let songs = ((d["results"] as? [String: Any])?["songs"]
 as? [String: Any])?["data"] as? [[String: Any]]
 else { continue}
 for s in songs {
-let attrs = s["attributes"] as? [String: Any]?? [:]
-let name = dynNorm(attrs["name"] as? String?? "")
-let singer = dynNorm(attrs["artistName"] as? String?? "")
+let attrs = s["attributes"] as? [String: Any] ?? [:]
+let name = dynNorm(attrs["name"] as? String ?? "")
+let singer = dynNorm(attrs["artistName"] as? String ?? "")
 guard name == wantTitle,
 singer.contains(wantArtist)
 || wantArtist.contains(singer),
@@ -736,7 +733,7 @@ else { continue}
 // 方形优先，没有用竖版；这张专辑没有就看下一首对上的
 for shape in ["motionDetailSquare", "motionDetailTall"] {
 if let video = (editorial[shape] as? [String: Any])?["video"]
-as? String, webURL(video)!= nil {
+as? String, webURL(video) != nil {
 return video
 }
 }
