@@ -5770,7 +5770,7 @@ enum QishuiAudioDecrypt {
             } else if size == 0 {
                 size = UInt64(remaining)
             }
-            guard size >= header, size <= remaining else { return nil }
+            guard size >= UInt64(header), size <= UInt64(remaining) else { return nil }
             let end = cursor + Int(size)
             let type = String(
                 decoding: bytes[cursor + 4..<cursor + 8], as: UTF8.self)
