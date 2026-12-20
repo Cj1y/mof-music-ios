@@ -7328,6 +7328,11 @@ private struct VoiceWordView: View {
         if back == 2 { return 0.62 }
         return 0.45
     }
+    /// 每个词四周留的空：入场模糊 14、放大 1.14、影子
+    /// 都要地方散开。词框贴着字时，模糊会被框边切成
+    /// 直边，看着割裂。排版时 VoiceFlowLayout 把这圈
+    /// 空扣掉，字的位置和间距一点不变。
+    static let bleed: CGFloat = 20
     var body: some View {
         // 只一层实心白字，不加错位影、不闪烁；
         // 层级只靠大小和浓淡分
@@ -7335,6 +7340,7 @@ private struct VoiceWordView: View {
             .foregroundColor(.white)
         .font(.system(size: fontSize, weight: .heavy))
         .tracking(-fontSize * 0.015)
+        .padding(Self.bleed)
         // 识别反馈：居中缩放，新词出来放大最亮，
         // 旧词逐层退小变淡；弹簧走，岛开着时
         // 波纹驱动把刷新率抬到 120 帧，字跟着 120 帧动
@@ -7354,8 +7360,17 @@ private struct VoiceWordView: View {
 }
 
 /// 词流式排版：每行居中一行行排，排不下折行，行距照小样 1.22 倍行高。
+/// 每个词自带一圈空（VoiceWordView.bleed）给模糊散开，
+/// 排版按扣掉这圈空后的真字尺寸算，摆的时候再往左上
+/// 挪回这圈空：字的位置不变，模糊左边下边都不被切。
 private struct VoiceFlowLayout: Layout {
     var lineSpacing: CGFloat
+    private func textSize(_ sub: LayoutSubview) -> CGSize {
+        let size = sub.sizeThatFits(.unspecified)
+        let bleed = VoiceWordView.bleed * 2
+        return CGSize(width: max(0, size.width - bleed),
+                      height: max(0, size.height - bleed))
+    }
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews,
                       cache: inout ()) -> CGSize {
         let maxW = proposal.width ?? 0
@@ -7363,7 +7378,7 @@ private struct VoiceFlowLayout: Layout {
         var y: CGFloat = 0
         var rowH: CGFloat = 0
         for sub in subviews {
-            let size = sub.sizeThatFits(.unspecified)
+            let size = textSize(sub)
             if x > 0, x + size.width > maxW {
                 x = 0
                 y += rowH + lineSpacing
@@ -7378,15 +7393,16 @@ private struct VoiceFlowLayout: Layout {
                        subviews: Subviews, cache: inout ()) {
         // 先分行量出每行多宽，再整行居中摆：
         // 识别字在波形上方居中，不再靠左
-        var rows: [[(LayoutSubview, CGSize)]] = [[]]
+        var rows: [[(LayoutSubview, CGSize, CGSize)]] = [[]]
         var rowW: CGFloat = 0
         for sub in subviews {
-            let size = sub.sizeThatFits(.unspecified)
+            let full = sub.sizeThatFits(.unspecified)
+            let size = textSize(sub)
             if rowW > 0, rowW + size.width > bounds.width {
                 rows.append([])
                 rowW = 0
             }
-            rows[rows.count - 1].append((sub, size))
+            rows[rows.count - 1].append((sub, size, full))
             rowW += size.width
         }
         var y = bounds.minY
@@ -7394,9 +7410,11 @@ private struct VoiceFlowLayout: Layout {
             let width = row.reduce(CGFloat(0)) { $0 + $1.1.width }
             let rowH = row.map { $0.1.height }.max() ?? 0
             var x = bounds.minX + max(0, (bounds.width - width) / 2)
-            for (sub, size) in row {
-                sub.place(at: CGPoint(x: x, y: y),
-                          proposal: ProposedViewSize(size))
+            for (sub, size, full) in row {
+                sub.place(at: CGPoint(
+                    x: x - VoiceWordView.bleed,
+                    y: y - VoiceWordView.bleed),
+                          proposal: ProposedViewSize(full))
                 x += size.width
             }
             y += rowH + lineSpacing
@@ -7509,10 +7527,11 @@ private struct VoiceIslandView: View {
                                   index: index, total: tokens.count)
                 }
             }
-            // 识别字在波形上方居中，默认靠下贴近波纹
+            // 识别字在波形上方居中，默认靠下贴近波纹。
+            // 不加 clipped：加了左边下边会被框切出直边，
+            // 模糊和放大要能自然散出框外
             .frame(maxWidth: .infinity)
             .frame(height: 74, alignment: .bottom)
-            .clipped()
             Spacer(minLength: 0)
             ZStack {
                 // 白波纹在底部正中间，随声音动，120 帧走
