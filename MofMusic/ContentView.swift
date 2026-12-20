@@ -1356,6 +1356,138 @@ struct SongCardList: View {
     }
 }
 
+/// 播放列表行封面专用小图：52pt 的行只解 156px（3 倍屏）。
+/// 以前行里走通用 CoverImage，按至少 600px 解码、还要整张
+/// 转一遍 JPEG 再解小图，快速滑动时一屏十几行一起解，
+/// 120 帧每帧只有 8 毫秒，主线程和解码队列都被拖住。
+/// 这里：内存小图缓存命中直接摆；磁盘有就只解 156px；
+/// 没有才下（地址仍拿 600 图存盘，播放页大图照样够清），
+/// 解码全在后台，不观察任何全局状态，行重画不牵连封面。
+private struct QueueCoverImage: View {
+    let url: String
+    @State private var image: UIImage?
+    @State private var loadedURL: String = ""
+
+    private static let thumbs: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 600
+        c.totalCostLimit = 24 * 1024 * 1024
+        return c
+    }()
+
+    private var key: String { CoverMemory.normalize(url) }
+
+    var body: some View {
+        Group {
+            if let shown = (loadedURL == url ? image : nil)
+                ?? Self.thumbs.object(forKey: key as NSString) {
+                Image(uiImage: shown).resizable().scaledToFill()
+            } else {
+                ZStack {
+                    G.cardSoft
+                    Image(systemName: "music.note")
+                        .foregroundStyle(G.inkFaint)
+                }
+            }
+        }
+        .transaction { $0.animation = nil }
+        .frame(width: 52, height: 52)
+        .clipShape(RoundedRectangle(cornerRadius: 52 * 0.16,
+                                    style: .continuous))
+        .task(id: key) { await load() }
+    }
+
+    private func load() async {
+        let wantURL = url
+        let memKey = key
+        guard !wantURL.isEmpty else {
+            image = nil; loadedURL = wantURL; return
+        }
+        if let hit = Self.thumbs.object(forKey: memKey as NSString) {
+            image = hit; loadedURL = wantURL; return
+        }
+        let diskKey = "cover:" + memKey
+        let img = await CoverMemory.task(for: memKey + "|q156") {
+            await Task.detached(priority: .userInitiated) { () -> UIImage? in
+                // 本地有就只解行要的 156px，不解 600 大图
+                if let data = DiskCache.cover.data(for: diskKey),
+                   let thumb = downsampledImage(data: data, maxPixel: 156) {
+                    Self.thumbs.setObject(thumb, forKey: memKey as NSString,
+                                         cost: 156 * 156 * 4)
+                    return thumb
+                }
+                guard let u = API.webURL(
+                    CoverMemory.largeURL(wantURL, pixels: 600))
+                else { return nil }
+                var req = URLRequest(url: u)
+                req.setValue(API.ua, forHTTPHeaderField: "User-Agent")
+                guard let (raw, resp) = try? await URLSession.shared.data(for: req),
+                      (resp as? HTTPURLResponse)?.statusCode == 200,
+                      let thumb = downsampledImage(data: raw, maxPixel: 156)
+                else { return nil }
+                // 原图不大就整份存盘，播放页放大照样清；
+                // 太大的不存，免得封面缓存被原图撑爆，
+                // 播放页打开时走它自己的路下大图存。
+                if raw.count <= 600_000 {
+                    DiskCache.cover.store(data: raw, for: diskKey)
+                }
+                Self.thumbs.setObject(thumb, forKey: memKey as NSString,
+                                     cost: 156 * 156 * 4)
+                return thumb
+            }.value
+        }.value
+        guard !Task.isCancelled, wantURL == url, let img else { return }
+        image = img
+        loadedURL = wantURL
+    }
+}
+
+/// 播放列表专用行：只吃摆好的值，不观察 Player/AppState。
+/// 以前用通用 SongRow，每行都观察两个全局状态，播放状态、
+/// 歌词、提示一变，屏幕上十几行全重画；每行渲染还要查一遍
+/// 磁盘（下载图标，最多 7 次文件存在检查）——滑动时新行
+/// 不停进屏，这些全压在每一帧里。现在行是 Equatable，
+/// 内容没变 SwiftUI 直接跳过，下载标记由列表后台一次算好。
+private struct QueueSongRow: View, Equatable {
+    let song: Song
+    let now: Bool
+    let coverOn: Bool
+    let downloaded: Bool
+
+    var body: some View {
+        HStack(spacing: 12) {
+            if coverOn {
+                QueueCoverImage(url: song.cover)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(song.title)
+                    .font(.system(size: 15,
+                                  weight: now ? .semibold : .medium))
+                    .foregroundStyle(now ? G.blue : G.ink).lineLimit(1)
+                    .minimumScaleFactor(0.6).allowsTightening(true)
+                Text(song.artist).font(.system(size: 13))
+                    .foregroundStyle(G.inkSoft).lineLimit(1)
+                    .minimumScaleFactor(0.65).allowsTightening(true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if downloaded {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.caption).foregroundStyle(G.inkFaint)
+            }
+            Text(song.durationText).font(.system(size: 13))
+                .foregroundStyle(G.inkFaint)
+        }
+        .padding(.vertical, 8)
+        .padding(.horizontal, 12)
+        .contentShape(Rectangle())
+    }
+}
+
+/// 播放列表滚动时钟盒子：只记时间，不触发重画。
+private final class QueueScrollClock {
+    var lastRowAppearAt = Date.distantPast
+}
+
 /// 播放列表专用：切模式换顺序时不整单一次全画。
 /// 先只摆当前歌附近几十首，马上能上下滑；滑到离已摆
 /// 边缘还十几首时就提前往那个方向补一大段，滚动跟得上；
@@ -1363,6 +1495,12 @@ struct SongCardList: View {
 /// 没摆到的地方用等高空位顶着（每首固定 68 + 分隔线 1），
 /// 总高度从一开始就是整单高度，补行时空位同步缩掉，
 /// 列表不跳、滚动位置不漂，定位当前歌一次就准。
+///
+/// 120 帧滑动：行是 Equatable 轻行（见 QueueSongRow），
+/// 封面只解 156px 小图，下载标记后台一次算好不在渲染里
+/// 查磁盘，预备地址等行停稳 0.4 秒才备（快速划过的行
+/// 不起网络任务抢帧），静默补行只在没滚动时补、补得
+/// 少而大段，打开列表期间挂 120 帧驱动不让系统降帧。
 struct QueueWindowList: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
@@ -1380,15 +1518,22 @@ struct QueueWindowList: View {
     /// 先摆当前歌上下各多少首
     private static let nearRadius = 28
     /// 滑到离边缘剩多少首就提前补
-    private static let scrollLead = 16
-    /// 滚动时一次往那个方向补多少首
-    private static let scrollChunk = 64
-    /// 静默补：每隔多久往两边各补多少首
-    private static let silentChunk = 20
+    private static let scrollLead = 24
+    /// 滚动时一次往那个方向补多少首：补大段、次数少，
+    /// 每次补行都要重排一次列表，次数越少掉帧越少
+    private static let scrollChunk = 96
+    /// 静默补：没滚动时每隔多久往两边各补多少首
+    private static let silentChunk = 48
 
     @State private var low: Int
     @State private var high: Int
     @State private var seenVersion: Int
+    /// 已下载到本地的歌 key：后台一次算好，行渲染只查集合
+    @State private var downloadedKeys: Set<String> = []
+    /// 最近一次有行进屏的时间（滚动中）：静默补行避开滚动。
+    /// 放引用盒子里不放 @State，不然每行进屏改一次时间
+    /// 就触发整列重画，滑动更卡。
+    @State private var scrollClock = QueueScrollClock()
 
     init(songs: [Song], order: [Int], currentPos: Int, version: Int,
          onTapIndex: @escaping (Int) -> Void,
@@ -1421,13 +1566,28 @@ struct QueueWindowList: View {
             }
             ForEach(low..<high, id: \.self) { i in
                 if let song = songAt(i) {
-                    SongRow(song: song)
+                    QueueSongRow(song: song,
+                                 now: i == currentPos,
+                                 coverOn: state.songCoverOn,
+                                 downloaded: downloadedKeys
+                                     .contains(song.key))
+                        .equatable()
                         .frame(height: 68)
                         .id(i)
                         .onTapGesture { onTapIndex(i) }
                         .onAppear {
-                            API.warmVisible(song)
+                            scrollClock.lastRowAppearAt = Date()
                             expandForScroll(visible: i)
+                        }
+                        // 预备地址等行停稳再备：快速划过的行
+                        // 任务被取消，不起一堆网络任务抢帧；
+                        // 慢慢滑、停下来看的行照样提前备好
+                        .task(id: song.key) {
+                            try? await Task.sleep(
+                                nanoseconds: 400_000_000)
+                            if !Task.isCancelled {
+                                API.warmVisible(song)
+                            }
                         }
                         .contextMenu {
                             Button(state.isFavorite(song)
@@ -1456,30 +1616,56 @@ struct QueueWindowList: View {
             }
         }
         .padding(.vertical, 6).padding(.horizontal, 4)
-        .background(G.card)
+        // 卡片底直接画圆角形，不再对整列几万 pt 高的列表
+        // 做 clipShape 裁剪层，滚动合成少一层大裁剪
+        .background(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(G.card))
         .overlay {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .strokeBorder(G.line, lineWidth: 1)
         }
-        .clipShape(RoundedRectangle(cornerRadius: 20,
-                                    style: .continuous))
         .onAppear {
+            // 打开列表期间挂 120 帧驱动：系统不把刷新率
+            // 降回 60，滑动按 120 帧走；关掉就撤，不常驻
+            MorphFrameRateDriver.shared.run(seconds: 600)
             // 关掉期间换了顺序/当前歌跑出已摆范围，打开先摆附近
             if seenVersion != version
                 || !(low <= currentPos && currentPos < high) {
                 resetWindow()
             }
         }
+        .onDisappear {
+            MorphFrameRateDriver.shared.stop()
+        }
         .onChange(of: version) { _ in
             resetWindow()
             DispatchQueue.main.async { onOrderReset() }
         }
-        // 静默依次补完整个列表：一小段一小段，不抢滚动
+        // 下载标记后台一次算好：换顺序/切歌后重算，
+        // 结果没变就不赋值、不触发整列重画
+        .task(id: "\(version)-\(currentPos)") {
+            let keys = songs.map(\.key)
+            let found = await Task.detached(priority: .utility) {
+                Set(keys.filter {
+                    DiskCache.song.peekURL(for: $0) != nil
+                })
+            }.value
+            if !Task.isCancelled, found != downloadedKeys {
+                downloadedKeys = found
+            }
+        }
+        // 静默依次补完整个列表：只在没滚动时补（行进屏
+        // 停了 0.6 秒以上），滚动中不重排列表抢帧；
+        // 一次补大段、间隔拉长，补完次数少
         .task(id: version) {
             while low > 0 || high < count {
                 try? await Task.sleep(
-                    nanoseconds: 100_000_000)
+                    nanoseconds: 200_000_000)
                 if Task.isCancelled { return }
+                if Date().timeIntervalSince(scrollClock.lastRowAppearAt) < 0.6 {
+                    continue
+                }
                 low = max(0, low - Self.silentChunk)
                 high = min(count, high + Self.silentChunk)
             }
@@ -1493,7 +1679,7 @@ struct QueueWindowList: View {
         high = min(count, pos + Self.nearRadius + 1)
     }
 
-    /// 滚动提前补：看见的行离已摆边缘还剩十几首，
+    /// 滚动提前补：看见的行离已摆边缘还剩二十几首，
     /// 就往那个方向先补一大段，手指滑到之前行已摆好。
     private func expandForScroll(visible i: Int) {
         if i < low + Self.scrollLead, low > 0 {
