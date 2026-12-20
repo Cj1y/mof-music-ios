@@ -2245,12 +2245,13 @@ final class Player: ObservableObject {
 
     init() {
         setupRemoteCommands()
-        setupHeadphoneRoute()
+        // setupHeadphoneRoute()
     }
 
     /// 摘下耳机自动暂停，戴上恢复播放。
     /// 只认耳机类输出（有线/蓝牙/AirPlay 耳机等）断开和接上，
     /// 扬声器、车载等普通路由变化不乱暂停。
+#if false
     private func setupHeadphoneRoute() {
         NotificationCenter.default.addObserver(
             forName: AVAudioSession.routeChangeNotification,
@@ -2321,6 +2322,8 @@ final class Player: ObservableObject {
         interaction.groupIdentifier = "mofmusic.play"
         interaction.donate { _ in }
     }
+
+#endif
 
     func play(songs: [Song], startAt: Int) {
         guard !songs.isEmpty else { return }
