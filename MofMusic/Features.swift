@@ -932,6 +932,8 @@ struct WaterfallView: View {
         var seen = Set<String>()
         let list = (0..<count).compactMap { i -> Song? in
             let song = songs[((start + i) % n + n) % n]
+            // 没选的源的封面不预备，格子自己按所选源匹配
+            guard MusicSource.isEnabled(song.source) else { return nil }
             return seen.insert(song.cover).inserted ? song : nil
         }
         let maxPixel = min(max((cell - 8) * 3, 320), 900)
@@ -1022,7 +1024,9 @@ struct WaterfallView: View {
             // 每滑一行整列格子全换歌、全重载，黑格闪、图迟到。
             ForEach(firstRow..<(firstRow + rows), id: \.self) { row in
                 let idx = songIndex(col: col, row: row)
-                WaterfallCell(cover: songs[idx].cover, cell: cell, idx: idx) {
+                WaterfallCell(song: songs[idx], cell: cell, idx: idx,
+                              sourceSignature: state.selectedSources
+                                  .joined(separator: ",")) {
                     // 点封面立刻播放，队列换成墙上这份，停在封面页
                     player.play(songs: songs, startAt: idx)
                     showPlayer = true
@@ -1045,20 +1049,23 @@ struct WaterfallView: View {
 /// 瀑布一格。等值判断只看封面/尺寸/序号：滑动时墙每帧重排位置，
 /// 格子内容没变就不重画，120 帧只动位置、不重建几十个格子。
 private struct WaterfallCell: View, Equatable {
-    let cover: String
+    let song: Song
     let cell: CGFloat
     let idx: Int
+    let sourceSignature: String
     let onTap: () -> Void
     static func == (a: WaterfallCell, b: WaterfallCell) -> Bool {
-        a.cover == b.cover && a.cell == b.cell && a.idx == b.idx
+        a.song.key == b.song.key && a.song.cover == b.song.cover
+            && a.cell == b.cell && a.idx == b.idx
+            && a.sourceSignature == b.sourceSignature
     }
     var body: some View {
         ZStack {
             // 解码到显示尺寸×3 就够清，不拿 600 大图拖内存和帧率；
             // 已缓存直接摆，新图下好才换上，不闪空、不串图
-            CoverImage(url: cover, size: cell - 8,
-                       cornerRadius: (cell - 8) * 0.18, onDark: true,
-                       minPixel: (cell - 8) * 3)
+            SongCoverImage(song: song, size: cell - 8,
+                           cornerRadius: (cell - 8) * 0.18, onDark: true,
+                           minPixel: (cell - 8) * 3)
             // 封面内周围轻微白色遮罩：中心透明、边缘白 0.28
             RadialGradient(
                 stops: [.init(color: .clear, location: 0.58),
@@ -1480,9 +1487,9 @@ struct SpacePlayerView: View {
                                lyricHalfH: lyricHalfH)
         ZStack {
             ForEach(tiles, id: \.id) { tile in
-                CoverImage(url: tile.song.cover, size: 112,
-                           cornerRadius: 14, onDark: true,
-                           minPixel: 336)
+                SongCoverImage(song: tile.song, size: 112,
+                               cornerRadius: 14, onDark: true,
+                               minPixel: 336)
                     .shadow(color: .black.opacity(0.22),
                             radius: 17, y: 8)
                     // 真转身：按所在经度绕 Y 轴转，侧面收窄
@@ -2420,7 +2427,7 @@ extension AppState {
             return true
         }
         _ = probe
-        for source in ["netease", "kuwo", "qq"] {
+        for source in ["netease", "kuwo", "qq"] where MusicSource.isEnabled(source) {
             let q = artist.isEmpty ? title : "\(title) \(artist)"
             let hits = await API.search(q, source: source)
             if let hit = hits.first(where: ok) { return hit }

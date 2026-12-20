@@ -296,7 +296,60 @@ struct LyricLine: Identifiable, Hashable, Codable {
     var id: Int { seq }
 }
 
+// MARK: - 播放音源（设置里单选/多选，至少留一个）
+
+/// 网易云 / QQ音乐 / 酷我。默认三个都开（和以前一样）；
+/// 关掉的源不参与搜歌、语音、播放匹配、封面和歌词匹配。
+/// 歌单本身（同步来的歌单、本地歌单）不删歌，播的时候
+/// 按这里选的源重新匹配同一首。
+enum MusicSource {
+    static let all = ["netease", "qq", "kuwo"]
+    static let names = ["netease": "网易云", "qq": "QQ音乐",
+                        "kuwo": "酷我"]
+    private static let key = "selectedMusicSources"
+
+    static func enabled() -> [String] {
+        guard let saved = UserDefaults.standard.stringArray(forKey: key)
+        else { return all }
+        let clean = all.filter { saved.contains($0) }
+        return clean.isEmpty ? all : clean
+    }
+
+    static func isEnabled(_ source: String) -> Bool {
+        enabled().contains(source)
+    }
+
+    @discardableResult
+    static func setEnabled(_ source: String, _ on: Bool) -> [String] {
+        var next = enabled()
+        if on {
+            if !next.contains(source) { next.append(source) }
+        } else if next.count > 1 {
+            next.removeAll { $0 == source }
+        }
+        next = all.filter { next.contains($0) }
+        UserDefaults.standard.set(next, forKey: key)
+        return next
+    }
+}
+
 // MARK: - 接口（走真站已有接口，网页版不动）
+
+/// 同时最多几路搜封面，列表/瀑布一屏几十首不一起刷接口
+actor SourceMatchGate {
+    private let limit: Int
+    private var running = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    init(limit: Int) { self.limit = limit }
+    func acquire() async {
+        if running < limit { running += 1; return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+    func release() {
+        if waiters.isEmpty { running = max(0, running - 1) }
+        else { waiters.removeFirst().resume() }
+    }
+}
 
 enum API {
     static let base = "https://mmmmmof.us.ci"
@@ -338,6 +391,14 @@ enum API {
         return URL(string: t)
     }
 
+    static var enabledSources: [String] { MusicSource.enabled() }
+    static func sourceEnabled(_ source: String) -> Bool {
+        MusicSource.isEnabled(source)
+    }
+    static var sourceSignature: String {
+        enabledSources.joined(separator: ",")
+    }
+
 // MARK: 动态封面（各平台都找，能拿就抓，拿不到用静态封面）
 
 private static var dynCoverCache: [String: (url: String, until: Date)] = [:]
@@ -354,21 +415,33 @@ private static let dynLock = NSLock()
 /// 网易云地址约半小时过期、QQ 约 6 小时，所以拿到只缓存 20 分钟，
 /// 没拿到缓存 6 小时免得每首反复问。
 static func dynamicCover(song: Song) async -> String {
-let key = song.title + "|" + song.artist
+let enabled = enabledSources
+let key = enabled.joined(separator: ",") + "|" + song.title
+    + "|" + song.artist
 dynLock.lock()
 if let hit = dynCoverCache[key], hit.until > Date() {
 dynLock.unlock()
 return hit.url
 }
 dynLock.unlock()
-async let neTask = neteaseDynamicCover(song: song)
-async let qqTask = qqDynamicCover(song: song)
-async let appleTask = appleDynamicCover(title: song.title,
-artist: song.artist)
+// 只去设置里选了的播放音源找；三个都开时才带 Apple Music
+// （它不在播放音源选项里，单选/多选子集时不越界拿封面）
+async let neTask: String = enabled.contains("netease")
+    ? await neteaseDynamicCover(song: song) : ""
+async let qqTask: String = enabled.contains("qq")
+    ? await qqDynamicCover(song: song) : ""
+async let appleTask: String = enabled.count == MusicSource.all.count
+    ? await appleDynamicCover(title: song.title,
+                              artist: song.artist) : ""
 let found: [String: String] = ["netease": await neTask,
 "qq": await qqTask,
 "apple": await appleTask]
-let order = song.source == "qq" ? ["qq", "netease", "apple"] : ["netease", "qq", "apple"]
+var order = song.source == "qq"
+    ? ["qq", "netease", "apple"] : ["netease", "qq", "apple"]
+order = order.filter {
+    $0 == "apple" ? enabled.count == MusicSource.all.count
+                  : enabled.contains($0)
+}
 let url = order.compactMap { found[$0] }.first { !$0.isEmpty } ?? ""
 dynLock.lock()
 dynCoverCache[key] = (url, Date().addingTimeInterval(
@@ -396,6 +469,97 @@ if song.source == source { return song}
 let hits = await search(song.artist + " " + song.title,
 source: source, timeout: 6)
 return hits.first { dynSameSong($0, as: song)}
+}
+
+// MARK: 静态封面按播放音源匹配
+
+private static var matchedCoverCache: [String: String] = [:]
+private static var matchedCoverInflight: [String: Task<String, Never>] = [:]
+private static let matchedCoverLock = NSLock()
+private static let matchedCoverGate = SourceMatchGate(limit: 4)
+
+/// 这首歌在所选播放音源里的封面。原歌就是所选源的直接用；
+/// 不是就去所选源严格认同一首拿封面，认不到回空（不拿
+/// 没选的源的封面顶）。列表一屏很多行，同时只搜 4 首，
+/// 认过的记内存，滑回去不重搜。
+static func matchedCover(song: Song) async -> String {
+    if sourceEnabled(song.source), !song.cover.isEmpty {
+        return song.cover
+    }
+    let enabled = enabledSources
+    let key = enabled.joined(separator: ",") + "|" + song.key
+        + "|" + song.title + "|" + song.artist
+        + "|" + String(song.durationMs)
+    matchedCoverLock.lock()
+    if let hit = matchedCoverCache[key] {
+        matchedCoverLock.unlock()
+        return hit
+    }
+    if let task = matchedCoverInflight[key] {
+        matchedCoverLock.unlock()
+        return await task.value
+    }
+    let task = Task<String, Never> {
+        await matchedCoverGate.acquire()
+        let cover = await searchMatchedCover(song: song,
+                                             enabled: enabled)
+        await matchedCoverGate.release()
+        matchedCoverLock.lock()
+        matchedCoverCache[key] = cover
+        matchedCoverInflight[key] = nil
+        matchedCoverLock.unlock()
+        return cover
+    }
+    matchedCoverInflight[key] = task
+    matchedCoverLock.unlock()
+    return await task.value
+}
+
+private static func searchMatchedCover(song: Song,
+                                       enabled: [String]) async -> String {
+    let found: [String: String] = await withTaskGroup(
+        of: (String, String).self) { group in
+        for source in enabled {
+            group.addTask {
+                if song.source == source, !song.cover.isEmpty {
+                    return (source, song.cover)
+                }
+                let hits = await search(song.artist + " " + song.title,
+                                        source: source, timeout: 6)
+                let candidates = hits.filter {
+                    dynSameSong($0, as: song) && !$0.cover.isEmpty
+                }.sorted {
+                    let a = song.durationMs > 0 && $0.durationMs > 0
+                        ? abs(song.durationMs - $0.durationMs) : Int.max
+                    let b = song.durationMs > 0 && $1.durationMs > 0
+                        ? abs(song.durationMs - $1.durationMs) : Int.max
+                    return a < b
+                }
+                return (source, candidates.first?.cover ?? "")
+            }
+        }
+        var out: [String: String] = [:]
+        for await (source, cover) in group { out[source] = cover }
+        return out
+    }
+    // 封面优先网易云、QQ、酷我（enabled 本来就是这个顺序）
+    return enabled.compactMap { found[$0] }
+        .first { !$0.isEmpty } ?? ""
+}
+
+/// 播放音源变了：旧源备好的地址/动态封面不能再用，
+/// 全清掉，下一首按新选择重新匹配。下载好的歌不动。
+static func clearSourceCaches() {
+    dynLock.lock(); dynCoverCache = [:]; dynLock.unlock()
+    matchedCoverLock.lock()
+    matchedCoverCache = [:]
+    matchedCoverLock.unlock()
+    urlLock.lock()
+    urlCache = [:]
+    prepared = [:]
+    warmQueue = []
+    warmSeen = [:]
+    urlLock.unlock()
 }
 
 // MARK: 网易云动态封面（游客身份）
@@ -791,6 +955,8 @@ return ""
 
     static func search(_ q: String, source: String, offset: Int = 0,
                        timeout: TimeInterval = 12) async -> [Song] {
+        // 没选的播放音源一律不搜：搜索页、语音、兜底、导入都走这里
+        guard sourceEnabled(source) else { return [] }
         switch source {
         case "qq":
             return await qqSearch(q, offset: offset, timeout: timeout)
@@ -995,6 +1161,8 @@ return ""
     }
 
     static func searchArtists(_ q: String) async -> [ArtistInfo] {
+        // 艺人搜索是网易云的，没选网易云就不出艺人
+        guard sourceEnabled("netease") else { return [] }
         let d = await get("/api/search-artist?q=\(enc(q))")
         guard let list = d?["artists"] as? [[String: Any]] else { return [] }
         return list.compactMap { a in
@@ -1007,6 +1175,7 @@ return ""
     }
 
     static func searchHome(source: String) async -> (chartName: String, chart: [Song], recommend: [Song]) {
+        guard sourceEnabled(source) else { return ("排行", [], []) }
         let d = await get("/api/search-home?source=\(source)")
         var chart = parseSongs(d?["chart"], source: source)
         var recommend = parseSongs(d?["recommend"], source: source)
@@ -1019,8 +1188,13 @@ return ""
     }
 
     static func recommendSongs() async -> [Song] {
-        let d = await get("/api/recommend/songs")
-        return parseSongs(d?["songs"], source: "netease")
+        if sourceEnabled("netease") {
+            let d = await get("/api/recommend/songs")
+            return parseSongs(d?["songs"], source: "netease")
+        }
+        // 没选网易云：推荐也从所选源的搜索首页拿
+        guard let first = enabledSources.first else { return [] }
+        return await searchHome(source: first).recommend
     }
 
     /// 同步后按喜欢的风格推荐：我喜欢里常听的歌手，每天换一批，
@@ -1044,10 +1218,17 @@ return ""
         let buckets: [[Song]] = await withTaskGroup(of: (Int, [Song]).self) { group in
             for (i, artist) in rotated.enumerated() {
                 group.addTask {
-                    let hits = await search(artist, source: "netease").filter {
-                        $0.artist.lowercased().contains(artist.lowercased()) && !likedKeys.contains($0.key)
+                    var merged: [Song] = []
+                    var seen = Set<String>()
+                    for source in enabledSources {
+                        let hits = await search(artist, source: source).filter {
+                            $0.artist.lowercased().contains(artist.lowercased()) && !likedKeys.contains($0.key)
+                        }
+                        for hit in hits where seen.insert(hit.key).inserted {
+                            merged.append(hit)
+                        }
                     }
-                    return (i, Array(hits.prefix(15)))
+                    return (i, Array(merged.prefix(15)))
                 }
             }
             var slots = Array(repeating: [Song](), count: rotated.count)
@@ -1223,7 +1404,7 @@ return ""
     /// 找不到歌手就退回 QQ 搜索、只留整名对上的歌。
     static func qqArtist(name: String, alias: String,
                          names: Set<String>) async -> (songs: [Song], albums: [AlbumInfo]) {
-        if name.isEmpty { return ([], []) }
+        if name.isEmpty || !sourceEnabled("qq") { return ([], []) }
         var singerMid = ""
         for q in [name, alias] where !q.isEmpty && singerMid.isEmpty {
             let d = await externalJSON(
@@ -1376,13 +1557,22 @@ return ""
     static func artistDetail(id: Int64, name: String = "",
                              alias: String = "") async -> (name: String, cover: String, songs: [Song], albums: [AlbumInfo]) {
         let names = Set([name, alias].map { normalizeName($0) }.filter { !$0.isEmpty })
-        async let neTask = neteaseArtistDetail(id: id)
+        let enabled = enabledSources
+        async let neTask: (name: String, cover: String, songs: [Song], albums: [AlbumInfo]) =
+            enabled.contains("netease")
+                ? await neteaseArtistDetail(id: id)
+                : ("", "", [], [])
         async let qqTask = qqArtist(name: name, alias: alias, names: names)
         async let kwTask = kuwoArtistSongs(name: name, alias: alias, names: names)
         let ne = await neTask
         let qq = await qqTask
         let kw = await kwTask
-        let songs = mergeArtistSongs(base: ne.songs, extras: qq.songs + kw)
+        // 只摆所选源的歌：第一个有歌的源当底，其余所选源补独有
+        let buckets = [ne.songs, qq.songs, kw].filter { !$0.isEmpty }
+        let songs = buckets.first.map {
+            mergeArtistSongs(base: $0,
+                             extras: Array(buckets.dropFirst()).flatMap { $0 })
+        } ?? []
         let albums = mergeAlbums(base: ne.albums, extras: qq.albums)
         return (ne.name.isEmpty ? name : ne.name, ne.cover, songs, albums)
     }
@@ -1404,6 +1594,7 @@ return ""
     }
 
     static func albumSongs(id: Int64) async -> (name: String, cover: String, artist: String, publishTime: Double, songs: [Song]) {
+        guard sourceEnabled("netease") else { return ("", "", "", 0, []) }
         let d = await get("/api/album?id=\(id)")
         return (d?["name"] as? String ?? "", d?["cover"] as? String ?? "",
                 d?["artist"] as? String ?? "",
@@ -1414,6 +1605,11 @@ return ""
     /// 专辑详情按来源拿：QQ 专辑直连 QQ 拿整张，网易云照旧。
     /// 点歌队列整张换成该专辑，歌都是原平台的，播不了严格同歌兜底。
     static func albumSongs(album: AlbumInfo) async -> (name: String, cover: String, artist: String, publishTime: Double, songs: [Song]) {
+        // 专辑是没选的源的就不拿它的歌，免得点进去全是没选源
+        if let src = album.source, !sourceEnabled(src) {
+            return (album.name, "", album.artist ?? "",
+                    album.publishTime, [])
+        }
         if album.source == "qq", let mid = album.remoteId, !mid.isEmpty {
             let d = await externalJSON(
                 "https://c.y.qq.com/v8/fcg-bin/fcg_v8_album_info_cp.fcg?albummid=\(mid)&format=json",
@@ -1527,7 +1723,8 @@ return ""
     /// 《搁浅》原曲 240 秒没时长，酷我兜底路 DJ 版 151 秒
     /// 标题剥成「搁浅」、歌手写周杰伦，没时长可比就被当正版。
     private static func withKnownDuration(_ song: Song) async -> Song {
-        if song.durationMs != 0 || song.source != "qq" { return song }
+        if song.durationMs != 0 || song.source != "qq"
+            || !sourceEnabled("qq") { return song }
         let detail = await get("/api/qq-detail?mid=\(enc(song.remoteId))",
                                timeout: 3.5)
         var result = song
@@ -1582,6 +1779,7 @@ return ""
     /// 酷我路：酷我歌拿自己的；别的源按严格同歌去酷我找，
     /// 三种写法（只歌名/无空格/有空格）并行搜，不串行等。
     private static func kuwoLane(song: Song) async -> URL? {
+        guard sourceEnabled("kuwo") else { return nil }
         if song.source == "kuwo" { return await playURL(song: song) }
         let title = cleanTitle(song.title)
         let artist = firstArtist(song)
@@ -1596,10 +1794,10 @@ return ""
     /// 谁先拿到用谁。镜像同编号原唱、128K，不认错歌。
     private static func otherLane(song: Song) async -> URL? {
         await withTaskGroup(of: URL?.self, returning: URL?.self) { group in
-            if song.source != "kuwo" {
+            if song.source != "kuwo", sourceEnabled(song.source) {
                 group.addTask { await playURL(song: song) }
             }
-            if song.source == "netease" {
+            if song.source == "netease", sourceEnabled("netease") {
                 group.addTask { await mirrorURL(song: song) }
             }
             group.addTask { await otherFallback(song: song) }
@@ -1614,14 +1812,18 @@ return ""
         let title = cleanTitle(song.title)
         let artist = firstArtist(song)
         var lanes: [(String, String)] = []
-        if song.source != "netease" { lanes.append(("\(title) \(artist)", "netease")) }
-        if song.source != "qq" { lanes.append(("\(title) \(artist)", "qq")) }
+        if song.source != "netease", sourceEnabled("netease") {
+            lanes.append(("\(title) \(artist)", "netease"))
+        }
+        if song.source != "qq", sourceEnabled("qq") {
+            lanes.append(("\(title) \(artist)", "qq"))
+        }
         guard !lanes.isEmpty else { return nil }
         let hits = await withTaskGroup(of: [Song].self, returning: [Song].self) { group in
             for (q, src) in lanes {
                 group.addTask {
                     await search(q, source: src, timeout: 4)
-                        .filter { sameSong($0, as: song) }
+                        .filter { sourceMatch($0, as: song) }
                 }
             }
             var all: [Song] = []
@@ -1654,7 +1856,7 @@ return ""
             for q in queries {
                 group.addTask {
                     await search(q, source: source, timeout: 4)
-                        .filter { sameSong($0, as: song) }
+                        .filter { sourceMatch($0, as: song) }
                 }
             }
             var all: [Song] = []
@@ -1785,11 +1987,17 @@ return ""
     /// 地址备好再备开头：建好播放项预加载 + 拉开头 256KB，
     /// 点下去挂上就能出声。
     private static func warmOne(_ song: Song) async {
-        var url = await playURL(song: song)
-        if url == nil, song.source != "kuwo" {
-            let known = await withKnownDuration(song)
-            url = await kuwoLane(song: known)
-            if let url { storePlayURL(url, key: song.key) }
+        var url: URL?
+        if enabledSources.count < MusicSource.all.count {
+            // 只选了部分源：预备也只按所选源匹配
+            url = await resolveURL(song: song)
+        } else {
+            url = await playURL(song: song)
+            if url == nil, song.source != "kuwo" {
+                let known = await withKnownDuration(song)
+                url = await kuwoLane(song: known)
+                if let url { storePlayURL(url, key: song.key) }
+            }
         }
         guard let url, !url.isFileURL else { return }
         prepareHead(song: song, url: url)
@@ -1838,6 +2046,17 @@ return ""
     static func normalizeName(_ t: String) -> String {
         t.lowercased().filter { !$0.isWhitespace && !"·・-—_.,，。'’\"“”".contains($0) }
     }
+    /// 播放匹配认同一首：三个源都开照旧严格（两边都要时长）；
+    /// 只选了部分源时，原歌可能没时长（QQ 搜索常没时长，
+    /// 又不能去没选的 QQ 补），歌名歌手版本都对上、
+    /// 歌名不短才认，短歌名没时长不认。
+    static func sourceMatch(_ c: Song, as song: Song) -> Bool {
+        if sameSong(c, as: song) { return true }
+        guard enabledSources.count < MusicSource.all.count
+        else { return false }
+        return dynSameSong(c, as: song)
+    }
+
     static func sameSong(_ c: Song, as song: Song) -> Bool {
         let title = cleanTitle(song.title)
         guard cleanTitle(c.title) == title else { return false }
@@ -1886,6 +2105,7 @@ return ""
     /// 拿播放地址。网易云走本站 /api/url（128K 小文件）；QQ 走 qq-detail；
     /// 酷我走 mobi 128kmp3。拿不到返回 nil，上层再严格同歌兜底。
     static func playURL(song: Song) async -> URL? {
+        guard sourceEnabled(song.source) else { return nil }
         if let hit = cachedPlayURL(key: song.key) { return hit }
         let url = await rawPlayURL(song: song)
         if let url { storePlayURL(url, key: song.key) }
@@ -1928,13 +2148,17 @@ return ""
     private static var lyricMemory: [String: [LyricLine]] = [:]
     private static let lyricLock = NSLock()
 
+    private static func lyricCacheKey(_ song: Song) -> String {
+        song.key + "|" + sourceSignature
+    }
+
     /// 同步读本地歌词（内存/磁盘），有就立刻摆，不等网络
     static func cachedLyrics(song: Song) -> [LyricLine]? {
         lyricLock.lock()
-        let mem = lyricMemory[song.key]
+        let mem = lyricMemory[lyricCacheKey(song)]
         lyricLock.unlock()
         if let mem { return mem }
-        guard let data = DiskCache.lyric.data(for: song.key),
+        guard let data = DiskCache.lyric.data(for: lyricCacheKey(song)),
               let cached = try? JSONDecoder().decode(CachedLyrics.self, from: data)
         else { return nil }
         // 空歌词只记 7 天（怕当时是接口抽风），有歌词一直用本地
@@ -1942,17 +2166,18 @@ return ""
            Date().timeIntervalSince1970 - cached.at > 7 * 86_400 {
             return nil
         }
-        lyricLock.lock(); lyricMemory[song.key] = cached.lines; lyricLock.unlock()
+        lyricLock.lock(); lyricMemory[lyricCacheKey(song)] = cached.lines; lyricLock.unlock()
         return cached.lines
     }
 
     private static func storeLyrics(_ lines: [LyricLine], song: Song) {
-        lyricLock.lock(); lyricMemory[song.key] = lines; lyricLock.unlock()
+        lyricLock.lock(); lyricMemory[lyricCacheKey(song)] = lines; lyricLock.unlock()
         let cached = CachedLyrics(at: Date().timeIntervalSince1970, lines: lines)
         if let data = try? JSONEncoder().encode(cached) {
-            // 旧的空记录要能被新歌词换掉：先删再存
-            DiskCache.lyric.remove(song.key)
-            DiskCache.lyric.store(data: data, for: song.key)
+            // 旧的空记录要能被新歌词换掉：先删再存。
+            // 按所选源分开记，换源不拿旧源歌词顶
+            DiskCache.lyric.remove(lyricCacheKey(song))
+            DiskCache.lyric.store(data: data, for: lyricCacheKey(song))
         }
     }
 
@@ -1965,32 +2190,44 @@ return ""
     }
 
     private static func fetchLyrics(song: Song) async -> ([LyricLine], Bool) {
-        if song.source == "netease" {
-            let (lines, responded) = await neteaseLyrics(id: song.remoteId)
-            return (lines ?? [], responded)
-        }
-        // QQ/酷我：先拿自己的逐行，再去网易云严格配同一首拿逐字+译文；
-        // 配不上就用逐行，不拿翻唱版顶。两路一起跑，音频不等歌词。
-        async let own: ([LyricLine], Bool) = {
-            if song.source == "qq" {
-                let d = await get("/api/qq-detail?mid=\(enc(song.remoteId))")
-                return (parseLRC(d?["lyric"] as? String ?? ""), d != nil)
+        // 歌词也只从所选播放音源拿：选了网易云优先逐字+译文，
+        // 没选网易云就只用 QQ 自己的逐行，酷我没有歌词接口
+        if sourceEnabled("netease") {
+            if song.source == "netease" {
+                let (lines, responded) = await neteaseLyrics(id: song.remoteId)
+                return (lines ?? [], responded)
             }
-            return ([], false)
-        }()
-        async let matched: ([LyricLine]?, Bool) = {
-            let title = cleanTitle(song.title)
-            let artist = song.artist.split(separator: "/").first
-                .map { String($0).trimmingCharacters(in: .whitespaces) } ?? song.artist
-            let hits = await search("\(title) \(artist)", source: "netease")
-            guard let hit = hits.first(where: { sameSong($0, as: song) })
-            else { return (nil, !hits.isEmpty) }
-            return await neteaseLyrics(id: hit.remoteId)
-        }()
-        let (m, mResponded) = await matched
-        if let m, !m.isEmpty { return (m, true) }
-        let (ownLines, ownResponded) = await own
-        return (ownLines, ownResponded || mResponded)
+            async let own: ([LyricLine], Bool) = {
+                if song.source == "qq", sourceEnabled("qq") {
+                    let d = await get("/api/qq-detail?mid=\(enc(song.remoteId))")
+                    return (parseLRC(d?["lyric"] as? String ?? ""), d != nil)
+                }
+                return ([], false)
+            }()
+            async let matched: ([LyricLine]?, Bool) = {
+                let title = cleanTitle(song.title)
+                let artist = firstArtist(song)
+                let hits = await search("\(title) \(artist)", source: "netease")
+                guard let hit = hits.first(where: { sourceMatch($0, as: song) })
+                else { return (nil, !hits.isEmpty) }
+                return await neteaseLyrics(id: hit.remoteId)
+            }()
+            let (m, mResponded) = await matched
+            if let m, !m.isEmpty { return (m, true) }
+            let (ownLines, ownResponded) = await own
+            return (ownLines, ownResponded || mResponded)
+        }
+        guard sourceEnabled("qq") else { return ([], true) }
+        var qqSong: Song? = song.source == "qq" ? song : nil
+        if qqSong == nil {
+            let hits = await search(firstArtist(song) + " " + cleanTitle(song.title),
+                                    source: "qq")
+            qqSong = hits.first { sourceMatch($0, as: song) }
+            if qqSong == nil { return ([], !hits.isEmpty) }
+        }
+        guard let match = qqSong else { return ([], false) }
+        let d = await get("/api/qq-detail?mid=\(enc(match.remoteId))")
+        return (parseLRC(d?["lyric"] as? String ?? ""), d != nil)
     }
 
     private static func neteaseLyrics(id: String) async -> ([LyricLine]?, Bool) {
@@ -2553,6 +2790,31 @@ final class Player: ObservableObject {
 
 #endif
 
+    /// 播放音源变了：当前歌封面按新选择重新匹配，
+    /// 正在播的音频不打断，下一首起按新源匹配。
+    func refreshSourceCover() {
+        guard let song = current else { return }
+        dynamicCoverKey = song.key
+        dynamicCoverURL = ""
+        Task {
+            let url = await API.dynamicCover(song: song)
+            if self.current?.key == song.key {
+                self.dynamicCoverURL = url
+            }
+        }
+        Task {
+            let cover = await API.matchedCover(song: song)
+            guard self.current?.key == song.key,
+                  self.queue.indices.contains(self.index) else { return }
+            if self.queue[self.index].cover != cover {
+                self.queue[self.index].cover = cover
+            }
+            if let cur = self.current {
+                self.updateNowPlaying(song: cur)
+            }
+        }
+    }
+
     func play(songs: [Song], startAt: Int) {
         guard !songs.isEmpty else { return }
         retriedKeys = []
@@ -2658,6 +2920,18 @@ final class Player: ObservableObject {
                 let url = await API.dynamicCover(song: song)
                 if self.current?.key == song.key {
                     self.dynamicCoverURL = url
+                }
+            }
+            // 静态封面也按所选播放音源匹配，认到就换当前歌封面
+            // （迷你/播放页/背景/锁屏都跟着用这张）
+            Task {
+                let cover = await API.matchedCover(song: song)
+                guard !cover.isEmpty, self.current?.key == song.key,
+                      self.queue.indices.contains(self.index),
+                      self.queue[self.index].cover != cover else { return }
+                self.queue[self.index].cover = cover
+                if let cur = self.current {
+                    self.updateNowPlaying(song: cur)
                 }
             }
         }
@@ -3131,6 +3405,7 @@ final class AppState: ObservableObject {
     @Published var forceFullscreen: Bool = false  // 强制全屏隐藏状态栏，默认关
     @Published var lyricLeft: Bool = true       // 歌词居左默认开；封面页歌词常开、无开关
     @Published var autoDownload: Bool = true    // 音频下载：播过的歌自动下载到本地，默认开
+    @Published var selectedSources: [String] = MusicSource.enabled() // 播放音源，默认全开
     @Published var toast: String = ""
     // 图标长按「搜索」等快捷菜单要切的页，ContentView 收到就切
     @Published var pendingTab: Int? = nil
@@ -3431,6 +3706,7 @@ final class AppState: ObservableObject {
         let playerStyle = playerStyle, landStyle = landStyle
         let forceFullscreen = forceFullscreen
         let lyricLeft = lyricLeft, autoDownload = autoDownload
+        let selectedSources = selectedSources
         let searchHistory = searchHistory
         let syncedPlaylists = syncedPlaylists, syncEnabled = syncEnabled
         let localPlaylists = localPlaylists, favorites = favorites, recent = recent
@@ -3450,6 +3726,7 @@ final class AppState: ObservableObject {
             d.set(forceFullscreen, forKey: "forceFullscreen")
             d.set(lyricLeft, forKey: "lyricLeft")
             d.set(autoDownload, forKey: "autoDownload")
+            d.set(selectedSources, forKey: "selectedMusicSources")
             d.set(searchHistory, forKey: "searchHistory")
             func put<T: Encodable>(_ v: T, _ k: String) {
                 if let data = try? JSONEncoder().encode(v) { d.set(data, forKey: k) }
@@ -3508,6 +3785,7 @@ final class AppState: ObservableObject {
         forceFullscreen = d.object(forKey: "forceFullscreen") as? Bool ?? false
         lyricLeft = d.object(forKey: "lyricLeft") as? Bool ?? true
         autoDownload = d.object(forKey: "autoDownload") as? Bool ?? true
+        selectedSources = MusicSource.enabled()
         searchHistory = d.stringArray(forKey: "searchHistory") ?? []
         func get<T: Decodable>(_ k: String) -> T? {
             guard let data = d.data(forKey: k) else { return nil }
@@ -3528,6 +3806,17 @@ final class AppState: ObservableObject {
         if !["经典", "极简"].contains(playerStyle) { playerStyle = "经典" }
         if !["跟随", "空间", "蒙太奇"].contains(landStyle) { landStyle = "跟随" }
         if !cacheGB.isFinite || cacheGB <= 0 || cacheGB > 20 { cacheGB = 2 }
+    }
+
+    /// 设置里勾选播放音源：至少留一个，改完清旧源缓存、
+    /// 当前封面按新选择重配，搜索页跟着增减。
+    func setSource(_ source: String, enabled: Bool) {
+        let next = MusicSource.setEnabled(source, enabled)
+        guard next != selectedSources else { return }
+        selectedSources = next
+        API.clearSourceCaches()
+        player.refreshSourceCover()
+        persist()
     }
 
     func persist() { save() }

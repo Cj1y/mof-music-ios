@@ -981,7 +981,7 @@ struct MiniPlayer: View {
     var body: some View {
         if let song = player.current {
             HStack(spacing: 8) {
-                CoverImage(url: song.cover, size: 32)
+                SongCoverImage(song: song, size: 32)
                     // 滑动切歌时歌名/歌手从封面底下走：封面层级
                     // 压在文字上面，文字拖到封面位置被封面盖住，
                     // 不从封面脸上滑过去
@@ -1219,8 +1219,8 @@ struct PlayerCover: View {
     var cornerRadius: CGFloat
     var body: some View {
         ZStack {
-            CoverImage(url: song.cover, size: size,
-                       cornerRadius: cornerRadius, onDark: true)
+            SongCoverImage(song: song, size: size,
+                           cornerRadius: cornerRadius, onDark: true)
             if player.dynamicCoverKey == song.key,
                !player.dynamicCoverURL.isEmpty {
                 DynamicCoverVideo(url: player.dynamicCoverURL,
@@ -1232,6 +1232,41 @@ struct PlayerCover: View {
             }
         }
         .frame(width: size, height: size)
+    }
+}
+
+/// 歌曲封面：按设置里的播放音源匹配。原歌是所选源的直接摆，
+/// 不是就后台去所选源认同一首拿封面，认到才摆，认不到空着，
+/// 不拿没选的源的封面顶。换源自动重配。
+struct SongCoverImage: View {
+    @EnvironmentObject var state: AppState
+    let song: Song
+    var size: CGFloat = 52
+    var cornerRadius: CGFloat? = nil
+    var onDark: Bool = false
+    var maxPixelCap: CGFloat = 1200
+    var minPixel: CGFloat = 600
+    @State private var resolved: String = ""
+    @State private var resolvedKey: String = ""
+    private var taskKey: String {
+        song.key + "|" + state.selectedSources.joined(separator: ",")
+    }
+    private var shownURL: String {
+        if resolvedKey == taskKey { return resolved }
+        return state.selectedSources.contains(song.source)
+            ? song.cover : ""
+    }
+    var body: some View {
+        CoverImage(url: shownURL, size: size,
+                   cornerRadius: cornerRadius, onDark: onDark,
+                   maxPixelCap: maxPixelCap, minPixel: minPixel)
+            .task(id: taskKey) {
+                let key = taskKey
+                let cover = await API.matchedCover(song: song)
+                guard !Task.isCancelled else { return }
+                resolved = cover
+                resolvedKey = key
+            }
     }
 }
 
@@ -1347,7 +1382,7 @@ struct SongRow: View {
                     .frame(width: 22)
                     .foregroundStyle(number <= 3 ? G.ink : G.inkFaint)
             } else if state.songCoverOn {
-                CoverImage(url: song.cover, size: 52)
+                SongCoverImage(song: song, size: 52)
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(song.title).font(.system(size: 15, weight: now ? .semibold : .medium))
@@ -1504,6 +1539,32 @@ private struct QueueCoverImage: View {
     }
 }
 
+/// 播放列表行封面按播放音源匹配：原歌是所选源直接摆，
+/// 不是就后台认同一首拿所选源封面。只吃摆好的值，
+/// 不观察全局状态，滑动帧率不受影响。
+private struct QueueSongCoverImage: View {
+    let song: Song
+    let sourceSignature: String
+    @State private var resolved: String = ""
+    @State private var resolvedKey: String = ""
+    private var taskKey: String { song.key + "|" + sourceSignature }
+    private var shownURL: String {
+        if resolvedKey == taskKey { return resolved }
+        return sourceSignature.split(separator: ",")
+            .contains(Substring(song.source)) ? song.cover : ""
+    }
+    var body: some View {
+        QueueCoverImage(url: shownURL)
+            .task(id: taskKey) {
+                let key = taskKey
+                let cover = await API.matchedCover(song: song)
+                guard !Task.isCancelled else { return }
+                resolved = cover
+                resolvedKey = key
+            }
+    }
+}
+
 /// 播放列表专用行：只吃摆好的值，不观察 Player/AppState。
 /// 以前用通用 SongRow，每行都观察两个全局状态，播放状态、
 /// 歌词、提示一变，屏幕上十几行全重画；每行渲染还要查一遍
@@ -1515,11 +1576,13 @@ private struct QueueSongRow: View, Equatable {
     let now: Bool
     let coverOn: Bool
     let downloaded: Bool
+    let sourceSignature: String
 
     var body: some View {
         HStack(spacing: 12) {
             if coverOn {
-                QueueCoverImage(url: song.cover)
+                QueueSongCoverImage(song: song,
+                                    sourceSignature: sourceSignature)
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(song.title)
@@ -1632,7 +1695,9 @@ struct QueueWindowList: View {
                                  now: i == currentPos,
                                  coverOn: state.songCoverOn,
                                  downloaded: downloadedKeys
-                                     .contains(song.key))
+                                     .contains(song.key),
+                                 sourceSignature: state.selectedSources
+                                     .joined(separator: ","))
                         .equatable()
                         .frame(height: 68)
                         .id(i)
@@ -2597,12 +2662,15 @@ struct SearchView: View {
     @EnvironmentObject var player: Player
     @Binding var showPlayer: Bool
     @State private var query = ""
-    @State private var source = "netease"
+    @State private var source = MusicSource.enabled().first ?? "netease"
     @State private var results: [Song] = []
     @State private var artists: [ArtistInfo] = []
-    @State private var chartName = SeedData.chartName
-    @State private var chart: [Song] = SeedData.chart
-    @State private var recommend: [Song] = SeedData.searchRecommend
+    @State private var chartName = MusicSource.isEnabled("netease")
+        ? SeedData.chartName : "排行"
+    @State private var chart: [Song] = MusicSource.isEnabled("netease")
+        ? SeedData.chart : []
+    @State private var recommend: [Song] = MusicSource.isEnabled("netease")
+        ? SeedData.searchRecommend : []
     @State private var searching = false
     @State private var searched = false
     @State private var offset = 0
@@ -2633,19 +2701,22 @@ struct SearchView: View {
                         .frame(height: 52)
                         .padding(.horizontal, -8)
                         .padding(.top, 6)
-                        // 第二栏：3 个音源。用系统分段控件，iOS 27 上
-                        // 它本身就是系统真玻璃，不自己画选中胶囊
-                        Picker("音源", selection: $source) {
-                            Text("网易云").tag("netease")
-                            Text("QQ音乐").tag("qq")
-                            Text("酷我").tag("kuwo")
-                        }
-                        .pickerStyle(.segmented)
-                        .frame(height: 44)
-                        .padding(.top, 12)
-                        .onChange(of: source) { _ in
-                            Task { await loadHome() }
-                            if searched { Task { await doSearch(reset: true) } }
+                        // 第二栏：播放音源。用系统分段控件，iOS 27 上
+                        // 它本身就是系统真玻璃，不自己画选中胶囊。
+                        // 只选了一个源就不出现这一栏。
+                        if state.selectedSources.count > 1 {
+                            Picker("播放音源", selection: $source) {
+                                ForEach(state.selectedSources, id: \.self) { src in
+                                    Text(MusicSource.names[src] ?? src).tag(src)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .frame(height: 44)
+                            .padding(.top, 12)
+                            .onChange(of: source) { _ in
+                                Task { await loadHome() }
+                                if searched { Task { await doSearch(reset: true) } }
+                            }
                         }
                         if searching && results.isEmpty {
                             VStack(spacing: 0) {
@@ -2740,14 +2811,29 @@ struct SearchView: View {
                 .scrollDismissesKeyboard(.immediately)
                 .toolbar(.hidden, for: .navigationBar)
                 .task { await loadHome() }
+                .onChange(of: state.selectedSources) { selected in
+                    // 设置里增减播放音源，搜索页跟着变；
+                    // 当前源被关掉就切到剩下的第一个并重搜
+                    if !selected.contains(source) {
+                        source = selected.first ?? "netease"
+                    }
+                    Task { await loadHome() }
+                    if searched { Task { await doSearch(reset: true) } }
+                }
             }
         }
     }
     private func loadHome() async {
+        if !state.selectedSources.contains(source) {
+            source = state.selectedSources.first ?? "netease"
+        }
         let home = await API.searchHome(source: source)
         chartName = home.chartName; chart = home.chart; recommend = home.recommend
     }
     private func doSearch(reset: Bool, q rawQ: String? = nil) async {
+        if !state.selectedSources.contains(source) {
+            source = state.selectedSources.first ?? "netease"
+        }
         let q = (rawQ ?? query).trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty else { return }
         if !reset && (searching || !hasMore) { return }
@@ -3011,6 +3097,19 @@ struct SettingsView: View {
                     choiceRow("主页样式", value: state.homeStyle,
                               options: [("默认", "默认"), ("瀑布", "瀑布")],
                               selected: state.homeStyle) { state.homeStyle = $0; state.persist() }
+                }
+
+                settingsGroup("播放音源") {
+                    ForEach(Array(MusicSource.all.enumerated()),
+                            id: \.element) { i, source in
+                        if i > 0 { rowDivider }
+                        Toggle(MusicSource.names[source] ?? source,
+                               isOn: Binding(
+                                get: { state.selectedSources.contains(source) },
+                                set: { state.setSource(source, enabled: $0) }))
+                            .font(.system(size: 17))
+                            .settingsRow()
+                    }
                 }
 
                 settingsGroup("播放页和歌词") {
@@ -4347,8 +4446,8 @@ struct PlayerView: View {
                         .frame(width: big.width, height: big.height)
                         .clipped()
                 } else {
-                    CoverImage(url: song.cover, size: big.width,
-                               cornerRadius: 0, onDark: true)
+                    SongCoverImage(song: song, size: big.width,
+                                   cornerRadius: 0, onDark: true)
                 }
             }
             .modifier(FlyingCoverModifier(
@@ -4605,7 +4704,10 @@ struct PlayerView: View {
                                     onClose: { closePlayer() })
                 } else if landscape, state.landStyle == "蒙太奇" {
                     MontagePlayerView(
-                        initialCover: player.current?.cover ?? "",
+                        initialCover: player.current.flatMap {
+                            state.selectedSources.contains($0.source)
+                                ? $0.cover : nil
+                        } ?? "",
                         onQueue: { showQueue = true },
                         onClose: { closePlayer() })
                 } else if landscape {
@@ -5324,8 +5426,8 @@ struct PlayerView: View {
                     // 背景只用小图虚化，不拿原图大图虚化（爆内存闪退）
                     // 固定小尺寸虚化：以前按屏宽高算，转屏每帧
                     // 换尺寸重解码+整屏 blur55 重画，整页卡死黑屏
-                    CoverImage(url: song.cover,
-                               size: 360,
+                    SongCoverImage(song: song,
+                                   size: 360,
                                cornerRadius: 0, onDark: true,
                                maxPixelCap: 480, minPixel: 360)
                         .blur(radius: 26)
