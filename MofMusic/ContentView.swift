@@ -799,6 +799,98 @@ struct DockView: View {
     }
 }
 
+/// 迷你控件左右滑切歌：系统槽位里 SwiftUI 的 DragGesture
+/// 被系统玻璃/底栏手势吞掉，滑了没反应。改在窗口上挂
+/// UIKit 平移手势，只认落在迷你胶囊框里的触摸，横向滑
+/// 才算切歌，点按和按钮照常。
+enum MiniSwipeFrame {
+    static var frame: CGRect = .zero
+    static var onDrag: (CGFloat) -> Void = { _ in }
+    static var onEnd: (CGFloat) -> Void = { _ in }
+}
+
+struct MiniSwipeInstaller: UIViewRepresentable {
+    var onDrag: (CGFloat) -> Void
+    var onEnd: (CGFloat) -> Void
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        private var decided = false
+        private var horizontal = false
+        @objc func handlePan(_ gr: UIPanGestureRecognizer) {
+            guard let window = gr.view as? UIWindow else { return }
+            let t = gr.translation(in: window)
+            switch gr.state {
+            case .began:
+                decided = false
+                horizontal = false
+            case .changed:
+                if !decided {
+                    if max(abs(t.x), abs(t.y)) < 10 { return }
+                    decided = true
+                    horizontal = abs(t.x) > abs(t.y)
+                }
+                if horizontal { MiniSwipeFrame.onDrag(t.x) }
+            case .ended:
+                if horizontal { MiniSwipeFrame.onEnd(t.x) }
+                decided = false
+                horizontal = false
+            case .cancelled, .failed:
+                if horizontal { MiniSwipeFrame.onEnd(0) }
+                decided = false
+                horizontal = false
+            default:
+                break
+            }
+        }
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldReceive touch: UITouch) -> Bool {
+            // 没歌/播放页开着时迷你控件不在，不认
+            guard AppState.shared.player.current != nil,
+                  !AppState.shared.playerPresented,
+                  let window = gestureRecognizer.view as? UIWindow
+            else { return false }
+            let p = touch.location(in: window)
+            return MiniSwipeFrame.frame.insetBy(dx: -4, dy: -4)
+                .contains(p)
+        }
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+        ) -> Bool { true }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
+        view.isUserInteractionEnabled = false
+        DispatchQueue.main.async { attach(to: view, context: context) }
+        return view
+    }
+    func updateUIView(_ view: UIView, context: Context) {
+        MiniSwipeFrame.onDrag = onDrag
+        MiniSwipeFrame.onEnd = onEnd
+        DispatchQueue.main.async { attach(to: view, context: context) }
+    }
+    private func attach(to view: UIView, context: Context) {
+        guard let window = view.window
+                ?? UIApplication.shared.connectedScenes
+                    .compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
+        else { return }
+        if window.gestureRecognizers?.contains(where: {
+            $0.name == "mofMiniSwipe"
+        }) == true { return }
+        let pan = UIPanGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handlePan(_:)))
+        pan.name = "mofMiniSwipe"
+        // 不取消原来的点按/按钮：滑远了点按自己会失效，
+        // 按钮滑出范围也不会误触发
+        pan.cancelsTouchesInView = false
+        pan.delegate = context.coordinator
+        window.addGestureRecognizer(pan)
+    }
+}
+
 struct MiniPlayer: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
@@ -881,29 +973,35 @@ struct MiniPlayer: View {
             .modifier(MiniGlassBackground(enabled: !inAccessory))
             .contentShape(Capsule())
             .onTapGesture { showPlayer = true }
-            // 左右滑播放控件切歌：左滑下一首、右滑上一首，
-            // 信息跟手拖，封面留在原位只换图
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 16)
-                    .onChanged { value in
-                        guard abs(value.translation.width)
-                                > abs(value.translation.height) else {
-                            return
+            // 量胶囊真框给窗口平移手势认范围（折叠/展开都准）
+            .background {
+                GeometryReader { g in
+                    Color.clear
+                        .onAppear {
+                            MiniSwipeFrame.frame = g.frame(in: .global)
                         }
-                        infoDragX = max(-90, min(90,
-                            value.translation.width * 0.55))
-                    }
-                    .onEnded { value in
-                        let dx = value.translation.width
-                        if dx < -56, abs(dx) > abs(value.translation.height) {
+                        .onChange(of: g.frame(in: .global)) {
+                            MiniSwipeFrame.frame = $0
+                        }
+                }
+            }
+            // 左右滑播放控件切歌：左滑下一首、右滑上一首，
+            // 信息跟手拖，封面留在原位只换图。手势走窗口
+            // UIKit 平移，系统槽位里 SwiftUI 拖拽会被吞。
+            .background {
+                MiniSwipeInstaller(
+                    onDrag: { dx in
+                        infoDragX = max(-90, min(90, dx * 0.55))
+                    },
+                    onEnd: { dx in
+                        if dx < -44 {
                             swipeDirection = -1
                             withAnimation(.spring(
                                 response: 0.32, dampingFraction: 0.86)) {
                                 infoDragX = 0
                                 player.next()
                             }
-                        } else if dx > 56,
-                                  abs(dx) > abs(value.translation.height) {
+                        } else if dx > 44 {
                             swipeDirection = 1
                             withAnimation(.spring(
                                 response: 0.32, dampingFraction: 0.86)) {
@@ -917,6 +1015,7 @@ struct MiniPlayer: View {
                             }
                         }
                     })
+            }
         } else {
             // 没歌不摆播放控件；语音入口在右下角搜索长按
             EmptyView()
