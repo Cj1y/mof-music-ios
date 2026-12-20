@@ -3,6 +3,7 @@ import AVFoundation
 import MediaPlayer
 import UIKit
 import ImageIO
+import Intents
 
 // MARK: - 数据模型
 
@@ -2231,6 +2232,93 @@ final class Player: ObservableObject {
     private var watchdogTask: Task<Void, Never>?
     private var loadingTask: Task<Void, Never>?
     private var retriedKeys: Set<String> = []
+    var onSongPlayed: ((Song) -> Void)?
+    var cacheLimitBytes: () -> Int64 = { 2_000_000_000 }
+    var shouldAutoDownload: () -> Bool = { true }
+    let songCache = DiskCache.song
+    /// 摘耳机时是不是正在播：是才记下，戴上才恢复；
+    /// 本来就暂停的不许戴上自己响。
+    private var pausedByHeadphoneRemoval = false
+
+    init() {
+        setupRemoteCommands()
+        setupHeadphoneRoute()
+    }
+
+    /// 摘下耳机自动暂停，戴上恢复播放。
+    /// 只认耳机类输出（有线/蓝牙/AirPlay 耳机等）断开和接上，
+    /// 扬声器、车载等普通路由变化不乱暂停。
+    private func setupHeadphoneRoute() {
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil, queue: .main) { [weak self] note in
+            guard let raw = note.userInfo?[
+                    AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(
+                    rawValue: raw) else { return }
+            let previous = note.userInfo?[
+                AVAudioSessionRouteChangePreviousRouteKey]
+                as? AVAudioSessionRouteDescription
+            Task { @MainActor in
+                guard let self else { return }
+                let headphoneTypes: Set<AVAudioSession.Port> = [
+                    .headphones, .bluetoothA2DP, .bluetoothHFP,
+                    .bluetoothLE, .airPlay, .usbAudio,
+                ]
+                switch reason {
+                case .oldDeviceUnavailable:
+                    let wasHeadphone = previous?.outputs.contains {
+                        headphoneTypes.contains($0.portType)
+                    } ?? false
+                    if wasHeadphone, self.isPlaying {
+                        self.pausedByHeadphoneRemoval = true
+                        self.avPlayer?.pause()
+                        self.isPlaying = false
+                        self.updateNowPlayingState()
+                    }
+                case .newDeviceAvailable:
+                    let nowHeadphone = AVAudioSession.sharedInstance()
+                        .currentRoute.outputs.contains {
+                            headphoneTypes.contains($0.portType)
+                        }
+                    if nowHeadphone, self.pausedByHeadphoneRemoval,
+                       self.current != nil {
+                        self.pausedByHeadphoneRemoval = false
+                        try? AVAudioSession.sharedInstance()
+                            .setActive(true)
+                        self.avPlayer?.play()
+                        self.isPlaying = true
+                        self.updateNowPlayingState()
+                    }
+                default:
+                    break
+                }
+            }
+        }
+    }
+
+    /// 每次真播一首就捐赠 INPlayMediaIntent，
+    /// 系统才会在 Siri 建议/首选音乐 App 选择里认这个 App。
+    private func donatePlayIntent(song: Song) {
+        let item = INMediaItem(
+            identifier: song.key,
+            title: song.title,
+            type: .song,
+            artwork: API.webURL(song.cover).map { INImage(url: $0) },
+            artist: song.artist)
+        let intent = INPlayMediaIntent(
+            mediaItems: [item],
+            mediaContainer: nil,
+            playShuffled: mode == .shuffle,
+            playbackRepeatMode: mode == .single ? .one
+                : (mode == .sequence ? .all : .none),
+            resumePlayback: false)
+        intent.suggestedInvocationPhrase = "播放\(song.title)"
+        let interaction = INInteraction(intent: intent, response: nil)
+        interaction.groupIdentifier = "mofmusic.play"
+        interaction.donate { _ in }
+    }
+
     func play(songs: [Song], startAt: Int) {
         guard !songs.isEmpty else { return }
         retriedKeys = []
@@ -2340,6 +2428,7 @@ final class Player: ObservableObject {
         QuickAction.refresh(isPlaying: true, hasCurrent: true)
         if !retrying {
             onSongPlayed?(song)
+            donatePlayIntent(song: song)
             loadingTask?.cancel()
             loadingTask = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 5_000_000_000)

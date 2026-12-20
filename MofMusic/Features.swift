@@ -1,8 +1,8 @@
 import SwiftUI
 import UIKit
 import AppIntents
-import Intents
 import NaturalLanguage
+import Intents
 
 // MARK: - 艺人页（照网页最新版）
 //
@@ -3088,7 +3088,6 @@ struct WordLyricText: View {
 }
 
 
-#if false
 // MARK: - SiriKit 媒体全套
 //
 // Siri 自带媒体指令送进来的四个：播放、搜索、添加、喜欢/不喜欢。
@@ -3359,4 +3358,3 @@ final class SiriMediaHandler: NSObject,
         }
     }
 }
-#endif

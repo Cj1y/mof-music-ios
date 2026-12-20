@@ -98,6 +98,40 @@ enum QuickAction {
 }
 
 final class AppDelegate: NSObject, UIApplicationDelegate {
+    /// SiriKit 媒体指令入口：系统后台拉起主 App，
+    /// 交给 SiriMediaHandler 真搜真播（音频 handleInApp 那套，
+    /// 不把界面顶到前台）。找不到歌 handler 回 failure，
+    /// 不假装能播。免费自签 Siri 权限签不出来时系统可能
+    /// 不送进来，代码先全接好。
+    private let siriMediaHandler = SiriMediaHandler()
+
+    func application(
+        _ application: UIApplication,
+        handle intent: INIntent,
+        completionHandler: @escaping (INIntentResponse) -> Void) {
+        switch intent {
+        case let mediaIntent as INPlayMediaIntent:
+            siriMediaHandler.handle(intent: mediaIntent) { response in
+                completionHandler(response)
+            }
+        case let searchIntent as INSearchForMediaIntent:
+            siriMediaHandler.handle(intent: searchIntent) { response in
+                completionHandler(response)
+            }
+        case let addIntent as INAddMediaIntent:
+            siriMediaHandler.handle(intent: addIntent) { response in
+                completionHandler(response)
+            }
+        case let affinityIntent as INUpdateMediaAffinityIntent:
+            siriMediaHandler.handle(intent: affinityIntent) { response in
+                completionHandler(response)
+            }
+        default:
+            completionHandler(
+                INIntentResponse(code: .failure, userActivity: nil))
+        }
+    }
+
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions:
