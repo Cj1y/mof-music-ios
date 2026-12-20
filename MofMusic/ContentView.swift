@@ -6909,14 +6909,14 @@ struct VoiceOverlay: View {
         if voice.active {
             GeometryReader { geo in
                 ZStack {
-                    Color.black.opacity(0.55)
+                    Color.black.opacity(0.18)
                         .ignoresSafeArea()
                     VStack {
                         // 语音字和波形都在展开的岛里面，
                         // 不再在屏幕下方另摆一套
                         VoiceIslandView(
                             tokens: tokens,
-                            maxWidth: geo.size.width - 22)
+                            maxWidth: geo.size.width - 16)
                             .padding(.top, 11)
                             // 有灵动岛的机型：顶对准真岛
                             // （屏顶 11）贴硬件展开，
@@ -7029,8 +7029,8 @@ private struct VoiceIslandView: View {
     @State private var expanded = false
 
     /// 展开高照系统音乐岛
-    private let expandedHeight: CGFloat = 186
-    private var corner: CGFloat { expanded ? 44 : 18.5 }
+    private let expandedHeight: CGFloat = 174
+    private var corner: CGFloat { expanded ? 48 : 18.5 }
 
     var body: some View {
         // 内容按展开尺寸排好，容器从真岛大小弹簧展开时
@@ -7038,22 +7038,30 @@ private struct VoiceIslandView: View {
         VStack(alignment: .leading, spacing: 0) {
             // 顶行和硬件同高：左波形小标、右麦克风
             HStack {
-                HStack(spacing: 2.5) {
-                    ForEach(Array(voice.levels.suffix(5).enumerated()),
+                // 左边像系统音乐岛的封面位：深灰圆角块里放麦克风
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.white.opacity(0.12))
+                    .frame(width: 44, height: 44)
+                    .overlay {
+                        Image(systemName: "mic.fill")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundColor(.green)
+                    }
+                Spacer()
+                // 右边蓝色波形，照系统音乐岛
+                HStack(spacing: 3) {
+                    ForEach(Array(voice.levels.suffix(6).enumerated()),
                             id: \.offset) { item in
                         Capsule()
-                            .fill(Color.green)
-                            .frame(width: 3,
-                                   height: max(4, item.element * 22))
+                            .fill(Color(red: 0.35, green: 0.55,
+                                        blue: 1))
+                            .frame(width: 3.5,
+                                   height: max(5, item.element * 30))
                     }
                 }
-                .frame(width: 30, height: 24)
-                Spacer()
-                Image(systemName: "mic.fill")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(.green)
+                .frame(height: 32)
             }
-            .frame(height: 30)
+            .frame(height: 46)
             // 语音字：逐词模糊到清晰，固定三行高顶对齐
             VoiceFlowLayout(lineSpacing: 5) {
                 ForEach(Array(tokens.enumerated()),
@@ -7065,7 +7073,7 @@ private struct VoiceIslandView: View {
                         .id(item.offset)
                 }
             }
-            .frame(maxWidth: .infinity, height: 92,
+            .frame(maxWidth: .infinity, height: 74,
                    alignment: .topLeading)
             .opacity(voice.cancelArmed ? 0.35 : 1)
             .padding(.top, 8)
@@ -7135,9 +7143,9 @@ private struct VoiceIslandView: View {
                         .init(color: .black, location: 0),
                         .init(color: .black, location: 0.38),
                         .init(color: .black.opacity(
-                            expanded ? 0.55 : 1), location: 0.68),
+                            expanded ? 0.42 : 1), location: 0.68),
                         .init(color: .black.opacity(
-                            expanded ? 0.18 : 1), location: 1),
+                            expanded ? 0.06 : 1), location: 1),
                     ],
                     startPoint: .top, endPoint: .bottom))
             RoundedRectangle(cornerRadius: corner,
