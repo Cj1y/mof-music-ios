@@ -7059,6 +7059,10 @@ private struct VoiceIslandView: View {
     var maxWidth: CGFloat = 370
     var closing = false
     @State private var expanded = false
+    @State private var contentShown = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency)
+    private var reduceTransparency
 
     /// 展开高照系统音乐岛
     private let expandedHeight: CGFloat = 174
@@ -7137,10 +7141,11 @@ private struct VoiceIslandView: View {
         .padding(.horizontal, 20)
         .padding(.top, 6)
         .padding(.bottom, 14)
-        // 内容在展开中段淡入、收起时先淡出，照视频
-        .opacity(expanded ? 1 : 0)
-        .animation(.easeOut(duration: 0.28).delay(expanded ? 0.1 : 0),
-                   value: expanded)
+        // 三阶段动效（照液态玻璃规范）：内容先隐去、
+        // 壳体变形、内容再浮现；玻璃上文字加轻投影保可读
+        .opacity(contentShown ? 1 : 0)
+        .offset(y: contentShown ? 0 : 3)
+        .shadow(color: .black.opacity(0.32), radius: 2, y: 0.5)
         .frame(width: maxWidth, height: expandedHeight,
                alignment: .topLeading)
         .frame(width: expanded ? maxWidth : 126,
@@ -7149,67 +7154,99 @@ private struct VoiceIslandView: View {
         .background { islandBackground }
         .clipShape(RoundedRectangle(cornerRadius: corner,
                                     style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: corner,
-                             style: .continuous)
-                .stroke(LinearGradient(
-                    colors: [Color.white.opacity(0.22),
-                             Color.white.opacity(0.05)],
-                    startPoint: .top, endPoint: .bottom),
-                        lineWidth: 0.8)
-        }
         .shadow(color: .black.opacity(0.45), radius: 24, y: 10)
         // 展开时边缘一圈细光晕，照视频
         .shadow(color: Color(red: 0.35, green: 0.55, blue: 1)
                     .opacity(expanded ? 0.28 : 0),
                 radius: 16, y: 4)
         .onAppear {
-            withAnimation(.spring(response: 0.5,
-                                  dampingFraction: 0.76)) {
+            if reduceMotion {
                 expanded = true
+                contentShown = true
+            } else {
+                withAnimation(.spring(response: 0.54,
+                                      dampingFraction: 0.78)) {
+                    expanded = true
+                }
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.22) {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        contentShown = true
+                    }
+                }
             }
         }
         .onChange(of: closing) { closing in
             if closing {
-                withAnimation(.spring(response: 0.4,
-                                      dampingFraction: 0.86)) {
+                if reduceMotion {
+                    contentShown = false
                     expanded = false
+                } else {
+                    // 先隐内容，再缩壳
+                    withAnimation(.easeOut(duration: 0.1)) {
+                        contentShown = false
+                    }
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 0.06) {
+                        withAnimation(.spring(response: 0.44,
+                                              dampingFraction: 0.86)) {
+                            expanded = false
+                        }
+                    }
                 }
             }
         }
         .animation(.linear(duration: 0.08), value: voice.levels)
     }
 
-    /// 上实黑、下透明玻璃，渐变自然过渡、无分割线：
-    /// 黑从顶部实心慢慢变透，玻璃材质只在下半慢慢显出来
+    /// 照液态玻璃规范：底下原生清透玻璃（.glassEffect
+    /// .clear，只传连续圆角矩形），上面叠深色羽化渐变——
+    /// 顶部实黑锚定 36.9%，中段平滑羽化，底部底染 0.18，
+    /// 无分割线。降低透明度时实心黑，老系统退回毛玻璃材质。
     private var islandBackground: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: corner,
-                             style: .continuous)
-                .fill(LinearGradient(
-                    stops: [
-                        .init(color: .black, location: 0),
-                        .init(color: .black, location: 0.38),
-                        .init(color: .black.opacity(
-                            expanded ? 0.42 : 1), location: 0.68),
-                        .init(color: .black.opacity(
-                            expanded ? 0.06 : 1), location: 1),
-                    ],
-                    startPoint: .top, endPoint: .bottom))
-            RoundedRectangle(cornerRadius: corner,
-                             style: .continuous)
-                .fill(.ultraThinMaterial)
-                .mask {
-                    LinearGradient(
-                        stops: [
-                            .init(color: .clear, location: 0.3),
-                            .init(color: .white.opacity(0.55),
-                                  location: 0.72),
-                            .init(color: .white, location: 1),
-                        ],
-                        startPoint: .top, endPoint: .bottom)
-                }
-                .opacity(expanded ? 1 : 0)
+            glassLayer
+            LinearGradient(stops: featherStops,
+                           startPoint: .top, endPoint: .bottom)
+                .clipShape(RoundedRectangle(cornerRadius: corner,
+                                            style: .continuous))
+                .allowsHitTesting(false)
         }
+    }
+
+    @ViewBuilder
+    private var glassLayer: some View {
+        let shape = RoundedRectangle(cornerRadius: corner,
+                                     style: .continuous)
+        if reduceTransparency {
+            shape.fill(Color.black)
+        } else {
+#if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                Color.clear.glassEffect(.clear, in: shape)
+            } else {
+                shape.fill(.ultraThinMaterial)
+            }
+#else
+            shape.fill(.ultraThinMaterial)
+#endif
+        }
+    }
+
+    /// 羽化曲线采样：锚定段实黑，过渡段 smoothstep 衰减
+    private var featherStops: [Gradient.Stop] {
+        let anchor = 0.369
+        let feather = 0.486
+        let floor = 0.18
+        func opacity(at loc: Double) -> Double {
+            if !expanded || reduceTransparency { return 1 }
+            if loc <= anchor { return 1 }
+            let u = min(max((loc - anchor) / feather, 0), 1)
+            let smooth = u * u * (3 - 2 * u)
+            return 1 - (1 - floor) * smooth
+        }
+        return [0, anchor, 0.45, 0.55, 0.65, 0.75, 0.855, 1]
+            .map { .init(color: .black.opacity(opacity(at: $0)),
+                         location: $0) }
     }
 }
