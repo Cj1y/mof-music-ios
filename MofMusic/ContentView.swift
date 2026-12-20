@@ -3086,8 +3086,6 @@ struct SearchView: View {
         ? SeedData.chartName : "排行"
     @State private var chart: [Song] = MusicSource.isEnabled("netease")
         ? SeedData.chart : []
-    @State private var recommend: [Song] = MusicSource.isEnabled("netease")
-        ? SeedData.searchRecommend : []
     @State private var searching = false
     @State private var searched = false
     @State private var offset = 0
@@ -3211,10 +3209,6 @@ struct SearchView: View {
                                     query = h; Task { await doSearch(reset: true) }
                                 }
                             }
-                            if !recommend.isEmpty {
-                                SectionHead(title: "为你推荐")
-                                SongCardList(songs: recommend, showPlayer: $showPlayer)
-                            }
                             if !chart.isEmpty {
                                 SectionHead(title: chartName.isEmpty ? "排行" : chartName)
                                 SongCardList(songs: chart, numbered: true, showPlayer: $showPlayer)
@@ -3260,7 +3254,7 @@ struct SearchView: View {
             source = state.selectedSources.first ?? "netease"
         }
         let home = await API.searchHome(source: source)
-        chartName = home.chartName; chart = home.chart; recommend = home.recommend
+        chartName = home.chartName; chart = home.chart
     }
     private func doSearch(reset: Bool, q rawQ: String? = nil) async {
         if !state.selectedSources.contains(source) {
