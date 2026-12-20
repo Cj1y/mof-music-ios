@@ -2899,6 +2899,84 @@ enum NeteaseDirect {
             .filter { !$0.title.isEmpty }
     }
 
+    // MARK: 登录后首页（每日推荐 / 私人雷达 / 私人漫游 / 相似）
+
+    /// 每日推荐歌曲（登录后按账号口味）。
+    static func dailySongs(account: MusicAccount) async -> [Song] {
+        guard let (json, next) = await eapi(
+            "/v3/discovery/recommend/songs", payload: [:],
+            cookies: account.cookies)
+        else { return [] }
+        AccountStore.updateCookies(id: account.id, cookies: next)
+        let data = PJSON.dict(json["data"])
+        return PJSON.list(data["dailySongs"]).compactMap { song($0) }
+            .filter { !$0.title.isEmpty }
+    }
+
+    /// 每日推荐歌单（登录后），首页大图后面的推荐歌单用这份。
+    static func recommendPlaylists(account: MusicAccount) async
+        -> [PlaylistInfo] {
+        guard let (json, next) = await eapi(
+            "/v1/discovery/recommend/resource", payload: [:],
+            cookies: account.cookies)
+        else { return [] }
+        AccountStore.updateCookies(id: account.id, cookies: next)
+        return PJSON.list(json["recommend"]).compactMap { p in
+            let pid = PJSON.int64(p["id"])
+            guard pid != 0 else { return nil }
+            return PlaylistInfo(
+                id: pid, name: PJSON.str(p["name"]),
+                cover: PJSON.str(p["picUrl"]),
+                count: PJSON.int(p["trackCount"]), liked: false,
+                source: "netease", remoteId: String(pid),
+                accountId: account.id)
+        }.filter { !$0.name.isEmpty }
+    }
+
+    /// 私人雷达：网易云官方动态歌单，带登录态拿才是自己的。
+    static func privateRadar(account: MusicAccount) async -> [Song] {
+        let radar = PlaylistInfo(
+            id: 3136952023, name: "私人雷达", cover: "",
+            count: 0, liked: false, source: "netease",
+            remoteId: "3136952023", accountId: account.id)
+        return await playlistSongs(account: account, playlist: radar)
+    }
+
+    /// 私人漫游（私人 FM）：一次只给几首，连拿三批去重凑一列。
+    static func personalRoam(account: MusicAccount) async -> [Song] {
+        var out: [Song] = []
+        var seen = Set<String>()
+        var cookies = account.cookies
+        for _ in 0..<3 {
+            guard let (json, next) = await eapi(
+                "/v1/radio/get", payload: [:], cookies: cookies)
+            else { break }
+            cookies = next
+            for d in PJSON.list(json["data"]) {
+                if let s = song(d), !s.title.isEmpty,
+                   seen.insert(s.key).inserted {
+                    out.append(s)
+                }
+            }
+        }
+        AccountStore.updateCookies(id: account.id, cookies: cookies)
+        return out
+    }
+
+    /// 相似歌曲：按一首网易云歌找相近的。
+    static func similarSongs(account: MusicAccount,
+                             seedId: String) async -> [Song] {
+        guard !seedId.isEmpty,
+              let (json, next) = await eapi(
+                "/discovery/simiSong",
+                payload: ["songid": seedId, "offset": 0, "limit": 30],
+                cookies: account.cookies)
+        else { return [] }
+        AccountStore.updateCookies(id: account.id, cookies: next)
+        return PJSON.list(json["songs"]).compactMap { song($0) }
+            .filter { !$0.title.isEmpty && $0.remoteId != seedId }
+    }
+
     static func playURL(song: Song,
                         account: MusicAccount?) async -> URL? {
         for ios in [true, false] {

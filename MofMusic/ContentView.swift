@@ -1870,6 +1870,15 @@ struct HomeView: View {
     @State private var homeSongs: [Song] = []
     @State private var homeSongsKey: String = ""
     @State private var loading = false
+    // 网易云登录后首页大图：我喜欢第一，后面每日推荐/雷达/漫游/相似
+    @State private var accountLikedSongs: [Song] = []
+    @State private var dailySongs: [Song] = []
+    @State private var radarSongs: [Song] = []
+    @State private var roamSongs: [Song] = []
+    @State private var similarSongs: [Song] = []
+    @State private var similarSeedId: String = ""
+    @State private var extrasKey: String = ""
+    @State private var extrasLoading = false
     var body: some View {
         NavigationStack {
             if state.homeStyle == "瀑布" {
@@ -1877,6 +1886,7 @@ struct HomeView: View {
                     .toolbar(.hidden, for: .navigationBar)
                     .task { await load() }
                     .onChange(of: state.uid) { _ in Task { await load() } }
+                    .onChange(of: state.activeAccountId) { _ in Task { await load() } }
                     .onChange(of: state.homeMode) { _ in Task { await load() } }
             } else {
             ScrollViewReader { proxy in
@@ -1889,36 +1899,36 @@ struct HomeView: View {
                         }
                         .id("top")
                         if state.homeMode == "推荐" {
-                            if !playlists.isEmpty {
+                            if hasBigCards {
                                 SectionHead(title: "推荐歌单")
-                                // 大图横滑（照 Apple Music 主页推荐大卡）
+                                // 大图横滑：第一张我喜欢，后面每日推荐/
+                                // 私人雷达/私人漫游/相似歌曲，再接推荐歌单
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     LazyHStack(alignment: .top, spacing: 16) {
+                                        if showLikedCard {
+                                            bigCard(title: "我喜欢的音乐",
+                                                    cover: likedCardCover,
+                                                    songs: likedCardSongs)
+                                        }
+                                        if neteaseAccount != nil {
+                                            bigCard(title: "每日推荐",
+                                                    cover: dailySongs.first?.cover ?? "",
+                                                    songs: dailySongs)
+                                            bigCard(title: "私人雷达",
+                                                    cover: radarSongs.first?.cover ?? "",
+                                                    songs: radarSongs)
+                                            bigCard(title: "私人漫游",
+                                                    cover: roamSongs.first?.cover ?? "",
+                                                    songs: roamSongs)
+                                            bigCard(title: "相似歌曲",
+                                                    cover: similarSongs.first?.cover ?? "",
+                                                    songs: similarSongs)
+                                        }
                                         ForEach(Array(playlists.enumerated()), id: \.offset) { _, pl in
                                             NavigationLink {
                                                 RemotePlaylistView(playlist: pl, showPlayer: $showPlayer)
                                             } label: {
-                                                ZStack(alignment: .bottomLeading) {
-                                                    CoverImage(url: pl.cover, size: 280, cornerRadius: 18)
-                                                    LinearGradient(
-                                                        stops: [
-                                                            .init(color: .clear, location: 0.48),
-                                                            .init(color: .black.opacity(0.58), location: 1)
-                                                        ],
-                                                        startPoint: .top,
-                                                        endPoint: .bottom
-                                                    )
-                                                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                                                    Text(pl.name)
-                                                        .font(.system(size: 20, weight: .semibold))
-                                                        .foregroundStyle(.white)
-                                                        .lineLimit(2)
-                                                        .multilineTextAlignment(.leading)
-                                                        .shadow(color: .black.opacity(0.35), radius: 4, y: 1)
-                                                        .padding(18)
-                                                }
-                                                .frame(width: 280, height: 280, alignment: .bottomLeading)
-                                                .shadow(color: .black.opacity(0.08), radius: 12, y: 6)
+                                                bigCardLabel(title: pl.name, cover: pl.cover)
                                             }
                                             .buttonStyle(.plain)
                                         }
@@ -1948,7 +1958,7 @@ struct HomeView: View {
                                     .padding(.top, 12).padding(.bottom, 10)
                                 }
                             }
-                            .padding(.top, playlists.isEmpty ? 0 : -12)
+                            .padding(.top, hasBigCards ? -12 : 0)
                             if !recommend.isEmpty {
                                 SongCardList(songs: recommend, showPlayer: $showPlayer)
                             } else if loading {
@@ -2030,8 +2040,131 @@ struct HomeView: View {
                 .task { await load() }
                 .refreshable { await load() }
                 .onChange(of: state.uid) { _ in Task { await load() } }
+                .onChange(of: state.activeAccountId) { _ in Task { await load() } }
                 .onChange(of: state.homeMode) { _ in Task { await load() } }
             }
+            }
+        }
+    }
+    // 网易云登录账号：当前账号是网易云就用它，
+    // 不是就用最近登录的网易云账号（凭证从 Keychain 拿最新一份）
+    private var neteaseAccount: MusicAccount? {
+        guard state.accounts.contains(where: { $0.platform == "netease" })
+        else { return nil }
+        return AccountStore.account(for: "netease")
+    }
+    private var likedCardSongs: [Song] {
+        !accountLikedSongs.isEmpty ? accountLikedSongs : likedSongs
+    }
+    private var showLikedCard: Bool {
+        neteaseAccount != nil || !likedCardSongs.isEmpty
+    }
+    private var likedCardCover: String {
+        if let cover = state.accountLikedPlaylist?.cover,
+           !cover.isEmpty { return cover }
+        if let cover = state.likedPlaylist?.cover,
+           !cover.isEmpty { return cover }
+        return likedCardSongs.first?.cover ?? ""
+    }
+    private var hasBigCards: Bool {
+        showLikedCard || !playlists.isEmpty
+    }
+    @ViewBuilder
+    private func bigCard(title: String, cover: String,
+                         songs: [Song]) -> some View {
+        NavigationLink {
+            SongListView(title: title, cover: cover, songs: songs,
+                         loading: songs.isEmpty && extrasLoading,
+                         showPlayer: $showPlayer)
+        } label: {
+            bigCardLabel(title: title, cover: cover)
+        }
+        .buttonStyle(.plain)
+    }
+    private func bigCardLabel(title: String, cover: String) -> some View {
+        ZStack(alignment: .bottomLeading) {
+            CoverImage(url: cover, size: 280, cornerRadius: 18)
+            LinearGradient(
+                stops: [
+                    .init(color: .clear, location: 0.48),
+                    .init(color: .black.opacity(0.58), location: 1)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            Text(title)
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(.white)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .shadow(color: .black.opacity(0.35), radius: 4, y: 1)
+                .padding(18)
+        }
+        .frame(width: 280, height: 280, alignment: .bottomLeading)
+        .shadow(color: .black.opacity(0.08), radius: 12, y: 6)
+    }
+    /// 网易云登录后拿首页大图那几份：我喜欢/每日推荐/
+    /// 私人雷达/私人漫游/相似歌曲，账号或种子歌变了才重拿。
+    private func loadNeteaseExtras() async {
+        guard let account = neteaseAccount else {
+            if !extrasKey.isEmpty {
+                extrasKey = ""
+                accountLikedSongs = []; dailySongs = []
+                radarSongs = []; roamSongs = []; similarSongs = []
+            }
+            return
+        }
+        // 相似歌曲种子：正在播的网易云歌优先，
+        // 没有就用我喜欢/最近播放里第一首网易云歌
+        let seed = [player.current].compactMap { $0 }
+            .first { $0.source == "netease" }?.remoteId
+            ?? likedCardSongs.first { $0.source == "netease" }?.remoteId
+            ?? state.recent.first { $0.source == "netease" }?.remoteId
+            ?? ""
+        let key = "\(account.id)|\(seed)"
+        if extrasKey == key, !dailySongs.isEmpty { return }
+        extrasKey = key
+        extrasLoading = true
+        defer { extrasLoading = false }
+        async let daily = NeteaseDirect.dailySongs(account: account)
+        async let radar = NeteaseDirect.privateRadar(account: account)
+        async let roam = NeteaseDirect.personalRoam(account: account)
+        async let similar: [Song] = seed.isEmpty ? []
+            : await NeteaseDirect.similarSongs(account: account,
+                                               seedId: seed)
+        async let liked: [Song] = {
+            let pls = await ProviderAPI.playlists(account: account)
+            guard let pl = pls.first(where: { $0.liked }) else {
+                return []
+            }
+            return await ProviderAPI.playlistSongs(account: account,
+                                                  playlist: pl)
+        }()
+        let (d, r, ro, si, li) = await (daily, radar, roam, similar, liked)
+        guard extrasKey == key else { return }
+        if !li.isEmpty { accountLikedSongs = li }
+        if !d.isEmpty { dailySongs = d }
+        if !r.isEmpty { radarSongs = r }
+        if !ro.isEmpty { roamSongs = ro }
+        if !si.isEmpty { similarSongs = si }
+        similarSeedId = seed
+        // 每日推荐拿到了，今日推荐列表也用真日推，
+        // 不再用按歌手拼的那份
+        if !d.isEmpty {
+            recommend = d
+            HomeCache.saveRecommend(d, uid: state.uid)
+        }
+        // 相似种子当时还没有（我喜欢刚拿到），补拿一次
+        if seed.isEmpty, let first = li.first(where: {
+            $0.source == "netease"
+        }) {
+            let si2 = await NeteaseDirect.similarSongs(
+                account: account, seedId: first.remoteId)
+            if extrasKey == key, !si2.isEmpty {
+                similarSongs = si2
+                similarSeedId = first.remoteId
+                extrasKey = "\(account.id)|\(first.remoteId)"
             }
         }
     }
@@ -2062,6 +2195,8 @@ struct HomeView: View {
         }
         loading = true
         defer { loading = false }
+        // 网易云登录大图那几份并行拿，不挡主页其他部分
+        Task { await loadNeteaseExtras() }
         // 这次加载认准开始时的 UID：中途同步/登出/换号，
         // 旧那路拿回来的推荐不许再摆上来和新的一份打架
         let uid = state.uid
@@ -2102,14 +2237,23 @@ struct HomeView: View {
         // 默认推荐连请求都不发；没同步才拿默认推荐。
         // 拿到空的留缓存；今日推荐还空就隔一秒再试一次。
         for attempt in 0..<2 {
-            async let freshPlaylists = API.recommendPlaylists()
+            // 网易云登录后推荐歌单用每日推荐歌单，拿不到再退回公开推荐
+            let neAccount = neteaseAccount
+            async let freshPlaylists: [PlaylistInfo] = {
+                if let neAccount {
+                    let daily = await NeteaseDirect
+                        .recommendPlaylists(account: neAccount)
+                    if !daily.isEmpty { return daily }
+                }
+                return await API.recommendPlaylists()
+            }()
             let likedId = uid.isEmpty ? nil : state.likedPlaylist?.id
             async let freshLiked: [Song] = {
                 guard let likedId else { return [] }
                 return await API.playlistSongs(id: likedId).songs
             }()
             async let freshDefault: [Song] = {
-                guard uid.isEmpty else { return [] }
+                guard uid.isEmpty, neAccount == nil else { return [] }
                 return await API.recommendSongs()
             }()
             let pls = await freshPlaylists
@@ -2127,7 +2271,10 @@ struct HomeView: View {
                                        cover: pl.cover, songs: liked)
                 }
             }
-            if uid.isEmpty {
+            if neteaseAccount != nil {
+                // 登录后今日推荐用每日推荐接口（loadNeteaseExtras 里），
+                // 这里不再拿默认/风格推荐盖掉它
+            } else if uid.isEmpty {
                 let fresh = await freshDefault
                 guard state.uid == uid else { return }
                 if !fresh.isEmpty {
