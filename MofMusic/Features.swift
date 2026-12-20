@@ -3101,6 +3101,7 @@ struct WordLyricText: View {
 // 自签包可能送不进来；代码全接好，付费证书签就能通，
 // 免费自签还有 App Shortcuts 和应用内长按语音。
 
+#if false
 final class SiriMediaHandler: NSObject,
     INPlayMediaIntentHandling,
     INSearchForMediaIntentHandling,
@@ -3364,3 +3365,4 @@ final class SiriMediaHandler: NSObject,
         }
     }
 }
+#endif
