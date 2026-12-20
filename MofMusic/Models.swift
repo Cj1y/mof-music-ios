@@ -2242,9 +2242,9 @@ final class Player: ObservableObject {
 
     init() {
         setupRemoteCommands()
+        setupHeadphoneRoute()
     }
 
-#if false
     /// 摘下耳机自动暂停，戴上恢复播放。
     /// 只认耳机类输出（有线/蓝牙/AirPlay 耳机等）断开和接上，
     /// 扬声器、车载等普通路由变化不乱暂停。
@@ -2318,8 +2318,6 @@ final class Player: ObservableObject {
         interaction.groupIdentifier = "mofmusic.play"
         interaction.donate { _ in }
     }
-
-#endif
 
     func play(songs: [Song], startAt: Int) {
         guard !songs.isEmpty else { return }
@@ -2430,6 +2428,7 @@ final class Player: ObservableObject {
         QuickAction.refresh(isPlaying: true, hasCurrent: true)
         if !retrying {
             onSongPlayed?(song)
+            donatePlayIntent(song: song)
             loadingTask?.cancel()
             loadingTask = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
