@@ -7215,11 +7215,15 @@ private struct VoiceWordView: View {
             .foregroundColor(.white)
         .font(.system(size: fontSize, weight: .heavy))
         .tracking(-fontSize * 0.015)
-        .scaleEffect(tierScale, anchor: .leading)
+        // 识别反馈：居中缩放，新词出来放大最亮，
+        // 旧词逐层退小变淡；弹簧走，岛开着时
+        // 波纹驱动把刷新率抬到 120 帧，字跟着 120 帧动
+        .scaleEffect(tierScale, anchor: .center)
         .opacity(shown ? tierOpacity : 0)
         .blur(radius: shown ? 0 : 14)
         .offset(y: shown ? 0 : 8)
-        .animation(.easeOut(duration: 0.25), value: total)
+        .animation(.spring(response: 0.32,
+                           dampingFraction: 0.72), value: total)
         .onAppear {
             withAnimation(.timingCurve(0.22, 1, 0.36, 1,
                                        duration: 0.55)) {
@@ -7229,7 +7233,7 @@ private struct VoiceWordView: View {
     }
 }
 
-/// 词流式排版：左对齐一行行排，排不下折行，行距照小样 1.22 倍行高。
+/// 词流式排版：每行居中一行行排，排不下折行，行距照小样 1.22 倍行高。
 private struct VoiceFlowLayout: Layout {
     var lineSpacing: CGFloat
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews,
@@ -7252,20 +7256,30 @@ private struct VoiceFlowLayout: Layout {
     }
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize,
                        subviews: Subviews, cache: inout ()) {
-        var x = bounds.minX
-        var y = bounds.minY
-        var rowH: CGFloat = 0
+        // 先分行量出每行多宽，再整行居中摆：
+        // 识别字在波形上方居中，不再靠左
+        var rows: [[(LayoutSubview, CGSize)]] = [[]]
+        var rowW: CGFloat = 0
         for sub in subviews {
             let size = sub.sizeThatFits(.unspecified)
-            if x > bounds.minX, x + size.width > bounds.maxX {
-                x = bounds.minX
-                y += rowH + lineSpacing
-                rowH = 0
+            if rowW > 0, rowW + size.width > bounds.width {
+                rows.append([])
+                rowW = 0
             }
-            sub.place(at: CGPoint(x: x, y: y),
-                      proposal: ProposedViewSize(size))
-            x += size.width
-            rowH = max(rowH, size.height)
+            rows[rows.count - 1].append((sub, size))
+            rowW += size.width
+        }
+        var y = bounds.minY
+        for row in rows {
+            let width = row.reduce(CGFloat(0)) { $0 + $1.1.width }
+            let rowH = row.map { $0.1.height }.max() ?? 0
+            var x = bounds.minX + max(0, (bounds.width - width) / 2)
+            for (sub, size) in row {
+                sub.place(at: CGPoint(x: x, y: y),
+                          proposal: ProposedViewSize(size))
+                x += size.width
+            }
+            y += rowH + lineSpacing
         }
     }
 }
@@ -7367,7 +7381,7 @@ private struct VoiceIslandView: View {
     private var content: some View {
         // 岛里只留语音字和底部中间一条白波纹：
         // 不要麦克风图标，不要右上角蓝色波纹
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .center, spacing: 10) {
             VoiceFlowLayout(lineSpacing: 6) {
                 ForEach(Array(tokens.enumerated()), id: \.offset) {
                     index, token in
@@ -7375,27 +7389,97 @@ private struct VoiceIslandView: View {
                                   index: index, total: tokens.count)
                 }
             }
-            // 识别字默认靠下，贴近底部波纹
-            .frame(height: 74, alignment: .bottomLeading)
+            // 识别字在波形上方居中，默认靠下贴近波纹
+            .frame(maxWidth: .infinity)
+            .frame(height: 74, alignment: .bottom)
             .clipped()
             Spacer(minLength: 0)
             ZStack {
-                // 白波纹在底部正中间，随声音动
-                HStack(alignment: .center, spacing: 3) {
-                    ForEach(Array(voice.levels.suffix(12).enumerated()),
-                            id: \.offset) { _, level in
-                        Capsule()
-                            .fill(.white.opacity(0.9))
-                            .frame(width: 3,
-                                   height: 4 + level * 16)
-                    }
-                }
-                .frame(height: 20)
+                // 白波纹在底部正中间，随声音动，120 帧走
+                VoiceWaveformView()
             }
             .frame(maxWidth: .infinity)
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 16)
         .shadow(color: .black.opacity(0.32), radius: 2, x: 0, y: 0.5)
+    }
+}
+
+/// 岛底白波纹 120 帧驱动：录音回调一秒只来四十多次，
+/// 波纹直接跟着它跳就是四十多帧、看着一顿一顿。
+/// 这里挂 CADisplayLink 要 120 帧（preferred 120，
+/// Info.plist 已放开上限），每帧把 12 根柱子往最新
+/// 音量值上靠：涨得快、落得慢一点，按真实帧间隔算，
+/// 60 帧屏上速度也一样。样子没变：还是底部正中间
+/// 12 根白柱子，宽 3、间距 3、高 4 + 音量 * 16。
+/// 岛关掉视图消失就撤驱动，不常驻耗电。
+private final class VoiceWaveDriver: ObservableObject {
+    @Published var shown: [CGFloat] =
+        Array(repeating: 0.08, count: 12)
+    private var link: CADisplayLink?
+    private var lastTime: CFTimeInterval = 0
+
+    func start() {
+        guard link == nil else { return }
+        lastTime = 0
+        let link = CADisplayLink(target: self,
+                                 selector: #selector(tick(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(
+            minimum: 80, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    func stop() {
+        link?.invalidate()
+        link = nil
+        lastTime = 0
+    }
+
+    @objc private func tick(_ link: CADisplayLink) {
+        let now = link.timestamp
+        let dt = lastTime == 0 ? 1.0 / 120
+            : min(max(now - lastTime, 1.0 / 240), 1.0 / 30)
+        lastTime = now
+        // 驱动在主 RunLoop 上跑，读最新音量不用跳线程
+        let levels = MainActor.assumeIsolated {
+            VoiceInput.shared.levels
+        }
+        var target = Array(levels.suffix(12))
+        while target.count < 12 { target.insert(0.08, at: 0) }
+        var next = shown
+        var moved = false
+        for i in next.indices {
+            // 涨 35ms、落 90ms 的时间常数：跟手又不跳
+            let tau = target[i] > next[i] ? 0.035 : 0.09
+            let alpha = CGFloat(1 - exp(-dt / tau))
+            let value = next[i] + (target[i] - next[i]) * alpha
+            if abs(value - next[i]) > 0.0005 { moved = true }
+            next[i] = value
+        }
+        // 静下来就不刷视图，驱动只在岛开着时挂着
+        if moved { shown = next }
+    }
+}
+
+/// 岛底白波纹：只观察自己的 120 帧驱动，
+/// 每帧只重画这 12 根柱子，不带动整个岛。
+private struct VoiceWaveformView: View {
+    @StateObject private var driver = VoiceWaveDriver()
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 3) {
+            ForEach(Array(driver.shown.enumerated()),
+                    id: \.offset) { _, level in
+                Capsule()
+                    .fill(.white.opacity(0.9))
+                    .frame(width: 3,
+                           height: 4 + level * 16)
+            }
+        }
+        .frame(height: 20)
+        .onAppear { driver.start() }
+        .onDisappear { driver.stop() }
     }
 }
