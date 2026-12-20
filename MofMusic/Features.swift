@@ -3230,14 +3230,19 @@ final class SiriMediaHandler: NSObject,
 
     // MARK: 搜索
 
-    func resolveMediaSearch(
+    func resolveMediaItems(
         for intent: INSearchForMediaIntent,
         with completion: @escaping @Sendable (
-            INSearchForMediaMediaSearchResolutionResult) -> Void) {
-        if let search = intent.mediaSearch {
-            completion(.success(with: search))
-        } else {
-            completion(.needsValue())
+            [INSearchForMediaMediaItemResolutionResult]) -> Void) {
+        if let items = intent.mediaItems, !items.isEmpty {
+            completion(.successes(with: items))
+            return
+        }
+        let query = queryText(intent.mediaSearch)
+        Task {
+            let songs = await self.searchSongs(query)
+            completion(.successes(
+                with: songs.prefix(20).map { self.mediaItem($0) }))
         }
     }
 
