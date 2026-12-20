@@ -6905,12 +6905,22 @@ struct VoiceOverlay: View {
         return result.isEmpty ? [text] : result
     }
 
+    /// 岛顶离屏顶多远，按安全区认机型
+    private func islandTopOffset(safeTop: CGFloat) -> CGFloat {
+        let wantTop: CGFloat
+        if safeTop >= 50 { wantTop = 11 }
+        else if safeTop >= 40 { wantTop = safeTop + 8 }
+        else { wantTop = 12 }
+        // VStack 本身在安全区里、已垫 11，补差到想要的位置
+        return wantTop - safeTop - 11
+    }
+
     var body: some View {
         if voice.active {
             GeometryReader { geo in
                 ZStack {
-                    Color.black.opacity(0.18)
-                        .ignoresSafeArea()
+                    // 背景不变黑，岛下半玻璃直接透出底下内容
+                    Color.clear
                     VStack {
                         // 语音字和波形都在展开的岛里面，
                         // 不再在屏幕下方另摆一套
@@ -6918,11 +6928,12 @@ struct VoiceOverlay: View {
                             tokens: tokens,
                             maxWidth: geo.size.width - 16)
                             .padding(.top, 11)
-                            // 有灵动岛的机型：顶对准真岛
-                            // （屏顶 11）贴硬件展开，
-                            // 不是在岛下面另摆一个胶囊
-                            .offset(y: geo.safeAreaInsets.top >= 50
-                                    ? -geo.safeAreaInsets.top : 0)
+                            // 按机型适配岛位置：灵动岛机型
+                            // （安全区约 59）顶对准真岛屏顶 11
+                            // 贴硬件；刘海机型（约 47）摆刘海
+                            // 下方；无刘海摆屏顶 12
+                            .offset(y: islandTopOffset(
+                                safeTop: geo.safeAreaInsets.top))
                         Spacer()
                     }
                 }
