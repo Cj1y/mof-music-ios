@@ -809,6 +809,13 @@ struct MiniPlayer: View {
     /// 左右滑切歌时信息跟手拖的距离；封面不拖，原位刷新
     @State private var infoDragX: CGFloat = 0
     @State private var swipeDirection: CGFloat = -1
+    private var infoTransition: AnyTransition {
+        let insertion: Edge = swipeDirection < 0 ? .trailing : .leading
+        let removal: Edge = swipeDirection < 0 ? .leading : .trailing
+        return .asymmetric(
+            insertion: .move(edge: insertion).combined(with: .opacity),
+            removal: .move(edge: removal).combined(with: .opacity))
+    }
     /// 量迷你封面真位置。播放页开着也要量：竖屏打开再转
     /// 横屏，底下迷你栏已经横屏排好，不量的话收回时还拿
     /// 竖屏旧位置（或估的位置）落，横屏落点就不准。
@@ -854,11 +861,7 @@ struct MiniPlayer: View {
                 .id(song.key)
                 .offset(x: infoDragX)
                 .opacity(Double(1 - min(abs(infoDragX) / 220, 0.45)))
-                .transition(.asymmetric(
-                    insertion: .move(edge: swipeDirection < 0
-                        ? Edge.trailing : Edge.leading).combined(with: .opacity),
-                    removal: .move(edge: swipeDirection < 0
-                        ? Edge.leading : Edge.trailing).combined(with: .opacity)))
+                .transition(infoTransition)
                 Spacer()
                 Button { player.toggle() } label: {
                     PlayPauseIcon(isPlaying: player.isPlaying, size: 20)
