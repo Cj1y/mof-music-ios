@@ -8239,6 +8239,7 @@ final class AppState: ObservableObject {
     @Published var accounts: [MusicAccount] = AccountStore.all()
     @Published var activeAccountId: String = AccountStore.active()?.id ?? ""
     @Published var accountPlaylists: [PlaylistInfo] = []
+    @Published var accountLikedSongs: [Song] = []
     @Published var accountLikedKeys: Set<String> = []
     @Published var accountLoading = false
     private var accountEpoch = 0
@@ -8255,7 +8256,7 @@ final class AppState: ObservableObject {
     func refreshAccountData() {
         refreshAccounts()
         guard let account = activeAccount else {
-            accountPlaylists = []; accountLikedKeys = []; return
+            accountPlaylists = []; accountLikedSongs = []; accountLikedKeys = []; return
         }
         accountEpoch += 1
         let epoch = accountEpoch
@@ -8269,6 +8270,9 @@ final class AppState: ObservableObject {
                 let songs = await ProviderAPI.playlistSongs(
                     account: account, playlist: liked)
                 guard epoch == self.accountEpoch else { return }
+                // 「我的」页我喜欢直接摆这份，不再只留 key
+                // 害得登录同步了那边还是本地空收藏
+                self.accountLikedSongs = songs
                 self.accountLikedKeys = Set(songs.map { $0.key })
             }
         }
@@ -8276,6 +8280,7 @@ final class AppState: ObservableObject {
     func switchAccount(_ account: MusicAccount) {
         AccountStore.setActive(id: account.id)
         accountPlaylists = []
+        accountLikedSongs = []
         accountLikedKeys = []
         // 搜索默认跟随当前账号平台
         if !selectedSources.contains(account.platform) {
@@ -8296,7 +8301,7 @@ final class AppState: ObservableObject {
     func removeAccount(_ account: MusicAccount) {
         AccountStore.remove(id: account.id)
         if activeAccountId == account.id {
-            accountPlaylists = []; accountLikedKeys = []
+            accountPlaylists = []; accountLikedSongs = []; accountLikedKeys = []
         }
         refreshAccountData()
         showToast("已退出该账号")
@@ -8432,6 +8437,10 @@ final class AppState: ObservableObject {
         if AccountStore.account(for: song.source) != nil {
             if nowLiked { accountLikedKeys.insert(song.key) }
             else { accountLikedKeys.remove(song.key) }
+            if activeAccount?.platform == song.source {
+                accountLikedSongs.removeAll { $0.key == song.key }
+                if nowLiked { accountLikedSongs.insert(song, at: 0) }
+            }
             Task { [weak self] in
                 let ok = await ProviderAPI.setLiked(
                     song: song, liked: nowLiked)

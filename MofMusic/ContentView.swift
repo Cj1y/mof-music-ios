@@ -3375,6 +3375,54 @@ struct FlowChips: View {
 
 // MARK: - 我的 / 设置 / 同步
 
+/// 「我的」页我喜欢：摆同步来的那份。
+/// 以前直接摆本地 favorites，登录/UID 同步了这边还是空的。
+/// 当前账号我喜欢优先，拿不到退 UID 同步歌单，再退本地收藏。
+struct MineLikedView: View {
+    @EnvironmentObject var state: AppState
+    @Binding var showPlayer: Bool
+    @State private var syncedSongs: [Song] = []
+    @State private var loading = false
+    private var songs: [Song] {
+        if !state.accountLikedSongs.isEmpty { return state.accountLikedSongs }
+        if !syncedSongs.isEmpty { return syncedSongs }
+        return state.favorites
+    }
+    private var cover: String {
+        if let c = state.accountLikedPlaylist?.cover, !c.isEmpty { return c }
+        if let c = state.likedPlaylist?.cover, !c.isEmpty { return c }
+        return songs.first?.cover ?? ""
+    }
+    var body: some View {
+        SongListView(title: "我喜欢的音乐", cover: cover, songs: songs,
+                     loading: (loading || state.accountLoading) && songs.isEmpty,
+                     showPlayer: $showPlayer)
+            .task(id: "\(state.activeAccountId)|\(state.uid)") {
+                await load()
+            }
+    }
+    private func load() async {
+        // 账号我喜欢还没拿到就再拉一次，拿到后 state 变了列表自己换
+        if state.activeAccount != nil, state.accountLikedSongs.isEmpty,
+           !state.accountLoading {
+            state.refreshAccountData()
+        }
+        guard let pl = state.likedPlaylist else { return }
+        let uid = state.uid
+        if syncedSongs.isEmpty,
+           let cached = await PlaylistCache.load("pl-\(pl.id)") {
+            if state.uid == uid { syncedSongs = cached.songs }
+        }
+        loading = syncedSongs.isEmpty
+        let fresh = await API.playlistSongs(id: pl.id)
+        loading = false
+        guard state.uid == uid, !fresh.songs.isEmpty else { return }
+        syncedSongs = fresh.songs
+        PlaylistCache.save(key: "pl-\(pl.id)", name: pl.name,
+                           cover: pl.cover, songs: fresh.songs)
+    }
+}
+
 struct MineView: View {
     @EnvironmentObject var state: AppState
     @Binding var showPlayer: Bool
@@ -3435,8 +3483,7 @@ struct MineView: View {
                         .padding(.top, 8)
                         VStack(spacing: 0) {
                             NavigationLink {
-                                SongListView(title: "我喜欢的音乐", cover: state.favorites.first?.cover ?? "",
-                                             songs: state.favorites, showPlayer: $showPlayer)
+                                MineLikedView(showPlayer: $showPlayer)
                             } label: {
                                 menuRow("我喜欢的音乐")
                             }
