@@ -7308,16 +7308,11 @@ private struct VoiceIslandView: View {
                                   index: index, total: tokens.count)
                 }
             }
-            .frame(height: 74, alignment: .topLeading)
+            // 识别字默认靠下，贴近底部波纹
+            .frame(height: 74, alignment: .bottomLeading)
             .clipped()
             Spacer(minLength: 0)
             ZStack {
-                HStack(spacing: 8) {
-                    Text(voice.cancelArmed ? "松手取消" : "松手结束 · 上滑取消")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(voice.cancelArmed ? .red : .white)
-                    Spacer()
-                }
                 // 白波纹在底部正中间，随声音动
                 HStack(alignment: .center, spacing: 3) {
                     ForEach(Array(voice.levels.suffix(12).enumerated()),
@@ -7330,6 +7325,7 @@ private struct VoiceIslandView: View {
                 }
                 .frame(height: 20)
             }
+            .frame(maxWidth: .infinity)
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 16)
