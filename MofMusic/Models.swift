@@ -3768,9 +3768,10 @@ enum KugouDirect {
     static func qrStart() async -> (key: String, url: String)? {
         let text = "https://h5.kugou.com/apps/loginQRCode/html/index.html?appid=\(appid)&"
         guard let (json, _) = await request(
-            "/v2/qrcode", base: "https://login-user.kugou.com", web: true,
+            "/v2/qrcode", base: "https://login-user.kugou.com",
             params: ["appid": "1001", "type": "1", "plat": "4",
                      "qrcode_txt": text, "srcappid": "2919"],
+            web: true,
             headers: ["User-Agent": browserUA,
                       "x-router": "login-user.kugou.com"],
             anonymous: true) else { return nil }
@@ -3782,9 +3783,10 @@ enum KugouDirect {
     static func qrPoll(key: String) async -> (Int, MusicAccount?) {
         guard let (json, _) = await request(
             "/v2/get_userinfo_qrcode",
-            base: "https://login-user.kugou.com", web: true,
+            base: "https://login-user.kugou.com",
             params: ["plat": "4", "appid": appid, "srcappid": "2919",
                      "qrcode": key],
+            web: true,
             headers: ["User-Agent": browserUA,
                       "x-router": "login-user.kugou.com"],
             anonymous: true) else { return (0, nil) }
@@ -6220,16 +6222,17 @@ enum QQLogin {
         let key = UUID().uuidString
         qqJar.cookies[key] = [:]
         let url = "https://ssl.ptlogin2.qq.com/ptqrshow?appid=716027609&e=2&l=M&s=3&d=72&v=4&t=0.1&daid=383&pt_3rd_aid=100497308"
-        guard let (_, resp) = await raw(
+        guard let (imageData, resp) = await raw(
             url, jar: qqJar, key: key,
             referer: "https://xui.ptlogin2.qq.com/") else { return nil }
         collect(into: &qqJar, key: key, resp: resp)
         guard let qrsig = qqJar.cookies[key]?["qrsig"], !qrsig.isEmpty
         else { return nil }
-        // 二维码内容就是 ptqrshow 的图片；给扫码页拼一个可扫地址：
-        // QQ 扫 ptlogin 二维码图片内容无法从链接还原，这里把图片地址
-        // 作为扫码链接展示（登录页用图片二维码渲染这个地址）。
-        return (key, url)
+        // ptqrshow 回的就是二维码图片本身（和 qrsig 绑定），
+        // 把图片数据给登录页直接显示，不能拿链接再生成二维码。
+        guard !imageData.isEmpty else { return nil }
+        return (key, "data:image/png;base64,"
+                + imageData.base64EncodedString())
     }
     static func qqPoll(key: String) async -> (Int, MusicAccount?) {
         guard let qrsig = qqJar.cookies[key]?["qrsig"] else { return (2, nil) }
@@ -8233,6 +8236,7 @@ final class AppState: ObservableObject {
     }
 
     func toggleFavorite(_ song: Song) {
+        let intendedLiked = !isFavorite(song)
         if favTarget == "liked" {
             if isFavorite(song) {
                 favorites.removeAll { $0.key == song.key }
@@ -8256,7 +8260,7 @@ final class AppState: ObservableObject {
         pushCloud()
         // 同步到歌曲所在平台的「我喜欢」（有该平台账号才同步，
         // 失败只提示，不回滚本地）
-        let nowLiked = isFavorite(song)
+        let nowLiked = intendedLiked
         if AccountStore.account(for: song.source) != nil {
             if nowLiked { accountLikedKeys.insert(song.key) }
             else { accountLikedKeys.remove(song.key) }

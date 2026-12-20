@@ -8158,6 +8158,14 @@ struct LoginSheet: View {
         }
     }
     private func qrImage(_ text: String) -> UIImage? {
+        // QQ 扫码给的是二维码图片本身（data URL），直接显示
+        if text.hasPrefix("data:image"),
+           let comma = text.firstIndex(of: ","),
+           let data = Data(base64Encoded:
+               String(text[text.index(after: comma)...])),
+           let image = UIImage(data: data) {
+            return image
+        }
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(text.utf8)
         filter.correctionLevel = "M"
