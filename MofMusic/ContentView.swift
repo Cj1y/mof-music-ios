@@ -799,7 +799,6 @@ struct DockView: View {
     }
 }
 
-#if false
 /// 迷你控件左右滑切歌：系统槽位里 SwiftUI 的 DragGesture
 /// 被系统玻璃/底栏手势吞掉，滑了没反应。改在窗口上挂
 /// UIKit 平移手势，只认落在迷你胶囊框里的触摸，横向滑
@@ -892,8 +891,6 @@ struct MiniSwipeInstaller: UIViewRepresentable {
     }
 }
 
-#endif
-
 struct MiniPlayer: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
@@ -977,6 +974,41 @@ struct MiniPlayer: View {
             .modifier(MiniGlassBackground(enabled: !inAccessory))
             .contentShape(Capsule())
             .onTapGesture { showPlayer = true }
+            .background {
+                GeometryReader { g in
+                    Color.clear
+                        .onAppear {
+                            MiniSwipeFrame.frame = g.frame(in: .global)
+                        }
+                        .onChange(of: g.frame(in: .global)) {
+                            MiniSwipeFrame.frame = $0
+                        }
+                }
+            }
+            .background {
+                MiniSwipeInstaller(
+                    onDrag: { dx in
+                        swipeDirection = dx < 0 ? -1 : 1
+                        infoDragX = max(-90, min(90, dx * 0.55))
+                    },
+                    onEnd: { dx in
+                        if dx <= -44 {
+                            swipeDirection = -1
+                            infoDragX = 0
+                            player.next()
+                        } else if dx >= 44 {
+                            swipeDirection = 1
+                            infoDragX = 0
+                            player.previous(force: true)
+                        } else {
+                            withAnimation(.spring(
+                                response: 0.32, dampingFraction: 0.86)) {
+                                infoDragX = 0
+                            }
+                        }
+                    })
+                .frame(width: 0, height: 0)
+            }
         } else {
             // 没歌不摆播放控件；语音入口在右下角搜索长按
             EmptyView()
@@ -1324,7 +1356,6 @@ struct SongCardList: View {
     }
 }
 
-#if false
 /// 播放列表专用：切模式换顺序时不整单一次全画。
 /// 先只摆当前歌附近几十首，马上能上下滑；滑到离已摆
 /// 边缘还十几首时就提前往那个方向补一大段，滚动跟得上；
@@ -1473,8 +1504,6 @@ struct QueueWindowList: View {
         }
     }
 }
-
-#endif
 
 struct SectionHead: View {
     let title: String
@@ -4932,15 +4961,22 @@ struct PlayerView: View {
                     // 点歌按打乱顺序对应的原下标跳。切模式不整单
                     // 一次全画：先摆当前歌附近，滚动提前补，
                     // 后台静默依次补完（见 QueueWindowList）。
-                    SongCardList(songs: player.displayQueue,
-                                 showPlayer: .constant(false),
-                                 onTapIndex: { i in
-                                     let order = player.queueOrder
-                                     if order.indices.contains(i) {
-                                         player.jump(to: order[i])
-                                     }
-                                     showQueue = false
-                                 })
+                    QueueWindowList(
+                        songs: player.queue,
+                        order: player.queueOrder,
+                        currentPos: player.queueOrder
+                            .firstIndex(of: player.index) ?? 0,
+                        version: player.queueOrderVersion,
+                        onTapIndex: { i in
+                            let order = player.queueOrder
+                            if order.indices.contains(i) {
+                                player.jump(to: order[i])
+                            }
+                            showQueue = false
+                        },
+                        onOrderReset: {
+                            scrollQueueToCurrent(proxy)
+                        })
                         .padding(.horizontal, 16).padding(.top, 12)
                         .padding(.bottom, 84)
                 }
@@ -7003,9 +7039,125 @@ private struct VoiceIslandView: View {
     let tokens: [String]
     let maxWidth: CGFloat
     let closing: Bool
+    @ObservedObject var voice = VoiceInput.shared
+    @State private var expanded = false
+    @State private var contentShown = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var width: CGFloat { expanded ? maxWidth : 126 }
+    private var height: CGFloat { expanded ? 174 : 37 }
+    private var corner: CGFloat { expanded ? 48 : 18 }
+
     var body: some View {
-        RoundedRectangle(cornerRadius: 48, style: .continuous)
-            .fill(.black.opacity(0.85))
-            .frame(width: maxWidth, height: 174)
+        ZStack {
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .fill(.ultraThinMaterial)
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .fill(LinearGradient(
+                    stops: [
+                        .init(color: .black, location: 0),
+                        .init(color: .black, location: 0.369),
+                        .init(color: .black.opacity(0.82), location: 0.55),
+                        .init(color: .black.opacity(0.48), location: 0.72),
+                        .init(color: .black.opacity(0.18), location: 1),
+                    ],
+                    startPoint: .top, endPoint: .bottom))
+            content
+                .frame(width: maxWidth, height: 174)
+                .opacity(contentShown ? 1 : 0)
+                .offset(y: contentShown ? 0 : 6)
+        }
+        .frame(width: width, height: height)
+        .clipShape(RoundedRectangle(cornerRadius: corner,
+                                    style: .continuous))
+        .shadow(color: .blue.opacity(expanded ? 0.35 : 0),
+                radius: 18, x: 0, y: 0)
+        .onAppear {
+            if reduceMotion {
+                expanded = true
+                contentShown = true
+            } else {
+                withAnimation(.spring(response: 0.54,
+                                      dampingFraction: 0.78)) {
+                    expanded = true
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        contentShown = true
+                    }
+                }
+            }
+        }
+        .onChange(of: closing) { isClosing in
+            guard isClosing else { return }
+            if reduceMotion {
+                contentShown = false
+                expanded = false
+            } else {
+                withAnimation(.easeOut(duration: 0.1)) {
+                    contentShown = false
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                    withAnimation(.spring(response: 0.44,
+                                          dampingFraction: 0.86)) {
+                        expanded = false
+                    }
+                }
+            }
+        }
+    }
+
+    private var content: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(.black.opacity(0.55))
+                    .frame(width: 44, height: 44)
+                    .overlay {
+                        Image(systemName: "mic.fill")
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(.green)
+                    }
+                Spacer()
+                HStack(alignment: .center, spacing: 3) {
+                    ForEach(Array(voice.levels.suffix(18).enumerated()),
+                            id: \.offset) { _, level in
+                        Capsule()
+                            .fill(.blue)
+                            .frame(width: 3,
+                                   height: 6 + level * 30)
+                    }
+                }
+                .frame(height: 36)
+            }
+            VoiceFlowLayout(lineSpacing: 6) {
+                ForEach(Array(tokens.enumerated()), id: \.offset) {
+                    index, token in
+                    VoiceWordView(token: token, fontSize: 25,
+                                  index: index, total: tokens.count)
+                }
+            }
+            .frame(height: 74, alignment: .topLeading)
+            .clipped()
+            HStack(spacing: 8) {
+                HStack(alignment: .center, spacing: 3) {
+                    ForEach(Array(voice.levels.suffix(12).enumerated()),
+                            id: \.offset) { _, level in
+                        Capsule()
+                            .fill(.white.opacity(0.9))
+                            .frame(width: 3,
+                                   height: 4 + level * 16)
+                    }
+                }
+                .frame(height: 20)
+                Text(voice.cancelArmed ? "松手取消" : "松手结束 · 上滑取消")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(voice.cancelArmed ? .red : .white)
+                Spacer()
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+        .shadow(color: .black.opacity(0.32), radius: 2, x: 0, y: 0.5)
     }
 }
