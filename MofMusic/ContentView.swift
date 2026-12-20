@@ -4222,9 +4222,9 @@ private struct FlyingCoverMaskModifier: ViewModifier {
         if minimal, landscape {
             content.mask {
                 LinearGradient(
-                    stops: ([(1, 0.52), (0.90, 0.63), (0.70, 0.73),
-                            (0.44, 0.82), (0.20, 0.90), (0.06, 0.96),
-                            (0, 1)] as [(Double, CGFloat)]).map {
+                    stops: ([(1, 0.44), (0.92, 0.56), (0.76, 0.67),
+                            (0.55, 0.77), (0.34, 0.86), (0.16, 0.93),
+                            (0.05, 0.97), (0, 1)] as [(Double, CGFloat)]).map {
                         .init(color: .black.opacity($0.0),
                               location: 1 - (1 - $0.1) * (1 - p))
                     },
@@ -4233,12 +4233,14 @@ private struct FlyingCoverMaskModifier: ViewModifier {
         } else if minimal {
             content.mask {
                 LinearGradient(
-                    stops: ([(0, 0), (0.10, 0.04), (0.32, 0.09),
-                            (0.62, 0.15), (0.86, 0.20), (1, 0.26)] as [(Double, CGFloat)]).map {
+                    stops: ([(0, 0), (0.05, 0.05), (0.16, 0.11),
+                            (0.36, 0.17), (0.62, 0.23), (0.85, 0.28),
+                            (1, 0.33)] as [(Double, CGFloat)]).map {
                         .init(color: .black.opacity($0.0),
                               location: $0.1 * (1 - p))
-                    } + ([(1, 0.58), (0.88, 0.70), (0.62, 0.80),
-                         (0.34, 0.89), (0.12, 0.96), (0, 1)] as [(Double, CGFloat)]).map {
+                    } + ([(1, 0.50), (0.86, 0.64), (0.62, 0.75),
+                         (0.38, 0.84), (0.18, 0.92), (0.06, 0.97),
+                         (0, 1)] as [(Double, CGFloat)]).map {
                         .init(color: .black.opacity($0.0),
                               location: 1 - (1 - $0.1) * (1 - p))
                     },
@@ -4263,10 +4265,13 @@ private struct FlyingCoverModifier: AnimatableModifier {
     var showLyrics: Bool
     var screenWidth: CGFloat
     var screenHeight: CGFloat
+    /// 动态模糊开关量：下滑跟手时 0（不模糊），
+    /// 松手飞回/收回时动画到 1（动态模糊慢慢进来）
+    var blurScale: Double = 1
 
-    var animatableData: Double {
-        get { p }
-        set { p = newValue }
+    var animatableData: AnimatablePair<Double, Double> {
+        get { AnimatablePair(p, blurScale) }
+        set { p = newValue.first; blurScale = newValue.second }
     }
 
     func body(content: Content) -> some View {
@@ -4283,7 +4288,9 @@ private struct FlyingCoverModifier: AnimatableModifier {
             / max(sx, 0.01)
         // 动态模糊：飞得最快时最糊，起落两头清晰，
         // 打开回落都一样；模糊量按屏幕像素算，不随缩放变
-        let blur = CGFloat(sin(Double(pp) * .pi) * 13 / max(Double(sx), 0.08))
+        let blur = CGFloat(sin(Double(pp) * .pi) * 13
+                           * min(max(blurScale, 0), 1)
+                           / max(Double(sx), 0.08))
         return content
             .frame(width: big.width, height: big.height)
             .blur(radius: min(blur, 70))
@@ -4363,6 +4370,8 @@ struct PlayerView: View {
     @State private var flyOpening = false
     @State private var flyCloseDur: Double = 0.34
     @State private var flySettling = false
+    /// 手指正下滑跟手：这时封面不模糊，松手才动态模糊
+    @State private var flyDragging = false
     // 飞的起落点照网页 beginCoverMorph 量一次冻住，整段飞
     // 不再重读：以前每帧重读迷你位置，全屏呈现后底下迷你栏
     // 被系统盖住做动画，量到的框一边飞一边漂、宽高还不等，
@@ -4887,6 +4896,7 @@ struct PlayerView: View {
         guard seq == flySeq, flyVisible, flyClosing else { return }
         MorphFrameRateDriver.shared.run(seconds: flyCloseDur + 0.15)
         withAnimation(morphAnimation(opening: false)) {
+            flyDragging = false
             morphP = 1
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + flyCloseDur) {
@@ -4910,6 +4920,7 @@ struct PlayerView: View {
         flyClosing = false
         flyOpening = false
         flySettling = false
+        flyDragging = true
         captureFlyFramesIfNeeded()
         if !state.miniCoverHiddenForFly {
             state.miniCoverHiddenForFly = true
@@ -4935,6 +4946,7 @@ struct PlayerView: View {
         flySeq += 1
         let seq = flySeq
         flyClosing = false
+        flyDragging = false
         let dur = 0.34 + 0.14 * morphP
         MorphFrameRateDriver.shared.run(seconds: dur + 0.15)
         withAnimation(morphAnimation(opening: true)) {
@@ -4977,7 +4989,8 @@ struct PlayerView: View {
             .modifier(FlyingCoverModifier(
                 p: morphP, big: big, mini: mini, minimal: minimal,
                 landscape: landscapeNow, showLyrics: showLyrics,
-                screenWidth: screenWidth, screenHeight: screenHeight))
+                screenWidth: screenWidth, screenHeight: screenHeight,
+                blurScale: flyDragging ? 0 : 1))
             .allowsHitTesting(false)
             .onAppear {
                 // 先让首帧真画出来（打开在控件位、关闭在
@@ -5199,16 +5212,18 @@ struct PlayerView: View {
                             // 渐隐照网页多段曲线
                             LinearGradient(stops: [
                                 .init(color: .clear, location: 0),
-                                .init(color: .black.opacity(0.10), location: 0.04),
-                                .init(color: .black.opacity(0.32), location: 0.09),
-                                .init(color: .black.opacity(0.62), location: 0.15),
-                                .init(color: .black.opacity(0.86), location: 0.20),
-                                .init(color: .black, location: 0.26),
-                                .init(color: .black, location: 0.58),
-                                .init(color: .black.opacity(0.88), location: 0.70),
-                                .init(color: .black.opacity(0.62), location: 0.80),
-                                .init(color: .black.opacity(0.34), location: 0.89),
-                                .init(color: .black.opacity(0.12), location: 0.96),
+                                .init(color: .black.opacity(0.05), location: 0.05),
+                                .init(color: .black.opacity(0.16), location: 0.11),
+                                .init(color: .black.opacity(0.36), location: 0.17),
+                                .init(color: .black.opacity(0.62), location: 0.23),
+                                .init(color: .black.opacity(0.85), location: 0.28),
+                                .init(color: .black, location: 0.33),
+                                .init(color: .black, location: 0.50),
+                                .init(color: .black.opacity(0.86), location: 0.64),
+                                .init(color: .black.opacity(0.62), location: 0.75),
+                                .init(color: .black.opacity(0.38), location: 0.84),
+                                .init(color: .black.opacity(0.18), location: 0.92),
+                                .init(color: .black.opacity(0.06), location: 0.97),
                                 .init(color: .clear, location: 1),
                             ], startPoint: .top, endPoint: .bottom)
                         }
@@ -5953,7 +5968,7 @@ struct PlayerView: View {
                                    size: 360,
                                cornerRadius: 0, onDark: true,
                                maxPixelCap: 480, minPixel: 360)
-                        .blur(radius: 26)
+                        .blur(radius: minimal ? 38 : 26)
                         .drawingGroup()
                         .transaction { $0.animation = nil }
                         // 小图放大铺满屏，虚化后看不出
@@ -5961,9 +5976,18 @@ struct PlayerView: View {
                         .opacity(minimal ? 0.75 : 0.6)
                         .frame(width: w, height: h)
                         .clipped()
-                    LinearGradient(colors: [.black.opacity(0.12),
-                                            .black.opacity(0.28),
-                                            .black.opacity(0.58)],
+                    // 极简过渡拉长多段缓曲线，封面边融进背景
+                    // 不出一道线；经典照旧三段
+                    LinearGradient(stops: minimal
+                        ? [.init(color: .black.opacity(0.04), location: 0),
+                           .init(color: .black.opacity(0.10), location: 0.22),
+                           .init(color: .black.opacity(0.20), location: 0.45),
+                           .init(color: .black.opacity(0.34), location: 0.68),
+                           .init(color: .black.opacity(0.50), location: 0.86),
+                           .init(color: .black.opacity(0.62), location: 1)]
+                        : [.init(color: .black.opacity(0.12), location: 0),
+                           .init(color: .black.opacity(0.28), location: 0.5),
+                           .init(color: .black.opacity(0.58), location: 1)],
                                    startPoint: .top, endPoint: .bottom)
                 }
             }
@@ -6039,12 +6063,13 @@ struct PlayerView: View {
                     }
                     .mask {
                         LinearGradient(stops: [
-                            .init(color: .black, location: 0.52),
-                            .init(color: .black.opacity(0.90), location: 0.63),
-                            .init(color: .black.opacity(0.70), location: 0.73),
-                            .init(color: .black.opacity(0.44), location: 0.82),
-                            .init(color: .black.opacity(0.20), location: 0.90),
-                            .init(color: .black.opacity(0.06), location: 0.96),
+                            .init(color: .black, location: 0.44),
+                            .init(color: .black.opacity(0.92), location: 0.56),
+                            .init(color: .black.opacity(0.76), location: 0.67),
+                            .init(color: .black.opacity(0.55), location: 0.77),
+                            .init(color: .black.opacity(0.34), location: 0.86),
+                            .init(color: .black.opacity(0.16), location: 0.93),
+                            .init(color: .black.opacity(0.05), location: 0.97),
                             .init(color: .clear, location: 1),
                         ], startPoint: .leading, endPoint: .trailing)
                     }
