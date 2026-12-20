@@ -6491,19 +6491,6 @@ enum VoiceCommand {
             state.player.previous(force: true)
             return
         }
-        // 播放模式语音：随机 / 单曲 / 顺序
-        let modeWords: [(PlayMode, [String])] = [
-            (.shuffle, ["随机播放", "随机", "打开随机", "开启随机播放"]),
-            (.single, ["单曲循环", "单曲", "循环这首", "重复这首"]),
-            (.sequence, ["顺序播放", "顺序", "列表循环", "全部循环"]),
-        ]
-        for (mode, words) in modeWords where words.contains(cmd) {
-            state.player.setMode(mode)
-            state.showToast(mode.rawValue)
-            return
-        }
-        // 应用内功能语音：页面、歌单、样式、收藏、进度都认
-        if appCommand(cmd) { return }
         if cmd.contains("我喜欢") {
             playLiked()
             return
@@ -6541,6 +6528,7 @@ enum VoiceCommand {
         searchAndPlay(query)
     }
 
+#if false
     /// 应用内功能：打开页面、播歌单、换样式、收藏、快进快退。
     /// 认出来就执行回 true，不认回 false 走点歌。
     private static func appCommand(_ cmd: String) -> Bool {
@@ -6672,6 +6660,8 @@ enum VoiceCommand {
         }
         return false
     }
+
+#endif
 
     /// 「Asen的歌 / Asen的歌曲 / 歌手Asen的歌」认成只说歌手；
     /// 单说 Asen / GALI 也按歌手播。带具体歌名的不走这里。
