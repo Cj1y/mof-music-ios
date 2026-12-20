@@ -7298,28 +7298,9 @@ private struct VoiceIslandView: View {
     }
 
     private var content: some View {
+        // 岛里只留语音字和底部中间一条白波纹：
+        // 不要麦克风图标，不要右上角蓝色波纹
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 12) {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(.black.opacity(0.55))
-                    .frame(width: 44, height: 44)
-                    .overlay {
-                        Image(systemName: "mic.fill")
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundStyle(.green)
-                    }
-                Spacer()
-                HStack(alignment: .center, spacing: 3) {
-                    ForEach(Array(voice.levels.suffix(18).enumerated()),
-                            id: \.offset) { _, level in
-                        Capsule()
-                            .fill(.blue)
-                            .frame(width: 3,
-                                   height: 6 + level * 30)
-                    }
-                }
-                .frame(height: 36)
-            }
             VoiceFlowLayout(lineSpacing: 6) {
                 ForEach(Array(tokens.enumerated()), id: \.offset) {
                     index, token in
@@ -7329,7 +7310,15 @@ private struct VoiceIslandView: View {
             }
             .frame(height: 74, alignment: .topLeading)
             .clipped()
-            HStack(spacing: 8) {
+            Spacer(minLength: 0)
+            ZStack {
+                HStack(spacing: 8) {
+                    Text(voice.cancelArmed ? "松手取消" : "松手结束 · 上滑取消")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(voice.cancelArmed ? .red : .white)
+                    Spacer()
+                }
+                // 白波纹在底部正中间，随声音动
                 HStack(alignment: .center, spacing: 3) {
                     ForEach(Array(voice.levels.suffix(12).enumerated()),
                             id: \.offset) { _, level in
@@ -7340,10 +7329,6 @@ private struct VoiceIslandView: View {
                     }
                 }
                 .frame(height: 20)
-                Text(voice.cancelArmed ? "松手取消" : "松手结束 · 上滑取消")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(voice.cancelArmed ? .red : .white)
-                Spacer()
             }
         }
         .padding(.horizontal, 18)
