@@ -7311,10 +7311,13 @@ private struct VoiceWordView: View {
     let fontSize: CGFloat
     var index: Int = 0
     var total: Int = 1
+    /// 反馈字（如「开始播放」）四字一样大一样亮，不分层级
+    var uniform: Bool = false
     @State private var shown = false
     /// 层级：最新词最大最亮，往前逐层变小变淡；
     /// 只缩放不变排版尺寸，位置不跳
     private var tierScale: CGFloat {
+        if uniform { return 1 }
         let back = total - 1 - index
         if back <= 0 { return 1.14 }
         if back == 1 { return 1.0 }
@@ -7322,6 +7325,7 @@ private struct VoiceWordView: View {
         return 0.85
     }
     private var tierOpacity: Double {
+        if uniform { return 1 }
         let back = total - 1 - index
         if back <= 0 { return 1 }
         if back == 1 { return 0.82 }
@@ -7524,7 +7528,8 @@ private struct VoiceIslandView: View {
                 ForEach(Array(tokens.enumerated()), id: \.offset) {
                     index, token in
                     VoiceWordView(token: token, fontSize: 25,
-                                  index: index, total: tokens.count)
+                                  index: index, total: tokens.count,
+                                  uniform: !voice.feedback.isEmpty)
                 }
             }
             // 识别字在波形上方居中，默认靠下贴近波纹。
