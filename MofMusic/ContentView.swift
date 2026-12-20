@@ -2038,7 +2038,10 @@ struct HomeView: View {
                             cover: similarSongs.first?.cover ?? "",
                             songs: similarSongs)
                 }
-                ForEach(Array(playlists.enumerated()), id: \.offset) { _, pl in
+                // 前面已有私人雷达大图，推荐歌单里的雷达不再重复摆
+                ForEach(Array(playlists.filter {
+                    neteaseAccount == nil || !$0.name.contains("雷达")
+                }.enumerated()), id: \.offset) { _, pl in
                     NavigationLink {
                         RemotePlaylistView(playlist: pl, showPlayer: $showPlayer)
                     } label: {
