@@ -1279,6 +1279,9 @@ struct SongCoverImage: View {
                    cornerRadius: cornerRadius, onDark: onDark,
                    maxPixelCap: maxPixelCap, minPixel: minPixel)
             .task(id: taskKey) {
+                guard shownURL.isEmpty else { return }
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                guard !Task.isCancelled else { return }
                 let key = taskKey
                 let cover = await API.matchedCover(song: song)
                 guard !Task.isCancelled else { return }
@@ -1391,6 +1394,8 @@ struct SongRow: View {
     @EnvironmentObject var player: Player
     let song: Song
     var number: Int? = nil
+    /// 下载标记由列表一次算好传进来；没传才自己查（单行用处）
+    var downloaded: Bool? = nil
     var body: some View {
         let now = player.current?.key == song.key
         HStack(spacing: 12) {
@@ -1411,7 +1416,7 @@ struct SongRow: View {
                     .minimumScaleFactor(0.65).allowsTightening(true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if player.songCache.peekURL(for: song.key) != nil {
+            if downloaded ?? (player.songCache.peekURL(for: song.key) != nil) {
                 Image(systemName: "arrow.down.circle.fill")
                     .font(.caption).foregroundStyle(G.inkFaint)
             }
@@ -1432,21 +1437,35 @@ struct SongCardList: View {
     @Binding var showPlayer: Bool
     var onTapIndex: ((Int) -> Void)? = nil
     var onLastAppear: (() -> Void)? = nil
+    /// 先只摆前几十首马上能看能滑，没摆的用等高空位顶着
+    /// 总高度不变；滑近边缘提前补，后台再慢慢补完。
+    /// 以前整单 ForEach 一次建近千行身份，打开就卡半天。
+    @State private var rendered = 48
+    @State private var downloadedKeys: Set<String> = []
     var body: some View {
-        // 懒加载：近千首只画屏幕上那几行，以前整单一次全画、封面全加载
+        let shown = min(rendered, songs.count)
         LazyVStack(spacing: 0) {
-            ForEach(Array(songs.enumerated()), id: \.offset) { i, song in
-                SongRow(song: song, number: numbered ? i + 1 : nil)
+            ForEach(Array(songs.prefix(shown).enumerated()), id: \.offset) { i, song in
+                SongRow(song: song, number: numbered ? i + 1 : nil,
+                        downloaded: downloadedKeys.contains(song.key))
                     .id(i)
                     .onTapGesture {
                         if let onTapIndex { onTapIndex(i) }
                         else { player.play(songs: songs, startAt: i); showPlayer = true }
                     }
                     .onAppear {
-                        // 滑到哪备到哪：这行地址和开头先备好
-                        API.warmVisible(song)
+                        // 滑近已摆边缘提前补一大段，滑到之前行已摆好
+                        if i >= shown - 16, shown < songs.count {
+                            rendered = min(songs.count, shown + 96)
+                        }
                         // 滑到近底就自动加载下一批，不等滑到最后一首
                         if i >= max(0, songs.count - 10) { onLastAppear?() }
+                    }
+                    // 预备地址等行停稳再备：打开列表头几百毫秒
+                    // 不起一堆网络任务和封面抢，快速划过的行不备
+                    .task(id: song.key) {
+                        try? await Task.sleep(nanoseconds: 900_000_000)
+                        if !Task.isCancelled { API.warmVisible(song) }
                     }
                     .contextMenu {
                         Button(state.isFavorite(song) ? "取消收藏" : "收藏到歌单") {
@@ -1460,6 +1479,11 @@ struct SongCardList: View {
                     Divider().overlay(G.line).padding(.leading, 76)
                 }
             }
+            if shown < songs.count {
+                Color.clear.frame(
+                    height: CGFloat(songs.count - shown)
+                        * (numbered ? 55 : 69) - 1)
+            }
         }
         .padding(.vertical, 6).padding(.horizontal, 4)
         .background(G.card)
@@ -1468,6 +1492,28 @@ struct SongCardList: View {
                 .strokeBorder(G.line, lineWidth: 1)
         }
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        // 下载标记一次算好：先拿缓存账本和本单取交集，
+        // 只验交集那几首真文件，不整单逐首查磁盘
+        .task(id: "\(songs.count)|\(songs.first?.key ?? "")|\(songs.last?.key ?? "")") {
+            let keys = Set(songs.map(\.key))
+            let found = await Task.detached(priority: .utility) {
+                DiskCache.song.cachedKeysSnapshot().intersection(keys)
+                    .filter { DiskCache.song.peekURL(for: $0) != nil }
+            }.value
+            if !Task.isCancelled, found != downloadedKeys {
+                downloadedKeys = found
+            }
+        }
+        // 后台慢慢补完没摆的行：先等打开动画和封面，
+        // 一次补大段、间隔拉长，重排次数少不抢帧
+        .task(id: songs.count) {
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            while rendered < songs.count {
+                if Task.isCancelled { return }
+                rendered = min(songs.count, rendered + 160)
+                try? await Task.sleep(nanoseconds: 400_000_000)
+            }
+        }
     }
 }
 
@@ -1574,6 +1620,11 @@ private struct QueueSongCoverImage: View {
     var body: some View {
         QueueCoverImage(url: shownURL)
             .task(id: taskKey) {
+                // 封面已经摆着就不用再认一遍；没封面要去
+                // 其他源认的，等行停稳再认，打开/快滑不刷搜索
+                guard shownURL.isEmpty else { return }
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                guard !Task.isCancelled else { return }
                 let key = taskKey
                 let cover = await API.matchedCover(song: song)
                 guard !Task.isCancelled else { return }
@@ -1659,14 +1710,14 @@ struct QueueWindowList: View {
     var onOrderReset: () -> Void = {}
 
     /// 先摆当前歌上下各多少首
-    private static let nearRadius = 28
+    private static let nearRadius = 18
     /// 滑到离边缘剩多少首就提前补
-    private static let scrollLead = 24
+    private static let scrollLead = 16
     /// 滚动时一次往那个方向补多少首：补大段、次数少，
     /// 每次补行都要重排一次列表，次数越少掉帧越少
     private static let scrollChunk = 96
     /// 静默补：没滚动时每隔多久往两边各补多少首
-    private static let silentChunk = 48
+    private static let silentChunk = 128
 
     @State private var low: Int
     @State private var high: Int
@@ -1729,7 +1780,7 @@ struct QueueWindowList: View {
                         // 慢慢滑、停下来看的行照样提前备好
                         .task(id: song.key) {
                             try? await Task.sleep(
-                                nanoseconds: 400_000_000)
+                                nanoseconds: 1_200_000_000)
                             if !Task.isCancelled {
                                 API.warmVisible(song)
                             }
@@ -1790,11 +1841,10 @@ struct QueueWindowList: View {
         // 下载标记后台一次算好：换顺序/切歌后重算，
         // 结果没变就不赋值、不触发整列重画
         .task(id: "\(version)-\(currentPos)") {
-            let keys = songs.map(\.key)
+            let keys = Set(songs.map(\.key))
             let found = await Task.detached(priority: .utility) {
-                Set(keys.filter {
-                    DiskCache.song.peekURL(for: $0) != nil
-                })
+                DiskCache.song.cachedKeysSnapshot().intersection(keys)
+                    .filter { DiskCache.song.peekURL(for: $0) != nil }
             }.value
             if !Task.isCancelled, found != downloadedKeys {
                 downloadedKeys = found
@@ -1804,11 +1854,14 @@ struct QueueWindowList: View {
         // 停了 0.6 秒以上），滚动中不重排列表抢帧；
         // 一次补大段、间隔拉长，补完次数少
         .task(id: version) {
+            // 先等打开动画落稳、封面先出，再静默补整单，
+            // 不在打开头几百毫秒反复重排列表
+            try? await Task.sleep(nanoseconds: 900_000_000)
             while low > 0 || high < count {
                 try? await Task.sleep(
-                    nanoseconds: 200_000_000)
+                    nanoseconds: 400_000_000)
                 if Task.isCancelled { return }
-                if Date().timeIntervalSince(scrollClock.lastRowAppearAt) < 0.6 {
+                if Date().timeIntervalSince(scrollClock.lastRowAppearAt) < 0.8 {
                     continue
                 }
                 low = max(0, low - Self.silentChunk)
@@ -5811,8 +5864,8 @@ struct PlayerView: View {
                 // 打开定位当前歌居中，上一首下一首都能看到；
                 // 切模式顺序变了，由列表重摆好附近后回调定位
                 .onAppear {
-                    DispatchQueue.main.asyncAfter(
-                        deadline: .now() + 0.08) {
+                    // 下一帧就定位当前歌，不等 80 毫秒先露空白
+                    DispatchQueue.main.async {
                         scrollQueueToCurrent(proxy)
                     }
                 }
@@ -6453,7 +6506,22 @@ struct CoverLyrics: View {
         let idx = player.lyrics.lastIndex { $0.time <= clock.time }
         VStack(alignment: state.lyricLeft ? .leading : .center,
                spacing: min(max(screenHeight * 0.022, 14), 22)) {
-            if let idx {
+            if idx == nil {
+                // 前奏/歌词还没到：先摆歌名，第一句在下面等着，
+                // 不留一片空白看着像卡住（照空间前奏显示歌名）
+                if let song = player.current {
+                    Text(song.title)
+                        .font(.system(size: fontSize(for: song.title,
+                                                     translation: ""),
+                                      weight: .heavy))
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(state.lyricLeft ? .leading : .center)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let first = player.lyrics.first {
+                    lineView(first, active: false)
+                }
+            } else if let idx {
                 let cur = player.lyrics[idx]
                 // 当前句超过 2 行只展示这一句，完整显示；
                 // 不超过 2 行展示当前+下一句（竖屏规矩）
@@ -6782,7 +6850,9 @@ struct LyricsView: View {
                         }
                 )
                 .onAppear {
-                    if let id = currentLineId {
+                    // 前奏还没唱到第一句也先滚到第一句，
+                    // 不停在顶部空白像卡住
+                    if let id = currentLineId ?? player.lyrics.first?.id {
                         proxy.scrollTo(id, anchor: UnitPoint(x: 0.5, y: anchorY))
                     }
                 }
@@ -6809,7 +6879,8 @@ struct LyricsView: View {
     /// 离当前句越远越淡，照网页：半程 = 屏高 35%，一行约 62，
     /// 下方 pow(d,1.7)*0.97，上方 pow(d,1.2)。
     private func fade(index: Int) -> Double {
-        guard let cur = currentIndex else { return 1 }
+        // 前奏按第一句还没到算，越往下越淡，不整列一样亮
+        let cur = currentIndex ?? -1
         let lines = abs(index - cur)
         if lines == 0 { return 1 }
         let d = min(1.0, Double(lines) * 62.0 / 298.0)

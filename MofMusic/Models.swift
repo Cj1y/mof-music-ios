@@ -6610,6 +6610,12 @@ final class DiskCache {
         return u
     }
 
+    /// 账本里全部 key 一次拿走：列表算下载标记先和本单
+    /// 取交集，只验交集那几首，不整单逐首查磁盘。
+    func cachedKeysSnapshot() -> Set<String> {
+        locked { knownKeys }
+    }
+
     /// 只看有没有，不改账（列表行渲染时用，渲染里不能改数据）
     func peekURL(for key: String) -> URL? {
         // 账上有或磁盘上有都算本地有：账没对上时也不能当没缓存
