@@ -977,26 +977,6 @@ struct MiniPlayer: View {
             .modifier(MiniGlassBackground(enabled: !inAccessory))
             .contentShape(Capsule())
             .onTapGesture { showPlayer = true }
-            // 量胶囊真框给窗口平移手势认范围（折叠/展开都准）
-            .background {
-                GeometryReader { g in
-                    Color.clear
-                        .onAppear {
-                            MiniSwipeFrame.frame = g.frame(in: .global)
-                        }
-                        .onChange(of: g.frame(in: .global)) {
-                            MiniSwipeFrame.frame = $0
-                        }
-                }
-            }
-        } else {
-                            withAnimation(.spring(
-                                response: 0.32, dampingFraction: 0.86)) {
-                                infoDragX = 0
-                            }
-                        }
-                    })
-            }
         } else {
             // 没歌不摆播放控件；语音入口在右下角搜索长按
             EmptyView()
