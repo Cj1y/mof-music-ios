@@ -7071,14 +7071,16 @@ enum VoiceCommand {
         }
     }
 
-    /// 「播放xxx」优先歌名：先认歌名完全对上的，
-    /// 歌手对上只是加分，Live/DJ/翻唱版往后排；
-    /// 歌名实在对不上，才当歌手名走知名歌手那条。
+    /// 「播放xxx」优先歌名；「播放xxx的xx」歌手是硬条件：
+    /// 歌名对上但歌手不对的一律不播（GALI《悬浮术》、
+    /// 罗言《红》都栽在这：酷我先回来一首同名别人的，
+    /// 旧逻辑歌名满分就停、不再查别的源）。
+    /// 先她歌单、再艺人曲库、再三源，都只认歌手整名对上。
     private static func searchAndPlay(_ query: String) {
         let state = AppState.shared
         var artist = ""
         var title = query
-        if let range = query.range(of: "的", options: .backwards) {
+        if let range = query.range(of: "的") {
             let before = String(query[..<range.lowerBound])
                 .trimmingCharacters(in: .whitespaces)
             let after = String(query[range.upperBound...])
@@ -7088,24 +7090,26 @@ enum VoiceCommand {
                 title = after
             }
         }
-        let searchText = artist.isEmpty ? title : artist + " " + title
         let wantTitle = API.normalizeName(title)
         let wantArtist = API.normalizeName(artist)
-        func score(_ song: Song) -> Int {
-            var value = 0
+        func titleScore(_ song: Song) -> Int {
             let songTitle = API.normalizeName(song.title)
-            if songTitle == wantTitle {
-                value += 100
-            } else if songTitle.hasPrefix(wantTitle)
-                        || wantTitle.hasPrefix(songTitle) {
-                value += 40
-            } else if songTitle.contains(wantTitle)
-                        || wantTitle.contains(songTitle) {
-                value += 25
-            }
-            if !artist.isEmpty,
-               API.artistTokens(song.artist).contains(wantArtist) {
-                value += 30
+            if songTitle.isEmpty || wantTitle.isEmpty { return 0 }
+            if songTitle == wantTitle { return 100 }
+            // 《红》这种一两个字的歌名，只认完全对上，
+            // 不认《红色》之类沾边的
+            if wantTitle.count <= 2 { return 0 }
+            if songTitle.hasPrefix(wantTitle)
+                || wantTitle.hasPrefix(songTitle) { return 40 }
+            if songTitle.contains(wantTitle)
+                || wantTitle.contains(songTitle) { return 25 }
+            return 0
+        }
+        func score(_ song: Song) -> Int {
+            var value = titleScore(song)
+            if !artist.isEmpty, let rank = artistRank(song,
+                                                       want: wantArtist) {
+                value += rank == 0 ? 40 : 30
             }
             let raw = song.title.lowercased()
             let asked = query.lowercased()
@@ -7115,23 +7119,78 @@ enum VoiceCommand {
             }
             return value
         }
+        // 说了歌手就只认这个歌手的；没说歌手只认歌名
+        func eligible(_ song: Song) -> Bool {
+            if titleScore(song) == 0 { return false }
+            if artist.isEmpty { return true }
+            return artistRank(song, want: wantArtist) != nil
+        }
         Task { @MainActor in
+            if !artist.isEmpty {
+                // 先她自己的歌单：歌手歌名都对上就是那首
+                let mine = rankedArtistSongs(playlistSongs(),
+                                             want: wantArtist)
+                if let hit = mine.first(where: {
+                    API.normalizeName($0.title) == wantTitle
+                }), let index = mine.firstIndex(where: {
+                    $0.key == hit.key
+                }) {
+                    state.player.play(songs: mine, startAt: index)
+                    return
+                }
+                // 再艺人曲库：认准艺人，在他的歌里找这首
+                let artists = await API.searchArtists(artist)
+                let exact = artists.enumerated().filter {
+                    API.normalizeName($0.element.name) == wantArtist
+                        || API.normalizeName($0.element.alias)
+                            == wantArtist
+                }
+                if let match = exact.max(by: {
+                    ($0.element.musicSize, -$0.offset)
+                        < ($1.element.musicSize, -$1.offset)
+                })?.element {
+                    let result = await API.artistSongs(
+                        id: match.id, name: match.name,
+                        alias: match.alias)
+                    if let index = result.songs.firstIndex(where: {
+                        API.normalizeName($0.title) == wantTitle
+                            && artistRank($0, want: wantArtist) != nil
+                    }) {
+                        state.player.play(songs: result.songs,
+                                          startAt: index)
+                        return
+                    }
+                }
+            }
             var bestHits: [Song] = []
             var bestIndex = 0
             var bestScore = -1
             for source in ["kuwo", "netease", "qq"] {
-                let hits = await API.search(searchText, source: source,
-                                            timeout: 6)
-                for (i, song) in hits.enumerated() {
-                    let value = score(song)
-                    if value > bestScore {
-                        bestScore = value
-                        bestHits = hits
-                        bestIndex = i
+                // 先「歌手 歌名」搜，没认准的再只搜歌名过滤歌手
+                let queries = artist.isEmpty
+                    ? [title] : [artist + " " + title, title]
+                for text in queries {
+                    let hits = await API.search(text, source: source,
+                                                timeout: 6)
+                    for (i, song) in hits.enumerated()
+                    where eligible(song) {
+                        let value = score(song)
+                        if value > bestScore {
+                            bestScore = value
+                            // 说了歌手，队列只留认准的，
+                            // 下一首不混进同名别人的
+                            bestHits = artist.isEmpty ? hits
+                                : hits.filter { eligible($0) }
+                                    .sorted { score($0) > score($1) }
+                            bestIndex = artist.isEmpty ? i : 0
+                        }
+                    }
+                    // 歌名歌手都对上才停；只有歌名对上不停
+                    if bestScore >= (artist.isEmpty ? 100 : 130) {
+                        break
                     }
                 }
-                // 歌名完全对上就播这一路，不再等别的源
-                if bestScore >= 100 { break }
+                if bestScore >= (artist.isEmpty ? 100 : 130) { break }
             }
             if bestScore >= 25 {
                 state.player.play(songs: bestHits, startAt: bestIndex)
@@ -7141,11 +7200,8 @@ enum VoiceCommand {
                 searchArtistAndPlay(title, wasPlaying: false)
                 return
             }
-            if !bestHits.isEmpty {
-                state.player.play(songs: bestHits, startAt: bestIndex)
-            } else {
-                state.showToast("没找到 " + title)
-            }
+            // 认不到这个歌手的这首就不播别人的
+            state.showToast("没找到" + artist + "的" + title)
         }
     }
 }
