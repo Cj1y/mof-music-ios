@@ -424,11 +424,16 @@ struct AlbumDetailView: View {
                                                 .foregroundStyle(
                                                     player.current?.key == song.key ? G.blue : G.ink)
                                                 .lineLimit(1)
+                                                .minimumScaleFactor(0.6)
+                                                .allowsTightening(true)
                                             Text(song.artist)
                                                 .font(.system(size: 13))
                                                 .foregroundStyle(G.inkSoft).lineLimit(1)
+                                                .minimumScaleFactor(0.65)
+                                                .allowsTightening(true)
                                         }
-                                        Spacer()
+                                        .frame(maxWidth: .infinity,
+                                               alignment: .leading)
                                         Text(song.durationText)
                                             .font(.system(size: 13))
                                             .foregroundStyle(G.inkFaint)

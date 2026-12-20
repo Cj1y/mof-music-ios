@@ -943,13 +943,14 @@ struct MiniPlayer: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(song.title).font(.system(size: 15, weight: .medium))
                         .foregroundStyle(G.ink).lineLimit(1)
-                        .minimumScaleFactor(0.62)
+                        .minimumScaleFactor(0.45)
                         .allowsTightening(true)
                     Text(song.artist).font(.system(size: 13))
                         .foregroundStyle(G.inkSoft).lineLimit(1)
-                        .minimumScaleFactor(0.65)
+                        .minimumScaleFactor(0.5)
                         .allowsTightening(true)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .id(song.key)
                 .offset(x: infoDragX)
                 .opacity(Double(1 - min(abs(infoDragX) / 220, 0.45)))
@@ -1297,10 +1298,12 @@ struct SongRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(song.title).font(.system(size: 15, weight: now ? .semibold : .medium))
                     .foregroundStyle(now ? G.blue : G.ink).lineLimit(1)
+                    .minimumScaleFactor(0.6).allowsTightening(true)
                 Text(song.artist).font(.system(size: 13))
                     .foregroundStyle(G.inkSoft).lineLimit(1)
+                    .minimumScaleFactor(0.65).allowsTightening(true)
             }
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
             if player.songCache.peekURL(for: song.key) != nil {
                 Image(systemName: "arrow.down.circle.fill")
                     .font(.caption).foregroundStyle(G.inkFaint)
@@ -5512,10 +5515,12 @@ struct PlayerView: View {
                 Text(song.title)
                     .font(.system(size: size, weight: .bold))
                     .foregroundStyle(.white).lineLimit(1)
+                    .minimumScaleFactor(0.5).allowsTightening(true)
                     .frame(height: titleLine, alignment: .leading)
                 Text(song.artist)
                     .font(.system(size: sub))
                     .foregroundStyle(.white.opacity(0.72)).lineLimit(1)
+                    .minimumScaleFactor(0.6).allowsTightening(true)
                     .frame(height: subLine, alignment: .leading)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -6908,8 +6913,14 @@ struct VoiceOverlay: View {
                     Color.black.opacity(0.86)
                         .ignoresSafeArea()
                     VStack {
-                        VoiceIslandView()
+                        VoiceIslandView(
+                            maxWidth: min(geo.size.width - 20, 370))
                             .padding(.top, 11)
+                            // 有灵动岛的机型：胶囊顶对准真岛
+                            // （屏顶 11），从岛的位置展开，
+                            // 不是在岛下面另摆一个胶囊
+                            .offset(y: geo.safeAreaInsets.top >= 50
+                                    ? -geo.safeAreaInsets.top : 0)
                         Spacer()
                     }
                     VStack(spacing: 0) {
@@ -6987,7 +6998,6 @@ private struct VoiceWordView: View {
     var index: Int = 0
     var total: Int = 1
     @State private var shown = false
-    @State private var flicker = false
     /// 层级：最新词最大最亮，往前逐层变小变淡；
     /// 只缩放不变排版尺寸，位置不跳
     private var tierScale: CGFloat {
@@ -7004,21 +7014,11 @@ private struct VoiceWordView: View {
         if back == 2 { return 0.62 }
         return 0.45
     }
-    private var isLatest: Bool { index == total - 1 }
     var body: some View {
-        ZStack {
-            // 闪烁层：青/品红错位影，最新词最明显
-            Text(token)
-                .foregroundColor(Color.cyan)
-                .offset(x: flicker ? -1.6 : -0.6)
-                .opacity(isLatest ? (flicker ? 0.55 : 0.18) : 0.12)
-            Text(token)
-                .foregroundColor(Color.pink)
-                .offset(x: flicker ? 1.6 : 0.6)
-                .opacity(isLatest ? (flicker ? 0.18 : 0.55) : 0.12)
-            Text(token)
-                .foregroundColor(.white)
-        }
+        // 只一层实心白字，不加错位影、不闪烁；
+        // 层级只靠大小和浓淡分
+        Text(token)
+            .foregroundColor(.white)
         .font(.system(size: fontSize, weight: .heavy))
         .tracking(-fontSize * 0.015)
         .scaleEffect(tierScale, anchor: .leading)
@@ -7030,10 +7030,6 @@ private struct VoiceWordView: View {
             withAnimation(.timingCurve(0.22, 1, 0.36, 1,
                                        duration: 0.55)) {
                 shown = true
-            }
-            withAnimation(.easeInOut(duration: 0.09)
-                .repeatForever(autoreverses: true)) {
-                flicker = true
             }
         }
     }
@@ -7084,6 +7080,7 @@ private struct VoiceFlowLayout: Layout {
 /// 左边波形、中间识别字、右边麦克风，弹簧展开收起。
 private struct VoiceIslandView: View {
     @ObservedObject var voice = VoiceInput.shared
+    var maxWidth: CGFloat = 340
     @State private var expanded = false
     var body: some View {
         HStack(spacing: 10) {
@@ -7108,13 +7105,20 @@ private struct VoiceIslandView: View {
                 .foregroundColor(.green)
         }
         .padding(.horizontal, 16)
-        .frame(width: expanded ? 340 : 126,
-               height: expanded ? 54 : 37)
+        // 先是真岛大小 126×37，再弹簧展开到整宽
+        .frame(width: expanded ? maxWidth : 126,
+               height: expanded ? 56 : 37)
         .background(Color.black, in: Capsule())
-        .overlay(Capsule().stroke(Color.white.opacity(0.14),
-                                  lineWidth: 0.5))
-        .shadow(color: .black.opacity(0.45), radius: 18, y: 6)
-        .opacity(expanded ? 1 : 0.9)
+        .clipShape(Capsule())
+        .overlay(Capsule().stroke(
+            LinearGradient(
+                colors: [Color.white.opacity(0.35),
+                         Color.green.opacity(0.25),
+                         Color.white.opacity(0.08)],
+                startPoint: .topLeading, endPoint: .bottomTrailing),
+            lineWidth: 0.8))
+        .shadow(color: .black.opacity(0.6), radius: 22, y: 8)
+        .opacity(expanded ? 1 : 0.95)
         .onAppear {
             withAnimation(.spring(response: 0.42,
                                   dampingFraction: 0.78)) {
