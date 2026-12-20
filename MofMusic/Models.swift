@@ -7558,7 +7558,12 @@ final class Player: ObservableObject {
                 }
                 if let data,
                    let img = downsampledImage(data: data, maxPixel: 1024) {
-                    let art = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
+                    // 静态图也给取色铺满的 3:4，系统控件/状态栏
+                    // 按这张图适配颜色，不再按方封面+黑边算
+                    let shown = Self.lockComposition(
+                        image: img,
+                        size: CGSize(width: 768, height: 1024)) ?? img
+                    let art = MPMediaItemArtwork(boundsSize: shown.size) { _ in shown }
                     await MainActor.run { [weak self] in
                         guard self?.current?.key == key else { return }
                         var now = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? info
@@ -7707,7 +7712,30 @@ final class Player: ObservableObject {
         return downsampledImage(data: data, maxPixel: 1024)
     }
 
-    /// 3:4 画面：同图虚化铺满打底压暗，完整封面居中，
+    /// 封面平均色：锁屏上下取色铺满，系统控件/状态栏跟着适配。
+    private nonisolated static func averageColor(
+        image: UIImage
+    ) -> UIColor {
+        guard let cg = image.cgImage else { return .darkGray }
+        let ci = CIImage(cgImage: cg)
+        let filter = CIFilter(name: "CIAreaAverage",
+                              parameters: [
+                                kCIInputImageKey: ci,
+                                kCIInputExtentKey: CIVector(
+                                    cgRect: ci.extent)])
+        guard let out = filter?.outputImage else { return .darkGray }
+        var pixel = [UInt8](repeating: 0, count: 4)
+        CIContext().render(
+            out, toBitmap: &pixel, rowBytes: 4,
+            bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+            format: .RGBA8,
+            colorSpace: CGColorSpaceCreateDeviceRGB())
+        return UIColor(red: CGFloat(pixel[0]) / 255,
+                       green: CGFloat(pixel[1]) / 255,
+                       blue: CGFloat(pixel[2]) / 255, alpha: 1)
+    }
+
+    /// 3:4 画面：同图虚化铺满打底取色，完整封面居中，
     /// 上下边缘渐隐进虚化底，不留方框硬边。
     private nonisolated static func lockComposition(
         image: UIImage, size: CGSize
@@ -7718,7 +7746,8 @@ final class Player: ObservableObject {
         return UIGraphicsImageRenderer(size: size, format: format)
             .image { ctx in
                 let rect = CGRect(origin: .zero, size: size)
-                UIColor.black.setFill(); ctx.fill(rect)
+                // 上下先用封面平均色铺满取色，不留黑边
+                Self.averageColor(image: image).setFill(); ctx.fill(rect)
                 // 虚化底：放大铺满后高斯虚化
                 if let cg = image.cgImage {
                     let ci = CIImage(cgImage: cg)
@@ -7735,14 +7764,29 @@ final class Player: ObservableObject {
                     let blurred = placed.clampedToExtent()
                         .applyingFilter("CIGaussianBlur",
                                         parameters: [kCIInputRadiusKey: 42.0])
+                        .applyingFilter("CIColorControls",
+                                        parameters: [
+                                            kCIInputSaturationKey: 1.3,
+                                            kCIInputBrightnessKey: 0.03])
                         .cropped(to: rect)
                     if let out = CIContext().createCGImage(
                         blurred, from: rect) {
                         UIImage(cgImage: out).draw(in: rect)
                     }
                 }
-                UIColor.black.withAlphaComponent(0.22).setFill()
-                ctx.fill(rect)
+                // 只在底部轻压暗让系统控件好读，上下保留封面色
+                let shadeColors = [UIColor.clear.cgColor,
+                                   UIColor.clear.cgColor,
+                                   UIColor.black.withAlphaComponent(0.30).cgColor] as CFArray
+                if let shade = CGGradient(
+                    colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                    colors: shadeColors,
+                    locations: [0, 0.62, 1]) {
+                    ctx.cgContext.drawLinearGradient(
+                        shade, start: .zero,
+                        end: CGPoint(x: 0, y: size.height),
+                        options: [])
+                }
                 // 前景封面整宽居中，上下渐隐
                 let fgW = size.width
                 let fgH = fgW * image.size.height
@@ -7801,7 +7845,7 @@ final class Player: ObservableObject {
         song: Song, image: UIImage
     ) async -> URL? {
         guard let dir = lockArtworkDir() else { return nil }
-        let hash = lockHash(song.key + "|cover|" + song.cover)
+        let hash = lockHash(song.key + "|cover-v2|" + song.cover)
         let file = dir.appendingPathComponent("\(hash)-cover.mp4")
         let size = ((try? FileManager.default.attributesOfItem(
             atPath: file.path)[.size] as? NSNumber)?.int64Value ?? 0)

@@ -1901,47 +1901,7 @@ struct HomeView: View {
                         if state.homeMode == "推荐" {
                             if hasBigCards {
                                 SectionHead(title: "推荐歌单")
-                                // 大图横滑：第一张我喜欢，后面每日推荐/
-                                // 私人雷达/私人漫游/相似歌曲，再接推荐歌单
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    LazyHStack(alignment: .top, spacing: 16) {
-                                        if showLikedCard {
-                                            bigCard(title: "我喜欢的音乐",
-                                                    cover: likedCardCover,
-                                                    songs: likedCardSongs)
-                                        }
-                                        if !state.recent.isEmpty {
-                                            bigCard(title: "最近播放",
-                                                    cover: state.recent.first?.cover ?? "",
-                                                    songs: state.recent)
-                                        }
-                                        if neteaseAccount != nil {
-                                            bigCard(title: "每日推荐",
-                                                    cover: dailySongs.first?.cover ?? "",
-                                                    songs: dailySongs)
-                                            bigCard(title: "私人雷达",
-                                                    cover: radarSongs.first?.cover ?? "",
-                                                    songs: radarSongs)
-                                            bigCard(title: "私人漫游",
-                                                    cover: roamSongs.first?.cover ?? "",
-                                                    songs: roamSongs)
-                                            bigCard(title: "相似歌曲",
-                                                    cover: similarSongs.first?.cover ?? "",
-                                                    songs: similarSongs)
-                                        }
-                                        ForEach(Array(playlists.enumerated()), id: \.offset) { _, pl in
-                                            NavigationLink {
-                                                RemotePlaylistView(playlist: pl, showPlayer: $showPlayer)
-                                            } label: {
-                                                bigCardLabel(title: pl.name, cover: pl.cover)
-                                            }
-                                            .buttonStyle(.plain)
-                                        }
-                                    }
-                                    // 底部留足 24 让阴影自然散完，不被横滑区切出硬线
-                                    .padding(.horizontal, 16).padding(.bottom, 24)
-                                }
-                                .padding(.horizontal, -16)
+                                bigCardsRow
                             }
                             HStack(alignment: .center) {
                                 SectionHead(title: "歌曲推荐", count: "\(recommend.count) 首",
@@ -2051,6 +2011,46 @@ struct HomeView: View {
             }
         }
     }
+    private var bigCardsRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(alignment: .top, spacing: 16) {
+                if showLikedCard {
+                    bigCard(title: "我喜欢的音乐",
+                            cover: likedCardCover,
+                            songs: likedCardSongs)
+                }
+                if !state.recent.isEmpty {
+                    bigCard(title: "最近播放",
+                            cover: state.recent.first?.cover ?? "",
+                            songs: state.recent)
+                }
+                if neteaseAccount != nil {
+                    bigCard(title: "每日推荐",
+                            cover: dailySongs.first?.cover ?? "",
+                            songs: dailySongs)
+                    bigCard(title: "私人雷达",
+                            cover: radarSongs.first?.cover ?? "",
+                            songs: radarSongs)
+                    bigCard(title: "私人漫游",
+                            cover: roamSongs.first?.cover ?? "",
+                            songs: roamSongs)
+                    bigCard(title: "相似歌曲",
+                            cover: similarSongs.first?.cover ?? "",
+                            songs: similarSongs)
+                }
+                ForEach(Array(playlists.enumerated()), id: \.offset) { _, pl in
+                    NavigationLink {
+                        RemotePlaylistView(playlist: pl, showPlayer: $showPlayer)
+                    } label: {
+                        bigCardLabel(title: pl.name, cover: pl.cover)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16).padding(.bottom, 24)
+        }
+        .padding(.horizontal, -16)
+    }
     // 网易云登录账号：当前账号是网易云就用它，
     // 不是就用最近登录的网易云账号（凭证从 Keychain 拿最新一份）
     private var neteaseAccount: MusicAccount? {
@@ -2126,11 +2126,18 @@ struct HomeView: View {
         }
         // 相似歌曲种子：正在播的网易云歌优先，
         // 没有就用我喜欢/最近播放里第一首网易云歌
-        let seed = [player.current].compactMap { $0 }
-            .first { $0.source == "netease" }?.remoteId
-            ?? likedCardSongs.first { $0.source == "netease" }?.remoteId
-            ?? state.recent.first { $0.source == "netease" }?.remoteId
-            ?? ""
+        var seed = ""
+        if let cur = player.current, cur.source == "netease" {
+            seed = cur.remoteId
+        } else if let first = likedCardSongs.first(where: {
+            $0.source == "netease"
+        }) {
+            seed = first.remoteId
+        } else if let first = state.recent.first(where: {
+            $0.source == "netease"
+        }) {
+            seed = first.remoteId
+        }
         let key = "\(account.id)|\(seed)"
         if extrasKey == key, !dailySongs.isEmpty { return }
         extrasKey = key
