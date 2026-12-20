@@ -2408,16 +2408,6 @@ struct PlaylistsView: View {
                                 if i < state.localPlaylists.count - 1 { rowDivider }
                             }
                         }
-                        if !state.favorites.isEmpty {
-                            groupCard {
-                                NavigationLink {
-                                    SongListView(title: "我喜欢的音乐", cover: state.favorites.first?.cover ?? "",
-                                                 songs: state.favorites, showPlayer: $showPlayer)
-                                } label: { iconRow("我喜欢的音乐 · \(state.favorites.count) 首", "heart") }
-                                .buttonStyle(.plain)
-                            }
-                            .padding(.top, 28)
-                        }
                         Color.clear.frame(height: 56)
                     }
                     .padding(.horizontal, 16)
@@ -7296,10 +7286,29 @@ private struct VoiceIslandView: View {
     private var height: CGFloat { expanded ? 174 : 37 }
     private var corner: CGFloat { expanded ? 48 : 18 }
 
-    var body: some View {
-        ZStack {
+    /// 岛底照开源液态玻璃规范：原生清透玻璃打底，
+    /// 黑羽化渐变叠在上面；不用毛玻璃材质，
+    /// 毛玻璃在浅色页上会发白、不是玻璃。
+    @ViewBuilder
+    private var glassBase: some View {
+#if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            Color.clear
+                .glassEffect(.clear, in: RoundedRectangle(
+                    cornerRadius: corner, style: .continuous))
+        } else {
             RoundedRectangle(cornerRadius: corner, style: .continuous)
                 .fill(.ultraThinMaterial)
+        }
+#else
+        RoundedRectangle(cornerRadius: corner, style: .continuous)
+            .fill(.ultraThinMaterial)
+#endif
+    }
+
+    var body: some View {
+        ZStack {
+            glassBase
             RoundedRectangle(cornerRadius: corner, style: .continuous)
                 .fill(LinearGradient(
                     stops: [
@@ -7318,8 +7327,8 @@ private struct VoiceIslandView: View {
         .frame(width: width, height: height)
         .clipShape(RoundedRectangle(cornerRadius: corner,
                                     style: .continuous))
-        .shadow(color: .blue.opacity(expanded ? 0.35 : 0),
-                radius: 18, x: 0, y: 0)
+        .shadow(color: .black.opacity(expanded ? 0.18 : 0),
+                radius: 18, x: 0, y: 6)
         .onAppear {
             if reduceMotion {
                 expanded = true
