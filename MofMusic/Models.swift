@@ -5,6 +5,10 @@ import UIKit
 import ImageIO
 import Intents
 import CryptoKit
+import CoreImage
+import Security
+import CommonCrypto
+import WebKit
 
 // MARK: - 数据模型
 
@@ -14,8 +18,12 @@ struct Song: Codable, Identifiable, Hashable, Sendable {
     var artist: String
     var durationMs: Int
     var cover: String
-    var source: String       // netease / qq / kuwo
+    var source: String       // netease / qq / kugou / qishui / bodian（旧歌单可能有 kuwo）
     var remoteId: String
+    // QQ 播放文件名用 mediaMid、喜欢/加歌单用数字 id；其他平台
+    // 也可放平台内部编号。旧缓存没有这两个字段也能解。
+    var mediaMid: String? = nil
+    var numericId: String? = nil
     var id: String { key }
     var durationText: String {
         let s = max(0, durationMs / 1000)
@@ -29,6 +37,12 @@ struct PlaylistInfo: Codable, Identifiable, Hashable {
     var cover: String
     var count: Int
     var liked: Bool
+    // 登录账号的歌单：平台 + 平台歌单编号 + 所属账号。
+    // 旧的网易云 UID 同步歌单没有这些字段，照旧按网易云数字 id。
+    var source: String? = nil
+    var remoteId: String? = nil
+    var accountId: String? = nil
+    var subtitle: String? = nil
 }
 
 /// 主页缓存：每次拿到一版今日推荐 / 推荐歌单就存下来，
@@ -298,20 +312,33 @@ struct LyricLine: Identifiable, Hashable, Codable {
 
 // MARK: - 播放音源（设置里单选/多选，至少留一个）
 
-/// 网易云 / QQ音乐 / 酷我。默认三个都开（和以前一样）；
+/// 网易云 / QQ音乐 / 酷狗 / 汽水 / 波点。默认五路都开；
 /// 关掉的源不参与搜歌、语音、播放匹配、封面和歌词匹配。
 /// 歌单本身（同步来的歌单、本地歌单）不删歌，播的时候
 /// 按这里选的源重新匹配同一首。
 enum MusicSource {
-    static let all = ["netease", "qq", "kuwo"]
+    static let all = ["netease", "qq", "kugou", "qishui", "bodian"]
     static let names = ["netease": "网易云", "qq": "QQ音乐",
-                        "kuwo": "酷我"]
+                        "kugou": "酷狗", "qishui": "汽水",
+                        "bodian": "波点", "kuwo": "酷我"]
+    static func name(_ source: String) -> String { names[source] ?? source }
     private static let key = "selectedMusicSources"
 
     static func enabled() -> [String] {
         guard let saved = UserDefaults.standard.stringArray(forKey: key)
         else { return all }
-        let clean = all.filter { saved.contains($0) }
+        // 旧版三源（网易云/QQ/酷我）迁到五源：原来全开的
+        // 迁完五路全开；只选了酷我的，换成酷狗顶上不落空。
+        var migrated = saved
+        if saved.contains("kuwo") {
+            migrated.removeAll { $0 == "kuwo" }
+            if saved.count >= 3 {
+                migrated += ["kugou", "qishui", "bodian"]
+            } else if migrated.isEmpty {
+                migrated = ["kugou"]
+            }
+        }
+        let clean = all.filter { migrated.contains($0) }
         return clean.isEmpty ? all : clean
     }
 
@@ -330,6 +357,181 @@ enum MusicSource {
         next = all.filter { next.contains($0) }
         UserDefaults.standard.set(next, forKey: key)
         return next
+    }
+}
+
+
+// MARK: - 登录账号（五平台多账号，凭证只存 Keychain）
+
+/// 一个登录账号。cookies 是平台凭证（等同登录态），
+/// 只存本机 Keychain，不进 UserDefaults、不上云、不打日志。
+struct MusicAccount: Codable, Identifiable, Hashable {
+    var id: String            // 平台:用户编号
+    var platform: String      // netease/qq/kugou/qishui/bodian
+    var userId: String
+    var nickname: String
+    var avatar: String
+    var cookies: [String: String]
+    var extra: [String: String] = [:]
+    var updatedAt: Double = 0
+    var expired: Bool = false
+}
+
+enum AccountStore {
+    private static let service = "us.ci.mmmmmof.mofmusic.accounts"
+    private static let accountKey = "musicAccountsV1"
+    private static let activeKey = "activeMusicAccountId"
+    private static let lock = NSLock()
+    private static var cached: [MusicAccount]?
+
+    static func all() -> [MusicAccount] {
+        lock.lock(); defer { lock.unlock() }
+        if let cached { return cached }
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: accountKey,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess, let data = item as? Data,
+              let list = try? JSONDecoder().decode(
+                [MusicAccount].self, from: data)
+        else { cached = []; return [] }
+        cached = list
+        return list
+    }
+
+    private static func persist(_ list: [MusicAccount]) {
+        lock.lock(); cached = list; lock.unlock()
+        guard let data = try? JSONEncoder().encode(list) else { return }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: accountKey,
+        ]
+        SecItemDelete(query as CFDictionary)
+        var add = query
+        add[kSecValueData as String] = data
+        add[kSecAttrAccessible as String] =
+            kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        SecItemAdd(add as CFDictionary, nil)
+    }
+
+    static var activeId: String {
+        get { UserDefaults.standard.string(forKey: activeKey) ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: activeKey) }
+    }
+
+    static func active() -> MusicAccount? {
+        let list = all()
+        return list.first { $0.id == activeId } ?? list.first
+    }
+
+    /// 某平台当前用的账号：激活的正好是这个平台就用它，
+    /// 不是就用这个平台最近登录的那个。搜索/播放借凭证时
+    /// 按平台拿，不串号。
+    static func account(for platform: String) -> MusicAccount? {
+        let list = all().filter { $0.platform == platform }
+        if let a = active(), a.platform == platform { return a }
+        return list.max { $0.updatedAt < $1.updatedAt }
+    }
+
+    static func upsert(_ account: MusicAccount) {
+        var list = all()
+        var next = account
+        next.updatedAt = Date().timeIntervalSince1970
+        next.expired = false
+        if let i = list.firstIndex(where: { $0.id == next.id }) {
+            list[i] = next
+        } else {
+            list.append(next)
+        }
+        persist(list)
+        activeId = next.id
+    }
+
+    static func updateCookies(id: String,
+                              cookies: [String: String]) {
+        guard !cookies.isEmpty else { return }
+        var list = all()
+        guard let i = list.firstIndex(where: { $0.id == id })
+        else { return }
+        for (k, v) in cookies where !v.isEmpty {
+            list[i].cookies[k] = v
+        }
+        list[i].updatedAt = Date().timeIntervalSince1970
+        persist(list)
+    }
+
+    static func markExpired(id: String) {
+        var list = all()
+        guard let i = list.firstIndex(where: { $0.id == id })
+        else { return }
+        list[i].expired = true
+        persist(list)
+    }
+
+    static func remove(id: String) {
+        var list = all()
+        list.removeAll { $0.id == id }
+        persist(list)
+        if activeId == id { activeId = list.first?.id ?? "" }
+    }
+
+    static func setActive(id: String) {
+        guard all().contains(where: { $0.id == id }) else { return }
+        activeId = id
+        // 切过去的账号算最近用，平台内借凭证优先它
+        var list = all()
+        if let i = list.firstIndex(where: { $0.id == id }) {
+            list[i].updatedAt = Date().timeIntervalSince1970
+            persist(list)
+        }
+    }
+}
+
+/// Cookie 头解析/拼装，各平台登录共用。
+enum CookieBox {
+    static func parse(_ text: String) -> [String: String] {
+        var out: [String: String] = [:]
+        for part in text.split(separator: ";") {
+            let kv = part.split(separator: "=", maxSplits: 1)
+            guard kv.count == 2 else { continue }
+            let k = kv[0].trimmingCharacters(in: .whitespaces)
+            let v = kv[1].trimmingCharacters(in: .whitespaces)
+            if !k.isEmpty, !v.isEmpty { out[k] = v }
+        }
+        return out
+    }
+
+    static func header(_ cookies: [String: String],
+                       keys: [String]? = nil) -> String {
+        let use = keys ?? Array(cookies.keys).sorted()
+        return use.compactMap { k in
+            cookies[k].map { "\(k)=\($0)" }
+        }.joined(separator: "; ")
+    }
+
+    /// 从响应 Set-Cookie 里吸收新凭证（只收白名单键）。
+    static func absorb(_ response: HTTPURLResponse?,
+                       into cookies: inout [String: String],
+                       keys: Set<String>) {
+        guard let response,
+              let raw = response.value(
+                forHTTPHeaderField: "Set-Cookie") else { return }
+        // 多个 cookie 逗号分隔，Expires 里也有逗号，按
+        // "键=" 出现位置切更稳
+        for key in keys {
+            guard let r = raw.range(of: "\(key)=") else { continue }
+            let tail = raw[r.upperBound...]
+            let value = tail.prefix {
+                $0 != ";" && $0 != "," && !$0.isWhitespace
+            }
+            if !value.isEmpty { cookies[key] = String(value) }
+        }
     }
 }
 
@@ -430,7 +632,7 @@ async let neTask: String = enabled.contains("netease")
     ? await neteaseDynamicCover(song: song) : ""
 async let qqTask: String = enabled.contains("qq")
     ? await qqDynamicCover(song: song) : ""
-async let appleTask: String = enabled.count == MusicSource.all.count
+async let appleTask: String = enabled.contains("netease") && enabled.contains("qq")
     ? await appleDynamicCover(title: song.title,
                               artist: song.artist) : ""
 let found: [String: String] = ["netease": await neTask,
@@ -439,7 +641,7 @@ let found: [String: String] = ["netease": await neTask,
 var order = song.source == "qq"
     ? ["qq", "netease", "apple"] : ["netease", "qq", "apple"]
 order = order.filter {
-    $0 == "apple" ? enabled.count == MusicSource.all.count
+    $0 == "apple" ? enabled.contains("netease") && enabled.contains("qq")
                   : enabled.contains($0)
 }
 let url = order.compactMap { found[$0] }.first { !$0.isEmpty } ?? ""
@@ -959,13 +1161,48 @@ return ""
         guard sourceEnabled(source) else { return [] }
         switch source {
         case "qq":
-            return await qqSearch(q, offset: offset, timeout: timeout)
+            // 登录态直连官方在前，本站多路兜底合并
+            async let direct = QQDirect.search(q, offset: offset,
+                                               account: AccountStore.account(for: "qq"))
+            async let legacy = qqSearch(q, offset: offset, timeout: timeout)
+            let (d, l) = await (direct, legacy)
+            return Array(cleanSearchResults(mergeSongs(d, l), query: q).prefix(30))
+        case "kugou", "qishui", "bodian":
+            let hits = await ProviderAPI.search(source, q, offset: offset)
+            return Array(cleanSearchResults(hits, query: q).prefix(30))
         case "kuwo":
             return await kuwoSearch(q, offset: offset, timeout: timeout)
         default:
-            let d = await get("/api/search?q=\(enc(q))&offset=\(offset)", timeout: timeout)
-            return parseSongs(d?["songs"], source: "netease")
+            async let direct = NeteaseDirect.search(
+                q, offset: offset, account: AccountStore.account(for: "netease"))
+            async let legacy: [Song] = {
+                let d = await get("/api/search?q=\(enc(q))&offset=\(offset)",
+                                  timeout: timeout)
+                return parseSongs(d?["songs"], source: "netease")
+            }()
+            let (d, l) = await (direct, legacy)
+            return Array(cleanSearchResults(mergeSongs(d, l), query: q).prefix(30))
         }
+    }
+
+    /// 两路结果合并：先定顺序，后补缺的封面/时长/歌手
+    static func mergeSongs(_ first: [Song], _ second: [Song]) -> [Song] {
+        var order: [String] = []
+        var byKey: [String: Song] = [:]
+        for song in first + second {
+            if var old = byKey[song.key] {
+                if old.cover.isEmpty { old.cover = song.cover }
+                if old.durationMs == 0 { old.durationMs = song.durationMs }
+                if old.artist.isEmpty { old.artist = song.artist }
+                if old.mediaMid == nil { old.mediaMid = song.mediaMid }
+                if old.numericId == nil { old.numericId = song.numericId }
+                byKey[song.key] = old
+            } else {
+                byKey[song.key] = song
+                order.append(song.key)
+            }
+        }
+        return order.compactMap { byKey[$0] }
     }
 
     /// 盗版/另一版标记：翻唱、伴奏、片段、铃声、DJ、bootleg 等。
@@ -1176,6 +1413,9 @@ return ""
 
     static func searchHome(source: String) async -> (chartName: String, chart: [Song], recommend: [Song]) {
         guard sourceEnabled(source) else { return ("排行", [], []) }
+        if ["kugou", "qishui", "bodian"].contains(source) {
+            return await ProviderAPI.searchHome(source)
+        }
         let d = await get("/api/search-home?source=\(source)")
         var chart = parseSongs(d?["chart"], source: source)
         var recommend = parseSongs(d?["recommend"], source: source)
@@ -1739,7 +1979,7 @@ return ""
         let knownSong = await withKnownDuration(song)
         // kind: 0 酷我路 / 1 其他路 / 2 扣满 / 3 封顶
         return await withTaskGroup(of: (Int, URL?).self, returning: URL?.self) { group in
-            group.addTask { (0, await kuwoLane(song: knownSong)) }
+            group.addTask { (0, await preferredLane(song: knownSong)) }
             group.addTask { (1, await otherLane(song: knownSong)) }
             group.addTask {
                 try? await Task.sleep(nanoseconds: 8_000_000_000)
@@ -1776,17 +2016,17 @@ return ""
         }
     }
 
-    /// 酷我路：酷我歌拿自己的；别的源按严格同歌去酷我找，
-    /// 三种写法（只歌名/无空格/有空格）并行搜，不串行等。
-    private static func kuwoLane(song: Song) async -> URL? {
-        guard sourceEnabled("kuwo") else { return nil }
-        if song.source == "kuwo" { return await playURL(song: song) }
+    /// 快路：酷狗优先（照以前酷我优先的规矩换到五路），
+    /// 别的源按严格同歌去酷狗找，三种写法并行搜。
+    private static func preferredLane(song: Song) async -> URL? {
+        guard sourceEnabled("kugou") else { return nil }
+        if song.source == "kugou" { return await playURL(song: song) }
         let title = cleanTitle(song.title)
         let artist = firstArtist(song)
         var queries = [title, title + artist, "\(title) \(artist)"]
         var seenQ = Set<String>()
         queries = queries.filter { seenQ.insert($0).inserted }
-        let hits = await parallelSearch(queries: queries, source: "kuwo", as: song)
+        let hits = await parallelSearch(queries: queries, source: "kugou", as: song)
         return await raceHitURLs(hits, as: song)
     }
 
@@ -1794,7 +2034,7 @@ return ""
     /// 谁先拿到用谁。镜像同编号原唱、128K，不认错歌。
     private static func otherLane(song: Song) async -> URL? {
         await withTaskGroup(of: URL?.self, returning: URL?.self) { group in
-            if song.source != "kuwo", sourceEnabled(song.source) {
+            if song.source != "kugou", sourceEnabled(song.source) {
                 group.addTask { await playURL(song: song) }
             }
             if song.source == "netease", sourceEnabled("netease") {
@@ -1812,11 +2052,9 @@ return ""
         let title = cleanTitle(song.title)
         let artist = firstArtist(song)
         var lanes: [(String, String)] = []
-        if song.source != "netease", sourceEnabled("netease") {
-            lanes.append(("\(title) \(artist)", "netease"))
-        }
-        if song.source != "qq", sourceEnabled("qq") {
-            lanes.append(("\(title) \(artist)", "qq"))
+        for src in enabledSources
+        where src != song.source && src != "kugou" {
+            lanes.append(("\(title) \(artist)", src))
         }
         guard !lanes.isEmpty else { return nil }
         let hits = await withTaskGroup(of: [Song].self, returning: [Song].self) { group in
@@ -1993,9 +2231,9 @@ return ""
             url = await resolveURL(song: song)
         } else {
             url = await playURL(song: song)
-            if url == nil, song.source != "kuwo" {
+            if url == nil, song.source != "kugou" {
                 let known = await withKnownDuration(song)
-                url = await kuwoLane(song: known)
+                url = await preferredLane(song: known)
                 if let url { storePlayURL(url, key: song.key) }
             }
         }
@@ -2114,7 +2352,11 @@ return ""
 
     private static func rawPlayURL(song: Song) async -> URL? {
         switch song.source {
+        case "kugou", "qishui", "bodian":
+            return await ProviderAPI.playURL(song)
         case "qq":
+            if let u = await QQDirect.playURL(
+                song, account: AccountStore.account(for: "qq")) { return u }
             let d = await get("/api/qq-detail?mid=\(enc(song.remoteId))", timeout: 3.5)
             if let u = d?["audioUrl"] as? String, usableAudioURL(u) { return webURL(u) }
             return nil
@@ -2132,6 +2374,8 @@ return ""
                   !s.lowercased().contains(".flac") else { return nil }
             return webURL(s)
         default:
+            if let u = await NeteaseDirect.playURL(
+                song, account: AccountStore.account(for: "netease")) { return u }
             let d = await get("/api/url?id=\(song.remoteId)", timeout: 3.5)
             if let u = d?["url"] as? String, usableAudioURL(u) { return webURL(u) }
             return nil
@@ -2190,6 +2434,12 @@ return ""
     }
 
     private static func fetchLyrics(song: Song) async -> ([LyricLine], Bool) {
+        // 酷狗/汽水/波点自己的歌词先拿（严格同一首，不串）
+        if ["kugou", "qishui", "bodian"].contains(song.source),
+           sourceEnabled(song.source) {
+            let lines = await ProviderAPI.lyrics(song)
+            if !lines.isEmpty { return (lines, true) }
+        }
         // 歌词也只从所选播放音源拿：选了网易云优先逐字+译文，
         // 没选网易云就只用 QQ 自己的逐行，酷我没有歌词接口
         if sourceEnabled("netease") {
@@ -2199,6 +2449,9 @@ return ""
             }
             async let own: ([LyricLine], Bool) = {
                 if song.source == "qq", sourceEnabled("qq") {
+                    let direct = await QQDirect.lyrics(
+                        song, account: AccountStore.account(for: "qq"))
+                    if !direct.isEmpty { return (direct, true) }
                     let d = await get("/api/qq-detail?mid=\(enc(song.remoteId))")
                     return (parseLRC(d?["lyric"] as? String ?? ""), d != nil)
                 }
@@ -2217,6 +2470,12 @@ return ""
             let (ownLines, ownResponded) = await own
             return (ownLines, ownResponded || mResponded)
         }
+        // 没选网易云：先原源自己的，再 QQ 严格同歌
+        if ["kugou", "qishui", "bodian"].contains(song.source),
+           sourceEnabled(song.source) {
+            let lines = await ProviderAPI.lyrics(song)
+            if !lines.isEmpty { return (lines, true) }
+        }
         guard sourceEnabled("qq") else { return ([], true) }
         var qqSong: Song? = song.source == "qq" ? song : nil
         if qqSong == nil {
@@ -2226,11 +2485,17 @@ return ""
             if qqSong == nil { return ([], !hits.isEmpty) }
         }
         guard let match = qqSong else { return ([], false) }
+        let direct = await QQDirect.lyrics(
+            match, account: AccountStore.account(for: "qq"))
+        if !direct.isEmpty { return (direct, true) }
         let d = await get("/api/qq-detail?mid=\(enc(match.remoteId))")
         return (parseLRC(d?["lyric"] as? String ?? ""), d != nil)
     }
 
     private static func neteaseLyrics(id: String) async -> ([LyricLine]?, Bool) {
+        let direct = await NeteaseDirect.lyrics(
+            id: id, account: AccountStore.account(for: "netease"))
+        if !direct.isEmpty { return (direct, true) }
         let d = await get("/api/lyric?id=\(id)")
         guard let d else { return (nil, false) }
         let lrc = d["lyric"] as? String ?? ""
@@ -2313,6 +2578,3819 @@ return ""
         return out.sorted { $0.time < $1.time }.enumerated().map { i, line in
             var l = line; l.seq = i; return l
         }
+    }
+}
+
+
+// MARK: - 五平台直连（自己写，参照 Antunes 的协议思路）
+
+enum PJSON {
+    static func dict(_ v: Any?) -> [String: Any] {
+        v as? [String: Any] ?? [:]
+    }
+    static func list(_ v: Any?) -> [[String: Any]] {
+        v as? [[String: Any]] ?? []
+    }
+    static func str(_ v: Any?) -> String {
+        if let s = v as? String { return s }
+        if let n = v as? NSNumber { return n.stringValue }
+        return ""
+    }
+    static func int(_ v: Any?) -> Int {
+        if let n = v as? NSNumber { return n.intValue }
+        return Int(str(v)) ?? 0
+    }
+    static func int64(_ v: Any?) -> Int64 {
+        if let n = v as? NSNumber { return n.int64Value }
+        return Int64(str(v)) ?? 0
+    }
+}
+
+enum ProviderHTTP {
+    static func request(
+        _ urlString: String, method: String = "GET",
+        headers: [String: String] = [:], body: Data? = nil,
+        timeout: TimeInterval = 12
+    ) async -> (Data, HTTPURLResponse?)? {
+        guard let url = URL(string: urlString) else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.httpBody = body
+        req.timeoutInterval = timeout
+        req.httpShouldHandleCookies = false
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        guard let (data, resp) = try? await URLSession.shared.data(
+            for: req) else { return nil }
+        return (data, resp as? HTTPURLResponse)
+    }
+
+    static func json(
+        _ urlString: String, method: String = "GET",
+        headers: [String: String] = [:], body: Data? = nil,
+        timeout: TimeInterval = 12
+    ) async -> ([String: Any], HTTPURLResponse?)? {
+        guard let (data, resp) = await request(
+            urlString, method: method, headers: headers,
+            body: body, timeout: timeout),
+              let obj = (try? JSONSerialization.jsonObject(with: data))
+                as? [String: Any]
+        else { return nil }
+        return (obj, resp)
+    }
+
+    static func form(_ fields: [String: String]) -> Data {
+        fields.map { "\(API.enc($0.key))=\(API.enc($0.value))" }
+            .joined(separator: "&").data(using: .utf8) ?? Data()
+    }
+
+    static func jsonBody(_ obj: [String: Any]) -> Data {
+        (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
+    }
+}
+
+// MARK: 网易云直连（eapi + 扫码/短信/Cookie）
+
+enum NeteaseDirect {
+    static let cookieKeys: Set<String> = ["MUSIC_U", "__csrf", "NMTID"]
+    private static let ua =
+        "NeteaseMusic 9.0.90/5038 (iPhone; iOS 16.2; zh_CN)"
+
+    private static var deviceId: String {
+        let key = "neteaseDeviceIdV1"
+        if let saved = UserDefaults.standard.string(forKey: key),
+           saved.count == 52 { return saved }
+        let fresh = (0..<26).map {
+            _ in String(format: "%02X", UInt8.random(in: 0...255))
+        }.joined()
+        UserDefaults.standard.set(fresh, forKey: key)
+        return fresh
+    }
+
+    private static func aesECB(_ data: Data, key: String) -> Data? {
+        let keyData = Array(key.utf8)
+        var out = [UInt8](repeating: 0, count: data.count + 32)
+        var moved = 0
+        let status = CCCrypt(
+            CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmAES128),
+            CCOptions(kCCOptionECBMode | kCCOptionPKCS7Padding),
+            keyData, keyData.count, nil,
+            [UInt8](data), data.count, &out, out.count, &moved)
+        guard status == kCCSuccess else { return nil }
+        return Data(out.prefix(moved))
+    }
+
+    /// eapi 请求。播放类路径先 iOS 参数，-460 再退桌面参数。
+    static func eapi(
+        _ path: String, payload: [String: Any],
+        cookies: [String: String], iosParams: Bool = false
+    ) async -> ([String: Any], [String: String])? {
+        let apiPath = "/api" + path
+        var body = payload
+        var header: [String: Any] = [
+            "osver": iosParams ? "16.2" : "17.0",
+            "deviceId": deviceId,
+            "os": iosParams ? "ios" : "pc",
+            "appver": iosParams ? "9.0.90" : "3.1.17.204416",
+            "versioncode": "140",
+            "mobilename": "iPhone",
+            "buildver": String(Int(Date().timeIntervalSince1970)),
+            "resolution": "1170x2532",
+            "channel": iosParams ? "distribution" : "netease",
+            "requestId": "\(Int(Date().timeIntervalSince1970 * 1000))_"
+                + String(format: "%04d", Int.random(in: 0...9999)),
+            "__csrf": cookies["__csrf"] ?? "",
+        ]
+        if let u = cookies["MUSIC_U"] { header["MUSIC_U"] = u }
+        if let n = cookies["NMTID"] { header["NMTID"] = n }
+        body["header"] = header
+        body["e_r"] = false
+        guard let payloadData = try? JSONSerialization.data(
+                withJSONObject: body),
+              let payloadText = String(data: payloadData,
+                                       encoding: .utf8)
+        else { return nil }
+        let digest = Insecure.MD5.hash(
+            data: Data("nobody\(apiPath)use\(payloadText)md5forencrypt"
+                .utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        let plain = "\(apiPath)-36cd479b6b5-\(payloadText)"
+            + "-36cd479b6b5-\(digest)"
+        guard let cipher = aesECB(Data(plain.utf8),
+                                  key: "e82ckenh8dichen8")
+        else { return nil }
+        let params = cipher.map { String(format: "%02X", $0) }.joined()
+        var cookie = cookies
+        cookie["os"] = iosParams ? "ios" : "pc"
+        cookie["appver"] = iosParams ? "9.0.90" : "3.1.17.204416"
+        let result = await ProviderHTTP.json(
+            "https://interface.music.163.com/eapi" + path,
+            method: "POST",
+            headers: [
+                "User-Agent": ua,
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Cookie": CookieBox.header(cookie),
+                "Referer": "https://music.163.com/",
+            ],
+            body: ProviderHTTP.form(["params": params]))
+        guard let (json, resp) = result else { return nil }
+        var next = cookies
+        CookieBox.absorb(resp, into: &next, keys: cookieKeys)
+        return (json, next)
+    }
+
+    /// 明文 web api（短信登录走这条）。
+    static func webAPI(
+        _ path: String, fields: [String: String],
+        cookies: [String: String]
+    ) async -> ([String: Any], [String: String])? {
+        let result = await ProviderHTTP.json(
+            "https://music.163.com/api" + path,
+            method: "POST",
+            headers: [
+                "User-Agent": API.ua,
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Cookie": CookieBox.header(cookies),
+                "Referer": "https://music.163.com/",
+            ],
+            body: ProviderHTTP.form(fields))
+        guard let (json, resp) = result else { return nil }
+        var next = cookies
+        CookieBox.absorb(resp, into: &next, keys: cookieKeys)
+        return (json, next)
+    }
+
+    static func account(cookies: [String: String]) async
+        -> MusicAccount? {
+        guard cookies["MUSIC_U"] != nil,
+              let (json, next) = await eapi(
+                "/nuser/account/get", payload: [:], cookies: cookies),
+              PJSON.int(json["code"]) == 200
+        else { return nil }
+        let profile = PJSON.dict(json["profile"])
+        let uid = PJSON.str(profile["userId"])
+        guard !uid.isEmpty, uid != "0" else { return nil }
+        return MusicAccount(
+            id: "netease:\(uid)", platform: "netease", userId: uid,
+            nickname: PJSON.str(profile["nickname"]),
+            avatar: PJSON.str(profile["avatarUrl"]),
+            cookies: next,
+            extra: ["vipType": PJSON.str(profile["vipType"])])
+    }
+
+    static func playlists(account: MusicAccount) async
+        -> [PlaylistInfo] {
+        guard let (json, next) = await eapi(
+            "/user/playlist",
+            payload: ["uid": account.userId, "limit": 2000,
+                      "offset": 0, "includeVideo": true],
+            cookies: account.cookies)
+        else { return [] }
+        AccountStore.updateCookies(id: account.id, cookies: next)
+        return PJSON.list(json["playlist"]).compactMap { p in
+            let pid = PJSON.int64(p["id"])
+            guard pid != 0 else { return nil }
+            let liked = PJSON.int(p["specialType"]) == 5
+            let creator = PJSON.str(PJSON.dict(p["creator"])["userId"])
+            return PlaylistInfo(
+                id: pid, name: PJSON.str(p["name"]),
+                cover: PJSON.str(p["picUrl"]).isEmpty
+                    ? PJSON.str(p["coverImgUrl"])
+                    : PJSON.str(p["picUrl"]),
+                count: PJSON.int(p["trackCount"]), liked: liked,
+                source: "netease", remoteId: String(pid),
+                accountId: account.id,
+                subtitle: liked ? "我喜欢"
+                    : (creator == account.userId ? "自建" : "收藏"))
+        }
+    }
+
+    static func song(_ d: [String: Any]) -> Song? {
+        let id = PJSON.int64(d["id"])
+        guard id != 0 else { return nil }
+        let artists = PJSON.list(d["ar"]).isEmpty
+            ? PJSON.list(d["artists"]) : PJSON.list(d["ar"])
+        let album = PJSON.dict(d["al"]).isEmpty
+            ? PJSON.dict(d["album"]) : PJSON.dict(d["al"])
+        let duration = PJSON.int(d["dt"]) != 0
+            ? PJSON.int(d["dt"]) : PJSON.int(d["duration"])
+        return Song(
+            key: "netease:\(id)", title: PJSON.str(d["name"]),
+            artist: artists.map { PJSON.str($0["name"]) }
+                .filter { !$0.isEmpty }.joined(separator: " / "),
+            durationMs: duration,
+            cover: PJSON.str(album["picUrl"]),
+            source: "netease", remoteId: String(id),
+            numericId: String(id))
+    }
+
+    static func playlistSongs(account: MusicAccount,
+                              playlist: PlaylistInfo) async -> [Song] {
+        let pid = playlist.remoteId ?? String(playlist.id)
+        guard let (json, next) = await eapi(
+            "/v6/playlist/detail",
+            payload: ["id": pid, "n": 100000, "s": 8],
+            cookies: account.cookies)
+        else { return [] }
+        AccountStore.updateCookies(id: account.id, cookies: next)
+        let pl = PJSON.dict(json["playlist"])
+        var songs = PJSON.list(pl["tracks"]).compactMap { song($0) }
+        let ids = PJSON.list(pl["trackIds"]).map {
+            PJSON.str($0["id"])
+        }.filter { !$0.isEmpty }
+        if ids.count > songs.count {
+            let have = Set(songs.map { $0.remoteId })
+            let missing = ids.filter { !have.contains($0) }
+            var byId: [String: Song] = [:]
+            for s in songs { byId[s.remoteId] = s }
+            for start in stride(from: 0, to: missing.count, by: 500) {
+                let batch = Array(missing[start..<min(
+                    start + 500, missing.count)])
+                let c = "[" + batch.map { "{\"id\":\($0)}" }
+                    .joined(separator: ",") + "]"
+                if let (detail, _) = await eapi(
+                    "/v3/song/detail", payload: ["c": c],
+                    cookies: next) {
+                    for d in PJSON.list(detail["songs"]) {
+                        if let s = song(d) { byId[s.remoteId] = s }
+                    }
+                }
+            }
+            songs = ids.compactMap { byId[$0] }
+        }
+        return songs.filter { !$0.title.isEmpty }
+    }
+
+    static func likedIds(account: MusicAccount) async -> Set<String> {
+        guard let (json, _) = await eapi(
+            "/song/like/get", payload: ["uid": account.userId],
+            cookies: account.cookies)
+        else { return [] }
+        return Set((json["ids"] as? [Any] ?? []).map {
+            PJSON.str($0)
+        }.filter { !$0.isEmpty })
+    }
+
+    static func setLiked(account: MusicAccount, song: Song,
+                         liked: Bool) async -> Bool {
+        guard let (json, next) = await eapi(
+            "/radio/like",
+            payload: ["alg": "itembased", "trackId": song.remoteId,
+                      "like": liked ? "true" : "false", "time": "3"],
+            cookies: account.cookies)
+        else { return false }
+        AccountStore.updateCookies(id: account.id, cookies: next)
+        return PJSON.int(json["code"]) == 200
+    }
+
+    static func search(_ q: String, offset: Int,
+                       account: MusicAccount?) async -> [Song] {
+        let cookies = account?.cookies ?? [:]
+        guard let (json, next) = await eapi(
+            "/cloudsearch/pc",
+            payload: ["s": q, "type": 1, "limit": 30,
+                      "offset": offset, "total": true],
+            cookies: cookies)
+        else { return [] }
+        if let account {
+            AccountStore.updateCookies(id: account.id, cookies: next)
+        }
+        let result = PJSON.dict(json["result"])
+        return PJSON.list(result["songs"]).compactMap { song($0) }
+            .filter { !$0.title.isEmpty }
+    }
+
+    static func playURL(song: Song,
+                        account: MusicAccount?) async -> URL? {
+        for ios in [true, false] {
+            guard let (json, next) = await eapi(
+                "/song/enhance/player/url/v1",
+                payload: ["ids": "[\(song.remoteId)]",
+                          "level": "standard",
+                          "encodeType": "flac"],
+                cookies: account?.cookies ?? [:], iosParams: ios)
+            else { continue }
+            if let account {
+                AccountStore.updateCookies(id: account.id,
+                                           cookies: next)
+            }
+            if PJSON.int(json["code"]) == -460, ios { continue }
+            let first = PJSON.list(json["data"]).first ?? [:]
+            if first["freeTrialInfo"] != nil,
+               !(first["freeTrialInfo"] is NSNull) {
+                return nil
+            }
+            let url = PJSON.str(first["url"])
+            if API.usableAudioURL(url) { return API.webURL(url) }
+            return nil
+        }
+        return nil
+    }
+
+    static func lyrics(song: Song,
+                       account: MusicAccount?) async -> [LyricLine] {
+        let cookies = account?.cookies ?? [:]
+        if let (json, _) = await eapi(
+            "/song/lyric/v1",
+            payload: ["id": song.remoteId, "cp": false, "lv": 0,
+                      "kv": 0, "tv": 0, "rv": 0, "yv": 0,
+                      "ytv": 0, "yrv": 0],
+            cookies: cookies) {
+            let yrc = PJSON.str(PJSON.dict(json["yrc"])["lyric"])
+            let lrc = PJSON.str(PJSON.dict(json["lrc"])["lyric"])
+            let yrcLines = API.parseYRC(yrc)
+            let base = yrcLines.count >= 3 ? yrcLines
+                : API.parseLRC(lrc)
+            if !base.isEmpty {
+                let trans = API.parseLRC(
+                    PJSON.str(PJSON.dict(json["ytlrc"])["lyric"]))
+                if trans.isEmpty { return base }
+                return base.map { line in
+                    var l = line
+                    if let t = trans.min(by: {
+                        abs($0.time - line.time)
+                            < abs($1.time - line.time)
+                    }), abs(t.time - line.time) < 1.2 {
+                        l.translation = t.text
+                    }
+                    return l
+                }
+            }
+        }
+        return []
+    }
+
+    // 扫码登录
+    static func qrKey() async -> String? {
+        guard let (json, _) = await eapi(
+            "/login/qrcode/unikey", payload: ["type": 3],
+            cookies: [:]),
+              PJSON.int(json["code"]) == 200
+        else { return nil }
+        let key = PJSON.str(PJSON.dict(json["data"])["unikey"])
+        return key.isEmpty ? nil : key
+    }
+
+    /// code: 800过期 801等待 802已扫 803成功
+    static func qrPoll(key: String) async
+        -> (code: Int, cookies: [String: String],
+            nickname: String, avatar: String) {
+        guard let (json, next) = await eapi(
+            "/login/qrcode/client/login",
+            payload: ["key": key, "type": 3], cookies: [:])
+        else { return (0, [:], "", "") }
+        return (PJSON.int(json["code"]), next,
+                PJSON.str(json["nickname"]),
+                PJSON.str(json["avatarUrl"]))
+    }
+
+    static func smsSend(phone: String) async -> Bool {
+        guard let (json, _) = await webAPI(
+            "/sms/captcha/sent",
+            fields: ["ctcode": "86", "cellphone": phone,
+                     "secrete": "music_middleuser_pclogin"],
+            cookies: [:])
+        else { return false }
+        return PJSON.int(json["code"]) == 200
+    }
+
+    static func smsLogin(phone: String, code: String) async
+        -> MusicAccount? {
+        guard let (json, next) = await webAPI(
+            "/w/login/cellphone",
+            fields: ["type": "1", "https": "true", "phone": phone,
+                     "countrycode": "86", "captcha": code,
+                     "remember": "true"],
+            cookies: [:]),
+              PJSON.int(json["code"]) == 200
+        else { return nil }
+        return await account(cookies: next)
+    }
+}
+
+// MARK: QQ 音乐直连（musicu + 扫码/Cookie）
+
+enum QQDirect {
+    static let cookieKeys: Set<String> = [
+        "uin", "p_uin", "wxuin", "wxopenid", "qm_keyst",
+        "qqmusic_key", "music_key", "musickey", "wxskey",
+        "wx_skey", "p_skey", "skey", "encryptUin", "euin",
+        "openid", "unionid", "refresh_token", "musickeyCreateTime",
+        "keyExpiresIn", "ptnick", "logo", "tmeLoginType",
+        "str_musicid", "musicid", "loginType",
+    ]
+    private static let webUA =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        + "AppleWebKit/537.36 (KHTML, like Gecko) "
+        + "Chrome/120.0 Safari/537.36"
+    private static let appUA = "QQMusic 14090008(android 10)"
+
+    static var guid: String {
+        let key = "qqGuidV1"
+        if let saved = UserDefaults.standard.string(forKey: key),
+           saved.count == 10 { return saved }
+        let fresh = String((0..<10).map {
+            _ in String(Int.random(in: 0...9))
+        }.joined())
+        UserDefaults.standard.set(fresh, forKey: key)
+        return fresh
+    }
+
+    static func hash5381(_ text: String) -> Int {
+        var h = 5381
+        for unit in text.utf16 {
+            h = (h + (h << 5) + Int(unit)) & 0x7fff_ffff
+        }
+        return h
+    }
+
+    static func gTk(_ cookies: [String: String]) -> Int {
+        for k in ["p_skey", "skey", "qm_keyst", "qqmusic_key"] {
+            if let v = cookies[k], !v.isEmpty { return hash5381(v) }
+        }
+        return 5381
+    }
+
+    private static func loginType(_ cookies: [String: String]) -> Int {
+        Int(cookies["tmeLoginType"] ?? cookies["loginType"] ?? "")
+            ?? (cookies["wxuin"] != nil ? 1 : 2)
+    }
+
+    private static func authst(_ cookies: [String: String]) -> String {
+        cookies["musickey"] ?? cookies["qm_keyst"]
+            ?? cookies["qqmusic_key"] ?? cookies["music_key"] ?? ""
+    }
+
+    private static func uin(_ cookies: [String: String]) -> String {
+        let raw = cookies["uin"] ?? cookies["p_uin"]
+            ?? cookies["str_musicid"] ?? cookies["musicid"] ?? "0"
+        return raw.replacingOccurrences(of: "o", with: "")
+    }
+
+    static func comm(kind: String,
+                     cookies: [String: String]) -> [String: Any] {
+        switch kind {
+        case "desktop":
+            return ["ct": 19, "cv": 1859, "uin": 0]
+        case "app":
+            return ["ct": 11, "cv": 14090008, "v": 14090008,
+                    "chid": "10003505", "tmeAppID": "qqmusic",
+                    "tmeLoginType": loginType(cookies),
+                    "qq": uin(cookies), "uin": uin(cookies),
+                    "authst": authst(cookies)]
+        case "vkey":
+            return ["uin": uin(cookies), "format": "json",
+                    "ct": 20, "cv": 0, "authst": authst(cookies),
+                    "qq": uin(cookies),
+                    "tmeLoginType": loginType(cookies)]
+        default:
+            return ["ct": 24, "cv": 0, "uin": uin(cookies),
+                    "qq": uin(cookies), "format": "json",
+                    "tmeLoginType": loginType(cookies),
+                    "authst": authst(cookies)]
+        }
+    }
+
+    /// musicu 一次可带多个 req，返回每个 req 的 data。
+    static func musicu(
+        _ reqs: [(module: String, method: String,
+                  param: [String: Any])],
+        kind: String = "web", cookies: [String: String]
+    ) async -> ([[String: Any]], [String: String])? {
+        var body: [String: Any] = ["comm": comm(kind: kind,
+                                                cookies: cookies)]
+        for (i, req) in reqs.enumerated() {
+            body["req_\(i)"] = ["module": req.module,
+                                "method": req.method,
+                                "param": req.param]
+        }
+        let result = await ProviderHTTP.json(
+            "https://u.y.qq.com/cgi-bin/musicu.fcg",
+            method: "POST",
+            headers: [
+                "User-Agent": kind == "app" ? appUA : webUA,
+                "Content-Type": "application/json",
+                "Cookie": CookieBox.header(cookies),
+                "Referer": "https://y.qq.com/",
+            ],
+            body: ProviderHTTP.jsonBody(body))
+        guard let (json, resp) = result else { return nil }
+        var next = cookies
+        CookieBox.absorb(resp, into: &next, keys: cookieKeys)
+        var out: [[String: Any]] = []
+        for i in reqs.indices {
+            let item = PJSON.dict(json["req_\(i)"])
+            out.append(PJSON.int(item["code"]) == 0
+                ? PJSON.dict(item["data"]) : [:])
+        }
+        return (out, next)
+    }
+
+    static func account(cookies: [String: String]) async
+        -> MusicAccount? {
+        let hasIdentity = ["uin", "p_uin", "wxuin", "str_musicid"]
+            .contains { cookies[$0] != nil }
+        let hasKey = ["qm_keyst", "qqmusic_key", "musickey",
+                      "music_key", "wxskey", "p_skey", "skey"]
+            .contains { cookies[$0] != nil }
+        guard hasIdentity, hasKey else { return nil }
+        var next = cookies
+        var nickname = ""
+        var avatar = ""
+        var encrypt = cookies["encryptUin"] ?? cookies["euin"] ?? ""
+        if let (datas, merged) = await musicu(
+            [("music.UnifiedHomepage.UnifiedHomepageSrv",
+              "GetHomepageHeader",
+              ["uin": encrypt.isEmpty ? uin(cookies) : encrypt,
+               "IsQueryTabDetail": 0])],
+            kind: "app", cookies: cookies),
+           let data = datas.first, !data.isEmpty {
+            next = merged
+            let base = PJSON.dict(PJSON.dict(data["Info"])["BaseInfo"])
+            nickname = PJSON.str(base["Name"]).isEmpty
+                ? PJSON.str(base["Nick"]) : PJSON.str(base["Name"])
+            avatar = PJSON.str(base["BigAvatar"]).isEmpty
+                ? PJSON.str(base["Avatar"])
+                : PJSON.str(base["BigAvatar"])
+        }
+        if nickname.isEmpty {
+            // 老主页接口兜底，顺便拿 encrypt_uin
+            let url = "https://c.y.qq.com/rsc/fcgi-bin/"
+                + "fcg_get_profile_homepage.fcg?cid=205360838"
+                + "&userid=0&g_tk=\(gTk(cookies))"
+                + "&loginUin=\(uin(cookies))&format=json"
+            if let (json, resp) = await ProviderHTTP.json(
+                url, headers: [
+                    "User-Agent": webUA,
+                    "Cookie": CookieBox.header(cookies),
+                    "Referer": "https://y.qq.com/",
+                ]) {
+                CookieBox.absorb(resp, into: &next, keys: cookieKeys)
+                let creator = PJSON.dict(
+                    PJSON.dict(json["data"])["creator"])
+                nickname = PJSON.str(creator["nick"])
+                avatar = PJSON.str(creator["headpic"])
+                if encrypt.isEmpty {
+                    encrypt = PJSON.str(creator["encrypt_uin"])
+                }
+            }
+        }
+        // 资料拿不到就当凭证无效，不存假登录
+        guard !nickname.isEmpty else { return nil }
+        if !encrypt.isEmpty { next["encryptUin"] = encrypt }
+        let uid = uin(next)
+        guard uid != "0", !uid.isEmpty else { return nil }
+        return MusicAccount(
+            id: "qq:\(uid)", platform: "qq", userId: uid,
+            nickname: nickname, avatar: avatar, cookies: next,
+            extra: ["encryptUin": encrypt,
+                    "loginType": String(loginType(next))])
+    }
+
+    static func song(_ d: [String: Any]) -> Song? {
+        let mid = PJSON.str(d["mid"]).isEmpty
+            ? PJSON.str(d["songmid"]) : PJSON.str(d["mid"])
+        guard !mid.isEmpty else { return nil }
+        let album = PJSON.dict(d["album"])
+        let albumMid = PJSON.str(album["mid"]).isEmpty
+            ? PJSON.str(d["albummid"]) : PJSON.str(album["mid"])
+        let pmid = PJSON.str(album["pmid"])
+        let coverMid = pmid.isEmpty ? albumMid : pmid
+        let file = PJSON.dict(d["file"])
+        let mediaMid = PJSON.str(file["media_mid"]).isEmpty
+            ? PJSON.str(d["strMediaMid"])
+            : PJSON.str(file["media_mid"])
+        let numeric = PJSON.str(d["id"]).isEmpty
+            ? PJSON.str(d["songid"]) : PJSON.str(d["id"])
+        return Song(
+            key: "qq:\(mid)",
+            title: PJSON.str(d["name"]).isEmpty
+                ? PJSON.str(d["songname"]) : PJSON.str(d["name"]),
+            artist: PJSON.list(d["singer"]).map {
+                PJSON.str($0["name"])
+            }.filter { !$0.isEmpty }.joined(separator: " / "),
+            durationMs: PJSON.int(d["interval"]) * 1000,
+            cover: coverMid.isEmpty ? ""
+                : "https://y.gtimg.cn/music/photo_new/"
+                + "T002R500x500M000\(coverMid).jpg",
+            source: "qq", remoteId: mid,
+            mediaMid: mediaMid.isEmpty ? nil : mediaMid,
+            numericId: numeric.isEmpty || numeric == "0"
+                ? nil : numeric)
+    }
+
+    private static func playlistInfo(
+        _ p: [String: Any], account: MusicAccount,
+        subtitle: String
+    ) -> PlaylistInfo? {
+        let dissid = [p["dissid"], p["diss_id"], p["tid"],
+                      p["dirid"]].map { PJSON.str($0) }
+            .first { !$0.isEmpty && $0 != "0" } ?? ""
+        let dirid = PJSON.int(p["dirid"])
+        let name = [p["dirName"], p["diss_name"], p["name"],
+                    p["title"]].map { PJSON.str($0) }
+            .first { !$0.isEmpty } ?? ""
+        guard !dissid.isEmpty, !name.isEmpty,
+              !name.contains("空间背景") else { return nil }
+        let cover = [p["logo"], p["picurl"], p["cover"],
+                     p["imgurl"]].map { PJSON.str($0) }
+            .first { $0.hasPrefix("http") } ?? ""
+        let count = [p["songNum"], p["song_cnt"], p["songnum"],
+                     p["total"]].map { PJSON.int($0) }
+            .first { $0 > 0 } ?? 0
+        return PlaylistInfo(
+            id: Int64(dissid) ?? Int64(abs(dissid.hashValue)),
+            name: dirid == 201 ? "我喜欢的音乐" : name,
+            cover: cover, count: count, liked: dirid == 201,
+            source: "qq", remoteId: dissid,
+            accountId: account.id,
+            subtitle: dirid == 201 ? "我喜欢" : subtitle)
+    }
+
+    static func playlists(account: MusicAccount) async
+        -> [PlaylistInfo] {
+        var out: [PlaylistInfo] = []
+        var seen = Set<String>()
+        func add(_ list: [PlaylistInfo]) {
+            for pl in list where seen.insert(pl.remoteId ?? "")
+                .inserted { out.append(pl) }
+        }
+        if let (datas, next) = await musicu(
+            [("music.musicasset.PlaylistBaseRead",
+              "GetPlaylistByUin", ["uin": account.userId])],
+            kind: "app", cookies: account.cookies),
+           let data = datas.first {
+            AccountStore.updateCookies(id: account.id, cookies: next)
+            add(PJSON.list(data["v_playlist"]).compactMap {
+                playlistInfo($0, account: account, subtitle: "自建")
+            })
+        }
+        let encrypt = account.extra["encryptUin"]
+            ?? account.cookies["encryptUin"] ?? ""
+        if !encrypt.isEmpty,
+           let (datas, _) = await musicu(
+            [("music.musicasset.PlaylistFavRead",
+              "CgiGetPlaylistFavInfo",
+              ["uin": encrypt, "offset": 0, "size": 100])],
+            kind: "app", cookies: account.cookies),
+           let data = datas.first {
+            add(PJSON.list(data["v_list"]).compactMap {
+                playlistInfo($0, account: account, subtitle: "收藏")
+            })
+        }
+        if out.isEmpty {
+            // 老主页兜底
+            let url = "https://c.y.qq.com/rsc/fcgi-bin/"
+                + "fcg_get_profile_homepage.fcg?cid=205360838"
+                + "&userid=\(account.userId)&g_tk=\(gTk(account.cookies))"
+                + "&loginUin=\(account.userId)&format=json"
+            if let (json, _) = await ProviderHTTP.json(
+                url, headers: [
+                    "User-Agent": webUA,
+                    "Cookie": CookieBox.header(account.cookies),
+                    "Referer": "https://y.qq.com/",
+                ]) {
+                let data = PJSON.dict(json["data"])
+                add(PJSON.list(data["mymusic"]).compactMap {
+                    playlistInfo($0, account: account,
+                                 subtitle: "自建")
+                })
+                add(PJSON.list(PJSON.dict(data["mydiss"])["list"])
+                    .compactMap {
+                        playlistInfo($0, account: account,
+                                     subtitle: "自建")
+                    })
+            }
+        }
+        return out
+    }
+
+    static func playlistSongs(account: MusicAccount,
+                              playlist: PlaylistInfo) async -> [Song] {
+        let dissid = playlist.remoteId ?? String(playlist.id)
+        let url = "https://c.y.qq.com/qzone/fcg-bin/"
+            + "fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1"
+            + "&onlysong=0&new_format=1&disstid=\(dissid)"
+            + "&loginUin=\(account.userId)&g_tk=\(gTk(account.cookies))"
+        if let (json, _) = await ProviderHTTP.json(
+            url, headers: [
+                "User-Agent": webUA,
+                "Cookie": CookieBox.header(account.cookies),
+                "Referer": "https://y.qq.com/",
+            ], timeout: 20) {
+            let cd = PJSON.list(json["cdlist"]).first ?? [:]
+            let songs = PJSON.list(cd["songlist"])
+                .compactMap { song($0) }
+                .filter { !$0.title.isEmpty }
+            if !songs.isEmpty { return songs }
+        }
+        if let (datas, _) = await musicu(
+            [("music.srfDissInfo.aiDissInfo",
+              "uniform_get_Dissinfo",
+              ["disstid": Int(dissid) ?? 0, "userinfo": 1,
+               "tag": 1, "song_begin": 0, "song_num": 500])],
+            kind: "app", cookies: account.cookies),
+           let data = datas.first {
+            return PJSON.list(data["songlist"])
+                .compactMap { song($0) }
+                .filter { !$0.title.isEmpty }
+        }
+        return []
+    }
+
+    static func search(_ q: String, offset: Int,
+                       account: MusicAccount?) async -> [Song] {
+        let page = offset / 30 + 1
+        guard let (datas, _) = await musicu(
+            [("music.search.SearchCgiService",
+              "DoSearchForQQMusicDesktop",
+              ["query": q, "search_type": 0, "num_per_page": 30,
+               "page_num": page, "grp": 1,
+               "remoteplace": "txt.newclient.top"])],
+            kind: "desktop", cookies: account?.cookies ?? [:]),
+              let data = datas.first
+        else { return [] }
+        let body = PJSON.dict(data["body"])
+        let list = PJSON.list(PJSON.dict(body["song"])["list"])
+        return list.compactMap { song($0) }
+            .filter { !$0.title.isEmpty }
+    }
+
+    static func playURL(song: Song,
+                        account: MusicAccount?) async -> URL? {
+        let cookies = account?.cookies ?? [:]
+        var mediaMid = song.mediaMid ?? ""
+        if mediaMid.isEmpty {
+            // 旧歌单只有 MID：搜同名认准 MID 补 mediaMid
+            let hits = await search(
+                song.artist + " " + song.title, offset: 0,
+                account: account)
+            mediaMid = hits.first {
+                $0.remoteId == song.remoteId
+            }?.mediaMid ?? ""
+        }
+        guard !mediaMid.isEmpty else { return nil }
+        for filename in ["M500\(mediaMid).mp3",
+                         "C400\(mediaMid).m4a"] {
+            guard let (datas, next) = await musicu(
+                [("CDN.SrfCdnDispatchServer", "GetCdnDispatch",
+                  ["guid": guid, "calltype": 0, "userip": ""]),
+                 ("vkey.GetVkeyServer", "CgiGetVkey",
+                  ["guid": guid, "songmid": [song.remoteId],
+                   "songtype": [0], "uin": uin(cookies),
+                   "loginflag": 1, "platform": "20",
+                   "filename": [filename]])],
+                kind: "vkey", cookies: cookies),
+                  datas.count >= 2
+            else { continue }
+            if let account {
+                AccountStore.updateCookies(id: account.id,
+                                           cookies: next)
+            }
+            let info = PJSON.list(datas[1]["midurlinfo"]).first ?? [:]
+            let purl = PJSON.str(info["purl"])
+            let sip = (datas[1]["sip"] as? [Any] ?? [])
+                .map { PJSON.str($0) }.first {
+                    $0.hasPrefix("http")
+                } ?? (datas[0]["sip"] as? [Any] ?? [])
+                .map { PJSON.str($0) }.first {
+                    $0.hasPrefix("http")
+                } ?? ""
+            guard !purl.isEmpty, !purl.contains("trial"),
+                  !sip.isEmpty else { continue }
+            let full = purl.hasPrefix("http") ? purl : sip + purl
+            if API.usableAudioURL(full) { return API.webURL(full) }
+        }
+        return nil
+    }
+
+    static func lyrics(song: Song) async -> [LyricLine] {
+        let url = "https://c.y.qq.com/lyric/fcgi-bin/"
+            + "fcg_query_lyric_new.fcg?songmid=\(song.remoteId)"
+            + "&format=json&nobase64=1&g_tk=5381"
+        guard let (json, _) = await ProviderHTTP.json(
+            url, headers: ["User-Agent": webUA,
+                           "Referer": "https://y.qq.com/"])
+        else { return [] }
+        func clean(_ t: String) -> String {
+            t.replacingOccurrences(of: "&apos;", with: "'")
+                .replacingOccurrences(of: "&quot;", with: "\"")
+                .replacingOccurrences(of: "&amp;", with: "&")
+                .replacingOccurrences(of: "&#10;", with: "\n")
+        }
+        let base = API.parseLRC(clean(PJSON.str(json["lyric"])))
+        let trans = API.parseLRC(clean(PJSON.str(json["trans"])))
+        if trans.isEmpty { return base }
+        return base.map { line in
+            var l = line
+            if let t = trans.min(by: {
+                abs($0.time - line.time) < abs($1.time - line.time)
+            }), abs(t.time - line.time) < 1.2 {
+                l.translation = t.text
+            }
+            return l
+        }
+    }
+
+    static func setLiked(account: MusicAccount, song: Song,
+                         liked: Bool) async -> Bool {
+        var numeric = song.numericId ?? ""
+        if numeric.isEmpty {
+            let hits = await search(
+                song.artist + " " + song.title, offset: 0,
+                account: account)
+            numeric = hits.first {
+                $0.remoteId == song.remoteId
+            }?.numericId ?? ""
+        }
+        guard let songId = Int(numeric) else { return false }
+        guard let (datas, next) = await musicu(
+            [("music.musicasset.PlaylistDetailWrite",
+              liked ? "AddSonglist" : "DelSonglist",
+              ["dirId": 201, "tid": 0, "bFmtUtf8": true,
+               "v_songInfo": [["songId": songId,
+                               "songType": 0]]])],
+            kind: "app", cookies: account.cookies)
+        else { return false }
+        AccountStore.updateCookies(id: account.id, cookies: next)
+        return datas.first.map { !$0.isEmpty } ?? false
+    }
+}
+
+
+// MARK: - 酷狗 / 汽水 / 波点直连 + 五平台统一入口（自己写）
+
+
+enum PCrypto {
+    static func md5(_ text: String) -> String {
+        Insecure.MD5.hash(data: Data(text.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+    static func md5Data(_ data: Data) -> String {
+        Insecure.MD5.hash(data: data)
+            .map { String(format: "%02x", $0) }.joined()
+    }
+    static func randomLower(_ n: Int) -> String {
+        let chars = Array("abcdefghijklmnopqrstuvwxyz0123456789")
+        return String((0..<n).map { _ in chars[Int.random(in: 0..<chars.count)] })
+    }
+    static func randomUpper(_ n: Int) -> String {
+        let chars = Array("1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        return String((0..<n).map { _ in chars[Int.random(in: 0..<chars.count)] })
+    }
+    /// AES-CBC，key/iv 是十六进制字符串（酷狗短信登录用）
+    static func aesCBC256Hex(_ text: String, keyHex: String,
+                             ivHex: String) -> String? {
+        guard let key = Data(hex: keyHex), let iv = Data(hex: ivHex),
+              let out = aesCBC(Data(text.utf8), key: key, iv: iv,
+                               encrypt: true) else { return nil }
+        return out.map { String(format: "%02x", $0) }.joined()
+    }
+    static func aesCBC256DecryptHex(_ hex: String, keyHex: String,
+                                    ivHex: String) -> String? {
+        guard let data = Data(hex: hex), let key = Data(hex: keyHex),
+              let iv = Data(hex: ivHex),
+              let out = aesCBC(data, key: key, iv: iv, encrypt: false)
+        else { return nil }
+        return String(data: out, encoding: .utf8)
+    }
+    /// 酷狗设备注册/删歌单：AES-CBC，key=md5(password)，iv 前 16
+    static func aesCBCPassword(_ data: Data, password: String,
+                               encrypt: Bool) -> Data? {
+        let digest = md5(password)
+        guard let key = Data(hex: digest) else { return nil }
+        let iv = Data(digest.prefix(16).utf8)
+        return aesCBC(data, key: key, iv: iv, encrypt: encrypt)
+    }
+    static func aesCBC(_ data: Data, key: Data, iv: Data,
+                       encrypt: Bool) -> Data? {
+        var out = Data(count: data.count + kCCBlockSizeAES128)
+        var moved = 0
+        let status = out.withUnsafeMutableBytes { o in
+            data.withUnsafeBytes { i in
+                key.withUnsafeBytes { k in
+                    iv.withUnsafeBytes { v in
+                        CCCrypt(CCOperation(encrypt ? kCCEncrypt : kCCDecrypt),
+                                CCAlgorithm(kCCAlgorithmAES),
+                                CCOptions(kCCOptionPKCS7Padding),
+                                k.baseAddress, key.count, v.baseAddress,
+                                i.baseAddress, data.count,
+                                o.baseAddress, o.count, &moved)
+                    }
+                }
+            }
+        }
+        guard status == kCCSuccess else { return nil }
+        return out.prefix(moved)
+    }
+    static func rsaRaw(_ data: Data, publicKeyBase64: String) -> Data? {
+        guard data.count <= 128,
+              let keyData = Data(base64Encoded: publicKeyBase64),
+              let key = SecKeyCreateWithData(
+                keyData as CFData,
+                [kSecAttrKeyType: kSecAttrKeyTypeRSA,
+                 kSecAttrKeyClass: kSecAttrKeyClassPublic] as CFDictionary,
+                nil) else { return nil }
+        var padded = data
+        padded.append(Data(count: 128 - data.count))
+        return SecKeyCreateEncryptedData(
+            key, .rsaEncryptionRaw, padded as CFData, nil) as Data?
+    }
+    static func rsaPKCS1(_ data: Data, publicKeyBase64: String) -> Data? {
+        guard let keyData = Data(base64Encoded: publicKeyBase64),
+              let key = SecKeyCreateWithData(
+                keyData as CFData,
+                [kSecAttrKeyType: kSecAttrKeyTypeRSA,
+                 kSecAttrKeyClass: kSecAttrKeyClassPublic] as CFDictionary,
+                nil) else { return nil }
+        return SecKeyCreateEncryptedData(
+            key, .rsaEncryptionPKCS1, data as CFData, nil) as Data?
+    }
+}
+
+extension Data {
+    init?(hex: String) {
+        let clean = hex.trimmingCharacters(in: .whitespaces)
+        guard clean.count % 2 == 0 else { return nil }
+        var bytes: [UInt8] = []
+        var i = clean.startIndex
+        while i < clean.endIndex {
+            let j = clean.index(i, offsetBy: 2)
+            guard let b = UInt8(clean[i..<j], radix: 16) else { return nil }
+            bytes.append(b)
+            i = j
+        }
+        self.init(bytes)
+    }
+    var hexString: String {
+        map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+enum PUtil {
+    /// 平台歌单编号是字符串，PlaylistInfo.id 要数字：稳定哈希，
+    /// 真编号放 remoteId，id 只用来认行/缓存。
+    static func stableId(_ text: String) -> Int64 {
+        var hash: UInt64 = 1469598103934665603
+        for b in text.utf8 {
+            hash ^= UInt64(b)
+            hash &*= 1099511628211
+        }
+        return Int64(hash & 0x3fff_ffff_ffff_ffff) + 1
+    }
+    static func clean(_ text: String) -> String {
+        text.replacingOccurrences(of: "<em>", with: "")
+            .replacingOccurrences(of: "</em>", with: "")
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    static func deepString(_ obj: Any?, names: [String]) -> String {
+        if let d = obj as? [String: Any] {
+            for n in names {
+                let v = PJSON.str(d[n])
+                if !v.isEmpty { return v }
+            }
+            for v in d.values {
+                let hit = deepString(v, names: names)
+                if !hit.isEmpty { return hit }
+            }
+        } else if let a = obj as? [Any] {
+            for v in a {
+                let hit = deepString(v, names: names)
+                if !hit.isEmpty { return hit }
+            }
+        }
+        return ""
+    }
+    static func deepInt(_ obj: Any?, names: [String]) -> Int {
+        if let d = obj as? [String: Any] {
+            for n in names where d[n] != nil { return PJSON.int(d[n]) }
+            for v in d.values {
+                let hit = deepInt(v, names: names)
+                if hit != 0 { return hit }
+            }
+        } else if let a = obj as? [Any] {
+            for v in a {
+                let hit = deepInt(v, names: names)
+                if hit != 0 { return hit }
+            }
+        }
+        return 0
+    }
+    static func deepArrays(_ obj: Any?, names: [String]) -> [[String: Any]] {
+        if let d = obj as? [String: Any] {
+            for n in names {
+                if let a = d[n] as? [[String: Any]], !a.isEmpty { return a }
+            }
+            var best: [[String: Any]] = []
+            for v in d.values {
+                let hit = deepArrays(v, names: names)
+                if hit.count > best.count { best = hit }
+            }
+            return best
+        }
+        if let a = obj as? [[String: Any]] { return a }
+        return []
+    }
+    static func queryURL(_ base: String, _ path: String,
+                         _ params: [String: String]) -> String {
+        var comps = URLComponents(string: base + path)
+        comps?.queryItems = params.sorted { $0.key < $1.key }
+            .map { URLQueryItem(name: $0.key, value: $0.value) }
+        var text = comps?.url?.absoluteString ?? (base + path)
+        if path == "/v5/url" {
+            text = text.replacingOccurrences(of: "+", with: "%2B")
+        }
+        return text
+    }
+}
+
+// MARK: 酷狗
+
+enum KugouDirect {
+    private static let gateway = "https://gateway.kugou.com"
+    private static let appid = "3116"
+    private static let clientver = "11440"
+    private static let upstreamAppID = "1005"
+    private static let upstreamVer = "20489"
+    private static let upstreamSalt = "OIlwieks28dk2k092lksi2UIkp"
+    private static let androidKey = "LnT6xpN3khm36zse0QzvmgTZ3waWdRSA"
+    private static let webKey = "NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt"
+    private static let androidUA =
+        "Android15-1070-11440-46-0-DiscoveryDRADProtocol-wifi"
+    private static let browserUA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        + "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+    private static let rsaKey =
+        "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDECi0Np2UR87scwrvTr72L6oO01rBbbBPriSDFPxr3Z5syug0O24QyQO8bg27+0+4kBzTBTBOZ/WWU0WryL1JSXRTXLgFVxtzIY41Pe7lPOgsfTCn5kZcvKhYKJesKnnJDNr5/abvTGf+rHG3YRwsCHcQ08/q6ifSioBszvb3QiwIDAQAB"
+
+    /// 本机设备身份（不是账号凭证）：guid/mid/mac/dev 存本机，
+    /// 登录时带进账号，换账号不串。
+    static func device() -> [String: String] {
+        let d = UserDefaults.standard
+        if let saved = d.dictionary(forKey: "kugouDeviceV1") as? [String: String],
+           saved["KUGOU_API_GUID"] != nil { return saved }
+        let guid = UUID().uuidString
+        let hex = PCrypto.md5(guid)
+        let mid = UInt64(hex.prefix(15), radix: 16).map { String($0) } ?? hex
+        let dev = ["KUGOU_API_GUID": guid, "KUGOU_API_MID": mid,
+                   "KUGOU_API_MAC": PCrypto.randomUpper(12),
+                   "KUGOU_API_DEV": PCrypto.randomUpper(16), "dfid": "-"]
+        d.set(dev, forKey: "kugouDeviceV1")
+        return dev
+    }
+    private static func creds(_ account: MusicAccount?) -> [String: String] {
+        var c = device()
+        if let account {
+            for (k, v) in account.cookies { c[k] = v }
+            for (k, v) in account.extra where c[k] == nil || c[k] == "-" {
+                c[k] = v
+            }
+        }
+        return c
+    }
+    private static func mid(_ c: [String: String]) -> String {
+        c["KUGOU_API_MID"] ?? c["mid"] ?? "-"
+    }
+    private static func dfid(_ c: [String: String]) -> String {
+        let v = c["dfid"] ?? c["DFID"] ?? "-"
+        return v.isEmpty ? "-" : v
+    }
+    private static func sign(_ params: [String: String], data: String,
+                             salt: String) -> String {
+        let body = params.keys.sorted()
+            .map { "\($0)=\(params[$0] ?? "")" }.joined()
+        return PCrypto.md5("\(salt)\(body)\(data)\(salt)")
+    }
+    private static func cookieHeader(_ c: [String: String]) -> String {
+        var items: [(String, String)] = []
+        if let uid = c["userid"], !uid.isEmpty { items.append(("userid", uid)) }
+        if let token = c["token"], !token.isEmpty { items.append(("token", token)) }
+        items.append(("KUGOU_API_MID", mid(c)))
+        items.append(("dfid", dfid(c)))
+        return items.map { "\($0.0)=\($0.1)" }.joined(separator: "; ")
+    }
+
+    /// 通用请求：concept=true 用 3116 身份（登录/歌单/会员），
+    /// false 用 1005 身份（搜索/公开歌单）。web=true 网页签名（扫码）。
+    private static func request(
+        _ path: String, base: String = gateway, method: String = "GET",
+        params extra: [String: String] = [:], body: [String: Any]? = nil,
+        bodyRaw: Data? = nil, account: MusicAccount? = nil,
+        concept: Bool = true, web: Bool = false,
+        headers extraHeaders: [String: String] = [:],
+        anonymous: Bool = false
+    ) async -> ([String: Any], Data)? {
+        let c = creds(account)
+        var params: [String: String] = [
+            "dfid": dfid(c), "mid": mid(c), "uuid": "-",
+            "appid": concept ? appid : upstreamAppID,
+            "clientver": concept ? clientver : upstreamVer,
+            "clienttime": String(Int(Date().timeIntervalSince1970)),
+        ]
+        if !anonymous, let uid = c["userid"], !uid.isEmpty,
+           let token = c["token"], !token.isEmpty {
+            params["userid"] = uid
+            params["token"] = token
+        }
+        for (k, v) in extra { params[k] = v }
+        let bodyData = bodyRaw ?? body.map {
+            (try? JSONSerialization.data(withJSONObject: $0)) ?? Data()
+        }
+        let bodyText = bodyData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        params["signature"] = sign(
+            params, data: bodyText,
+            salt: web ? webKey : (concept ? androidKey : upstreamSalt))
+        var headers: [String: String] = [
+            "User-Agent": androidUA, "kg-rc": "1", "kg-thash": "5d816a0",
+            "kg-rec": "1", "kg-rf": "B9EDA08A64250DEFFBCADDEE00F8F25F",
+            "dfid": dfid(c), "mid": mid(c),
+            "clienttime": params["clienttime"] ?? "",
+        ]
+        if !anonymous, c["token"] != nil {
+            headers["Cookie"] = cookieHeader(c)
+        }
+        if bodyData != nil { headers["Content-Type"] = "application/json" }
+        for (k, v) in extraHeaders { headers[k] = v }
+        let url = PUtil.queryURL(base, path, params)
+        guard let (data, resp) = await ProviderHTTP.request(
+            url, method: method, headers: headers, body: bodyData),
+              let http = resp, (200..<300).contains(http.statusCode)
+        else { return nil }
+        let json = (try? JSONSerialization.jsonObject(with: data))
+            as? [String: Any] ?? [:]
+        return (json, data)
+    }
+
+    // 登录：扫码
+    static func qrStart() async -> (key: String, url: String)? {
+        let text = "https://h5.kugou.com/apps/loginQRCode/html/index.html?appid=\(appid)&"
+        guard let (json, _) = await request(
+            "/v2/qrcode", base: "https://login-user.kugou.com", web: true,
+            params: ["appid": "1001", "type": "1", "plat": "4",
+                     "qrcode_txt": text, "srcappid": "2919"],
+            headers: ["User-Agent": browserUA,
+                      "x-router": "login-user.kugou.com"],
+            anonymous: true) else { return nil }
+        let key = PUtil.deepString(json, names: ["qrcode", "key"])
+        guard !key.isEmpty else { return nil }
+        return (key, "https://h5.kugou.com/apps/loginQRCode/html/index.html?qrcode=\(API.enc(key))")
+    }
+    /// code: 0 等待 / 1 已扫 / 2 过期 / 3 成功
+    static func qrPoll(key: String) async -> (Int, MusicAccount?) {
+        guard let (json, _) = await request(
+            "/v2/get_userinfo_qrcode",
+            base: "https://login-user.kugou.com", web: true,
+            params: ["plat": "4", "appid": appid, "srcappid": "2919",
+                     "qrcode": key],
+            headers: ["User-Agent": browserUA,
+                      "x-router": "login-user.kugou.com"],
+            anonymous: true) else { return (0, nil) }
+        let status = PUtil.deepInt(json, names: ["status"])
+        let token = PUtil.deepString(
+            json, names: ["token", "user_token", "access_token"])
+        let uid = PUtil.deepString(
+            json, names: ["userid", "user_id", "uid", "kugooid", "kugouid"])
+            .filter { $0.isNumber }
+        guard !token.isEmpty, !uid.isEmpty else {
+            if status == 2 { return (1, nil) }
+            if status == 3 { return (2, nil) }
+            return (0, nil)
+        }
+        let nick = PUtil.deepString(
+            json, names: ["nickname", "nick", "username", "uname"])
+        let avatar = PUtil.deepString(
+            json, names: ["avatar", "pic", "img", "headpic", "user_pic"])
+        var cookies = device()
+        cookies["userid"] = uid
+        cookies["token"] = token
+        let account = MusicAccount(
+            id: "kugou:\(uid)", platform: "kugou", userId: uid,
+            nickname: nick.isEmpty ? "酷狗音乐用户" : nick,
+            avatar: avatar, cookies: cookies)
+        return (3, account)
+    }
+
+    // 登录：短信
+    private static func phoneRequest(
+        base: String, path: String, data: [String: Any],
+        headers: [String: String] = [:]
+    ) async -> [String: Any]? {
+        guard let (json, _) = await request(
+            path, base: base, method: "POST", body: data,
+            headers: headers, anonymous: true) else { return nil }
+        if PJSON.int(json["status"]) == 1 {
+            return json["data"] as? [String: Any] ?? [:]
+        }
+        return nil
+    }
+    static func smsSend(phone: String) async -> Bool {
+        await phoneRequest(
+            base: "https://login-user.kugou.com",
+            path: "/v7/send_mobile_code",
+            data: ["businessid": 5, "mobile": phone, "plat": 3]) != nil
+    }
+    static func smsLogin(phone: String, code: String) async -> MusicAccount? {
+        var dev = device()
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let tempKey = PCrypto.randomLower(16)
+        let digest = PCrypto.md5(tempKey)
+        let guidHex = PCrypto.md5(dev["KUGOU_API_GUID"] ?? "")
+        guard let t1 = PCrypto.aesCBC256Hex(
+                "|\(now)", keyHex: "5e4ef500e9597fe004bd09a46d8add98",
+                ivHex: "04bd09a46d8add98"),
+              let t2 = PCrypto.aesCBC256Hex(
+                "\(guidHex)|0f607264fc6318a92b9e13c65db7cd3c|\(dev["KUGOU_API_MAC"] ?? "")|\(dev["KUGOU_API_DEV"] ?? "")|\(now)",
+                keyHex: "fd14b35e3f81af3817a20ae7adae7020",
+                ivHex: "17a20ae7adae7020"),
+              let pkPayload = try? JSONSerialization.data(
+                withJSONObject: ["clienttime_ms": now, "key": tempKey]),
+              let pk = PCrypto.rsaRaw(pkPayload, publicKeyBase64: rsaKey),
+              let paramsPayload = try? JSONSerialization.data(
+                withJSONObject: ["mobile": phone, "code": code]),
+              let paramsText = String(data: paramsPayload, encoding: .utf8),
+              let sealed = PCrypto.aesCBC256Hex(
+                paramsText, keyHex: digest,
+                ivHex: String(digest.suffix(16)))
+        else { return nil }
+        let masked = phone.count >= 11
+            ? String(phone.prefix(2)) + "*****"
+                + String(phone.dropFirst(10).prefix(1)) : phone
+        let body: [String: Any] = [
+            "plat": 1, "support_multi": 1, "t1": t1, "t2": t2,
+            "clienttime_ms": now, "mobile": masked,
+            "key": PCrypto.md5("\(appid)\(androidKey)\(clientver)\(now)"),
+            "pk": pk.hexString, "params": sealed,
+            "dfid": dev["dfid"] == "-" ? PCrypto.randomLower(24) : (dev["dfid"] ?? "-"),
+            "dev": dev["KUGOU_API_DEV"] ?? "", "gitversion": "5f0b7c4",
+        ]
+        guard let data = await phoneRequest(
+            base: "https://loginserviceretry.kugou.com",
+            path: "/v7/login_by_verifycode", data: body,
+            headers: ["support-calm": "1",
+                      "User-Agent": "Android16-1070-11440-130-0-LOGIN-wifi"])
+        else { return nil }
+        var token = PJSON.str(data["token"])
+        if let secu = data["secu_params"] as? String, !secu.isEmpty,
+           let opened = PCrypto.aesCBC256DecryptHex(
+               secu, keyHex: digest, ivHex: String(digest.suffix(16))) {
+            if let parsed = (try? JSONSerialization.jsonObject(
+                    with: Data(opened.utf8))) as? [String: Any] {
+                let t = PJSON.str(parsed["token"])
+                if !t.isEmpty { token = t }
+            } else if !opened.isEmpty { token = opened }
+        }
+        let uid = PJSON.str(data["userid"]).filter { $0.isNumber }
+        guard !uid.isEmpty, uid != "0", !token.isEmpty else { return nil }
+        dev["userid"] = uid
+        dev["token"] = token
+        let nick = PJSON.str(data["nickname"])
+        return MusicAccount(
+            id: "kugou:\(uid)", platform: "kugou", userId: uid,
+            nickname: nick.isEmpty ? "酷狗音乐用户" : nick,
+            avatar: PJSON.str(data["pic"]), cookies: dev)
+    }
+
+    static func account(cookies: [String: String]) async -> MusicAccount? {
+        let uid = (cookies["userid"] ?? cookies["user_id"] ?? "")
+            .filter { $0.isNumber }
+        guard !uid.isEmpty, let token = cookies["token"], !token.isEmpty
+        else { return nil }
+        var merged = device()
+        for (k, v) in cookies { merged[k] = v }
+        merged["userid"] = uid
+        let probe = MusicAccount(
+            id: "kugou:\(uid)", platform: "kugou", userId: uid,
+            nickname: cookies["nickname"] ?? "酷狗音乐用户",
+            avatar: cookies["avatar"] ?? "", cookies: merged)
+        // 真验：拿歌单，拿不到就不算登录成功
+        let lists = await playlists(account: probe)
+        guard !lists.isEmpty else { return nil }
+        return probe
+    }
+
+    static func playlists(account: MusicAccount) async -> [PlaylistInfo] {
+        let body: [String: Any] = [
+            "total_ver": 979, "type": 2, "page": 1, "pagesize": 200,
+            "userid": Int(account.userId) ?? 0,
+            "token": account.cookies["token"] ?? "",
+        ]
+        guard let (json, _) = await request(
+            "/v7/get_all_list", method: "POST",
+            params: ["total_ver": "979", "type": "2", "page": "1",
+                     "pagesize": "200", "userid": account.userId,
+                     "token": account.cookies["token"] ?? ""],
+            body: body, account: account,
+            headers: ["x-router": "cloudlist.service.kugou.com"])
+        else { return [] }
+        let rows = PUtil.deepArrays(
+            json, names: ["lists", "list", "info", "listinfo",
+                          "collection_list", "playlist"])
+        var seen = Set<String>()
+        var out: [PlaylistInfo] = []
+        for row in rows {
+            guard let pl = playlistInfo(row, account: account),
+                  seen.insert(pl.remoteId ?? "").inserted else { continue }
+            out.append(pl)
+        }
+        // 我喜欢排最前
+        out.sort { a, b in
+            if a.liked != b.liked { return a.liked }
+            return false
+        }
+        return out
+    }
+    private static func playlistInfo(_ raw: [String: Any],
+                                     account: MusicAccount) -> PlaylistInfo? {
+        let listId = PJSON.str(raw["listid"] ?? raw["id"] ?? raw["specialid"])
+        guard !listId.isEmpty, listId != "0" else { return nil }
+        let name = PJSON.str(raw["name"] ?? raw["listname"]
+                             ?? raw["list_name"] ?? raw["specialname"]
+                             ?? raw["title"])
+        let type = PJSON.int(raw["type"])
+        let isLiked = name.contains("我喜欢") || PJSON.int(raw["is_def"]) == 1
+            || PJSON.int(raw["list_type"]) == 1
+        let globalId = PJSON.str(raw["global_collection_id"]
+                                 ?? raw["collection_id"] ?? raw["gid"])
+        let createGid = PJSON.str(raw["list_create_gid"] ?? raw["create_gid"])
+        // remoteId 编码：listid|globalId|createGid|type
+        let remote = [listId, globalId, createGid, String(type)]
+            .joined(separator: "|")
+        return PlaylistInfo(
+            id: PUtil.stableId("kugou:\(account.userId):\(listId)"),
+            name: name.isEmpty ? "酷狗歌单" : name,
+            cover: normalizeCover(PJSON.str(
+                raw["pic"] ?? raw["img"] ?? raw["cover"]
+                ?? raw["sizable_cover"] ?? raw["list_pic"])),
+            count: PJSON.int(raw["count"] ?? raw["song_count"]
+                             ?? raw["total"] ?? raw["file_count"]
+                             ?? raw["songcount"]),
+            liked: isLiked, source: "kugou", remoteId: remote,
+            accountId: account.id,
+            subtitle: type == 1 ? "收藏的歌单" : "我创建的歌单")
+    }
+    private static func normalizeCover(_ text: String) -> String {
+        var s = text.replacingOccurrences(of: "{size}", with: "400")
+        if s.hasPrefix("//") { s = "https:" + s }
+        if s.hasPrefix("http://") { s = "https://" + String(s.dropFirst(7)) }
+        return s
+    }
+
+    static func playlistSongs(account: MusicAccount,
+                              playlist: PlaylistInfo) async -> [Song] {
+        let parts = (playlist.remoteId ?? "").split(
+            separator: "|", omittingEmptySubsequences: false)
+            .map(String.init)
+        let listId = parts.first ?? String(playlist.id)
+        let globalId = parts.count > 1 ? parts[1] : ""
+        let createGid = parts.count > 2 ? parts[2] : ""
+        let type = parts.count > 3 ? Int(parts[3]) ?? 0 : 0
+        if type == 1 {
+            // 收藏的歌单：原歌单公开列表
+            let gid = createGid.hasPrefix("collection_") ? createGid
+                : (globalId.hasPrefix("collection_") ? globalId : "")
+            if !gid.isEmpty {
+                let songs = await publicPlaylistSongs(
+                    globalId: gid, account: account)
+                if !songs.isEmpty { return songs }
+            }
+        }
+        return await cloudPlaylistSongs(
+            listId: listId, account: account)
+    }
+    private static func publicPlaylistSongs(
+        globalId: String, account: MusicAccount?) async -> [Song] {
+        var rows: [[String: Any]] = []
+        while rows.count < 2000 {
+            guard let (json, _) = await request(
+                "/pubsongs/v2/get_other_list_file_nofilt",
+                params: ["global_collection_id": globalId,
+                         "begin_idx": String(rows.count),
+                         "pagesize": "200", "area_code": "1", "plat": "1",
+                         "type": "1", "mode": "1", "personal_switch": "1",
+                         "extend_fields": "abtags,hot_cmt,popularization"],
+                account: account, concept: false) else { break }
+            let data = json["data"] as? [String: Any] ?? [:]
+            let page = data["songs"] as? [[String: Any]] ?? []
+            if page.isEmpty { break }
+            rows += page
+            let total = PJSON.int(data["count"])
+            if total > 0 ? rows.count >= total : page.count < 200 { break }
+        }
+        return rows.compactMap { song($0) }
+    }
+    private static func cloudPlaylistSongs(
+        listId: String, account: MusicAccount) async -> [Song] {
+        var rows: [[String: Any]] = []
+        var page = 1
+        while rows.count < 3000 {
+            let body: [String: Any] = [
+                "listid": listId, "page": page, "pagesize": 200,
+                "area_code": 1, "show_relate_goods": 0, "allplatform": 1,
+                "show_cover": 1, "type": 0,
+                "userid": Int(account.userId) ?? 0,
+                "token": account.cookies["token"] ?? "",
+            ]
+            guard let (json, _) = await cloudlistRequest(
+                "/v4/get_list_all_file",
+                params: ["listid": listId, "page": String(page),
+                         "pagesize": "200"],
+                body: body, account: account) else { break }
+            let batch = PUtil.deepArrays(
+                json, names: ["songs", "songlist", "list", "info", "files"])
+            if batch.isEmpty { break }
+            rows += batch
+            if batch.count < 200 { break }
+            page += 1
+        }
+        let sorted = rows.sorted {
+            PJSON.int($0["fsort"] ?? $0["sort"] ?? $0["position"])
+                < PJSON.int($1["fsort"] ?? $1["sort"] ?? $1["position"])
+        }
+        return sorted.compactMap { song($0) }
+    }
+    private static func cloudlistRequest(
+        _ path: String, params: [String: String], body: [String: Any],
+        account: MusicAccount
+    ) async -> ([String: Any], Data)? {
+        // 歌单写/读要设备 dfid，没有先注册
+        var acct = account
+        if dfid(creds(acct)) == "-" {
+            if let registered = await registerDevice(account: acct) {
+                acct.cookies["dfid"] = registered
+                AccountStore.updateCookies(
+                    id: acct.id, cookies: ["dfid": registered])
+            }
+        }
+        return await request(
+            path, method: "POST", params: params, body: body, account: acct,
+            headers: ["x-router": "cloudlist.service.kugou.com"])
+    }
+    private static func registerDevice(account: MusicAccount) async -> String? {
+        let c = creds(account)
+        let guid = c["KUGOU_API_GUID"] ?? mid(c)
+        let dataMap: [String: Any] = [
+            "availableRamSize": 4983533568, "availableRomSize": 48114719,
+            "availableSDSize": 48114717, "basebandVer": "",
+            "batteryLevel": 100, "batteryStatus": 3, "brand": "Redmi",
+            "buildSerial": "unknown", "device": "marble", "imei": guid,
+            "imsi": "", "manufacturer": "Xiaomi", "uuid": guid,
+            "accelerometer": false, "gyroscope": false,
+        ]
+        let password = PCrypto.randomLower(6)
+        guard let jsonData = try? JSONSerialization.data(
+                withJSONObject: dataMap),
+              let encrypted = PCrypto.aesCBCPassword(
+                jsonData, password: password, encrypt: true),
+              let pData = try? JSONSerialization.data(withJSONObject: [
+                "aes": password, "uid": Int(account.userId) ?? 0,
+                "token": account.cookies["token"] ?? ""]),
+              let rsa = PCrypto.rsaPKCS1(pData, publicKeyBase64: rsaKey)
+        else { return nil }
+        guard let (json, raw) = await request(
+            "/risk/v2/r_register_dev",
+            base: "https://userservice.kugou.com", method: "POST",
+            params: ["part": "1", "platid": "1",
+                     "p": rsa.hexString],
+            bodyRaw: Data(encrypted.base64EncodedString().utf8),
+            account: account,
+            headers: ["x-router": "userservice.kugou.com"])
+        else { return nil }
+        var found = PUtil.deepString(json, names: ["dfid"])
+        if found.isEmpty,
+           let decrypted = PCrypto.aesCBCPassword(
+               Data(base64Encoded: raw) ?? raw,
+               password: password, encrypt: false),
+           let obj = (try? JSONSerialization.jsonObject(with: decrypted))
+               as? [String: Any] {
+            found = PUtil.deepString(obj, names: ["dfid"])
+        }
+        return found.isEmpty ? nil : found
+    }
+
+    static func song(_ rawIn: [String: Any]) -> Song? {
+        var raw = rawIn
+        let audio = raw["audio_info"] as? [String: Any] ?? [:]
+        let album = raw["album_info"] as? [String: Any] ?? [:]
+        let albumInfo = raw["albuminfo"] as? [String: Any] ?? [:]
+        func firstText(_ values: [Any?]) -> String {
+            for v in values {
+                let t = PUtil.clean(PJSON.str(v))
+                if !t.isEmpty { return t }
+            }
+            return ""
+        }
+        let singers = raw["singerinfo"] as? [[String: Any]]
+            ?? raw["authors"] as? [[String: Any]] ?? []
+        let singerNames = singers.compactMap {
+            let n = firstText([$0["name"], $0["author_name"],
+                               $0["singername"]])
+            return n.isEmpty ? nil : n
+        }
+        var title = firstText([raw["songname"], raw["song_name"],
+                               raw["SongName"], raw["OriSongName"],
+                               raw["name"], raw["title"]])
+        var artist = firstText([raw["singername"], raw["SingerName"],
+                                raw["singer_name"], raw["author_name"],
+                                raw["artist"],
+                                singerNames.joined(separator: " / ")])
+        let filename = firstText([raw["filename"], raw["FileName"]])
+        if !filename.isEmpty {
+            let parts = filename.components(separatedBy: " - ")
+            if parts.count >= 2 {
+                if artist.isEmpty { artist = PUtil.clean(parts[0]) }
+                if title.isEmpty || title == filename {
+                    title = PUtil.clean(parts.dropFirst()
+                        .joined(separator: " - "))
+                }
+            } else if title.isEmpty { title = filename }
+        }
+        let hash = firstText([raw["hash"], raw["Hash"], raw["FileHash"],
+                              raw["file_hash"], raw["audio_hash"],
+                              audio["hash_128"]]).lowercased()
+        let albumAudioId = firstText([raw["album_audio_id"],
+                                      raw["AlbumAudioID"], raw["MixSongID"],
+                                      raw["mixsongid"], raw["audio_id"],
+                                      raw["audioid"], raw["songid"]])
+        let albumId = firstText([raw["album_id"], raw["AlbumID"],
+                                 raw["albumid"], album["album_id"]])
+        guard !title.isEmpty, !hash.isEmpty || !albumAudioId.isEmpty
+        else { return nil }
+        let trans = raw["trans_param"] as? [String: Any]
+            ?? raw["transParam"] as? [String: Any] ?? [:]
+        let cover = normalizeCover(firstText([
+            raw["pic"], raw["img"], raw["image"], raw["cover"],
+            raw["album_sizable_cover"], raw["Image"], raw["ImageUrl"],
+            raw["AlbumImg"], album["sizable_cover"],
+            trans["union_cover"]]))
+        let durRaw = (raw["timelength"] as? NSNumber)?.doubleValue
+            ?? (raw["duration"] as? NSNumber)?.doubleValue
+            ?? (raw["Duration"] as? NSNumber)?.doubleValue
+            ?? Double(PJSON.str(raw["timelength"] ?? raw["duration"])) ?? 0
+        let seconds = durRaw > 1000 ? durRaw / 1000 : durRaw
+        _ = albumInfo
+        return Song(
+            key: "kugou:\(hash.isEmpty ? albumAudioId : hash)",
+            title: title, artist: artist,
+            durationMs: Int(seconds * 1000), cover: cover,
+            source: "kugou", remoteId: hash,
+            mediaMid: albumAudioId.isEmpty ? nil : albumAudioId,
+            numericId: albumId.isEmpty ? nil : albumId)
+    }
+
+    static func search(_ q: String, offset: Int,
+                       account: MusicAccount?) async -> [Song] {
+        let page = offset / 30 + 1
+        if let (json, _) = await request(
+            "/v2/search/song",
+            params: ["privilegefilter": "0", "area_code": "1",
+                     "dopicfull": "1", "iscorrection": "1", "keyword": q,
+                     "nocollect": "0", "page": String(page),
+                     "pagesize": "30", "platform": "AndroidFilter"],
+            account: account, concept: false,
+            headers: ["x-router": "complexsearch.kugou.com"]) {
+            let rows = PUtil.deepArrays(
+                json, names: ["lists", "info", "songs", "song", "list"])
+            let songs = rows.compactMap { song($0) }
+            if !songs.isEmpty { return Array(songs.prefix(30)) }
+        }
+        // 网页搜索兜底
+        let url = "https://songsearch.kugou.com/song_search_v2?keyword=\(API.enc(q))&page=\(page)&pagesize=30"
+        guard let (json, _) = await ProviderHTTP.json(
+            url, headers: ["User-Agent": browserUA]) else { return [] }
+        let rows = PUtil.deepArrays(
+            json, names: ["info", "songs", "song", "list"])
+        return Array(rows.compactMap { song($0) }.prefix(30))
+    }
+
+    static func playURL(song: Song, account: MusicAccount?) async -> URL? {
+        var hash = song.remoteId.lowercased()
+        var albumAudioId = song.mediaMid ?? ""
+        var albumId = song.numericId ?? ""
+        if hash.isEmpty {
+            // 老歌单只有编号：严格同歌搜回来补 hash
+            let hits = await search(
+                "\(song.title) \(song.artist)", offset: 0, account: account)
+            guard let hit = hits.first(where: { API.sourceMatch($0, as: song) })
+            else { return nil }
+            hash = hit.remoteId
+            albumAudioId = hit.mediaMid ?? albumAudioId
+            albumId = hit.numericId ?? albumId
+        }
+        let profiles = (account?.cookies["token"]?.isEmpty == false)
+            ? [true, false] : [false]
+        for concept in profiles {
+            if let url = await playURLOnce(
+                hash: hash, albumAudioId: albumAudioId, albumId: albumId,
+                account: account, concept: concept) {
+                return url
+            }
+        }
+        return nil
+    }
+    private static func playURLOnce(
+        hash: String, albumAudioId: String, albumId: String,
+        account: MusicAccount?, concept: Bool
+    ) async -> URL? {
+        let c = creds(account)
+        let uid = (c["userid"] ?? "").filter { $0.isNumber }
+        let token = c["token"] ?? ""
+        let playbackAppID = concept ? "3116" : "1005"
+        let keySalt = concept ? "185672dd44712f60bb1736df5a377e82"
+            : "57ae12eb6890223e355ccfcb74edf70d"
+        var params: [String: String] = [
+            "mid": mid(c), "dfid": dfid(c), "uuid": "-",
+            "clienttime": String(Int(Date().timeIntervalSince1970)),
+            "appid": playbackAppID,
+            "album_id": albumId.isEmpty ? "0" : albumId,
+            "area_code": "1", "hash": hash.lowercased(),
+            "ssa_flag": "is_fromtrack", "version": "11430",
+            "quality": "128", "IsFreePart": "0", "behavior": "play",
+            "pid": concept ? "411" : "2", "pidversion": "3001",
+            "cmd": "26",
+            "page_id": concept ? "967177915" : "151369488",
+            "ppage_id": concept ? "356753938,823673182,967485191"
+                : "463467626,350369493,788954147",
+            "cdnBackup": "1", "module": "", "clientver": "11430",
+            "album_audio_id": albumAudioId.isEmpty ? "0" : albumAudioId,
+        ]
+        if concept, !uid.isEmpty, uid != "0", !token.isEmpty {
+            params["userid"] = uid
+            params["token"] = token
+        }
+        params["key"] = PCrypto.md5(
+            "\(hash.lowercased())\(keySalt)\(playbackAppID)\(mid(c))\(uid.isEmpty ? "0" : uid)")
+        let salt = concept ? androidKey : upstreamSalt
+        params["signature"] = sign(params, data: "", salt: salt)
+        var headers: [String: String] = [
+            "x-router": "trackercdn.kugou.com", "User-Agent": androidUA,
+            "mid": mid(c), "dfid": dfid(c),
+            "clienttime": params["clienttime"] ?? "",
+            "kg-rc": "1", "kg-thash": "5d816a0",
+        ]
+        if concept, !uid.isEmpty, !token.isEmpty {
+            headers["Cookie"] =
+                "userid=\(uid); token=\(token); KUGOU_API_MID=\(mid(c)); dfid=\(dfid(c))"
+        }
+        let url = PUtil.queryURL(gateway, "/v5/url", params)
+        guard let (json, _) = await ProviderHTTP.json(
+            url, headers: headers) else { return nil }
+        let data = json["data"] as? [String: Any] ?? [:]
+        let status = PJSON.int(json["status"] ?? data["status"])
+        let err = PJSON.int(json["error_code"] ?? data["error_code"])
+        guard status == 1, err == 0 else { return nil }
+        // 试听片段不要
+        let preview = [json, data].contains { record in
+            ["is_free_part", "IsFreePart", "isFreePart"]
+                .contains { PJSON.int(record[$0]) != 0 }
+        }
+        guard !preview else { return nil }
+        for record in [json, data] {
+            for key in ["url", "play_url", "src", "play_backup_url",
+                        "backup_url"] {
+                let values = (record[key] as? [Any])
+                    ?? [record[key]].compactMap { $0 }
+                for v in values {
+                    let s = PJSON.str(v)
+                    if API.usableAudioURL(s), let u = API.webURL(s) {
+                        return u
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    static func lyrics(song: Song) async -> [LyricLine] {
+        let hash = song.remoteId.uppercased()
+        let keyword = "\(song.title) \(song.artist)"
+        for path in ["/v1/search", "/search"] {
+            let url = "https://lyrics.kugou.com\(path)?ver=1&man=no&client=android&appid=\(upstreamAppID)&clientver=\(upstreamVer)&hash=\(hash)&album_audio_id=\(song.mediaMid ?? "0")&keyword=\(API.enc(keyword))&duration=\(song.durationMs)&lrctxt=1"
+            guard let (json, _) = await ProviderHTTP.json(
+                url, headers: ["User-Agent": androidUA]) else { continue }
+            let candidates = (json["candidates"] as? [[String: Any]])
+                ?? ((json["data"] as? [String: Any])?["candidates"]
+                    as? [[String: Any]]) ?? []
+            for cand in candidates.prefix(5) {
+                let id = PJSON.str(cand["id"])
+                let key = PJSON.str(cand["accesskey"])
+                guard !id.isEmpty, !key.isEmpty else { continue }
+                let dl = "https://lyrics.kugou.com/download?ver=1&client=android&id=\(id)&accesskey=\(API.enc(key))&fmt=lrc&charset=utf8"
+                guard let (result, _) = await ProviderHTTP.json(
+                    dl, headers: ["User-Agent": androidUA]),
+                      let content = result["content"] as? String,
+                      let data = Data(base64Encoded: content,
+                                      options: .ignoreUnknownCharacters),
+                      let text = String(data: data, encoding: .utf8)
+                else { continue }
+                let lines = API.parseLRC(text)
+                if !lines.isEmpty { return lines }
+            }
+        }
+        return []
+    }
+
+    /// 喜欢/取消：加到「我喜欢」歌单或从里面删。
+    /// 删歌要歌单内 fileid，先拉我喜欢整单找。
+    static func setLiked(account: MusicAccount, song: Song,
+                         liked: Bool) async -> Bool {
+        let lists = await playlists(account: account)
+        guard let fav = lists.first(where: { $0.liked }) ?? lists.first
+        else { return false }
+        let listId = (fav.remoteId ?? "").split(separator: "|").first
+            .map(String.init) ?? ""
+        guard !listId.isEmpty else { return false }
+        if liked {
+            let resource: [String: Any] = [
+                "number": 1,
+                "name": song.artist.isEmpty ? song.title
+                    : "\(song.artist) - \(song.title)",
+                "hash": song.remoteId, "size": 0, "sort": 0,
+                "timelen": song.durationMs, "bitrate": 0,
+                "album_id": Int(song.numericId ?? "") ?? 0,
+                "mixsongid": Int(song.mediaMid ?? "") ?? 0,
+            ]
+            let body: [String: Any] = [
+                "userid": Int(account.userId) ?? 0,
+                "token": account.cookies["token"] ?? "",
+                "listid": Int(listId) ?? 0, "list_ver": 0, "type": 0,
+                "slow_upload": 1, "scene": "false;null",
+                "data": [resource],
+            ]
+            guard let (json, _) = await cloudlistRequest(
+                "/v6/add_song",
+                params: ["last_time": String(Int(Date().timeIntervalSince1970)),
+                         "last_area": "gztx"],
+                body: body, account: account) else { return false }
+            return PJSON.int(json["status"]) == 1
+        }
+        // 取消：找 fileid 再删
+        let rows = await cloudPlaylistRows(listId: listId, account: account)
+        let target = rows.first {
+            PJSON.str($0["hash"] ?? $0["Hash"] ?? $0["file_hash"])
+                .lowercased() == song.remoteId.lowercased()
+        }
+        guard let fileId = target.flatMap({
+            let v = PJSON.str($0["fileid"] ?? $0["file_id"] ?? $0["id"])
+            return v.isEmpty ? nil : v
+        }) else { return false }
+        let body: [String: Any] = [
+            "userid": Int(account.userId) ?? 0,
+            "token": account.cookies["token"] ?? "",
+            "listid": Int(listId) ?? 0, "list_ver": 0, "type": 0,
+            "data": [["fileid": Int(fileId) ?? 0]],
+        ]
+        guard let (json, _) = await cloudlistRequest(
+            "/v6/del_song",
+            params: ["last_time": String(Int(Date().timeIntervalSince1970)),
+                     "last_area": "gztx"],
+            body: body, account: account) else { return false }
+        return PJSON.int(json["status"]) == 1
+    }
+    private static func cloudPlaylistRows(
+        listId: String, account: MusicAccount) async -> [[String: Any]] {
+        var rows: [[String: Any]] = []
+        var page = 1
+        while rows.count < 3000 {
+            let body: [String: Any] = [
+                "listid": listId, "page": page, "pagesize": 200,
+                "area_code": 1, "show_relate_goods": 0, "allplatform": 1,
+                "show_cover": 1, "type": 0,
+                "userid": Int(account.userId) ?? 0,
+                "token": account.cookies["token"] ?? "",
+            ]
+            guard let (json, _) = await cloudlistRequest(
+                "/v4/get_list_all_file",
+                params: ["listid": listId, "page": String(page),
+                         "pagesize": "200"],
+                body: body, account: account) else { break }
+            let batch = PUtil.deepArrays(
+                json, names: ["songs", "songlist", "list", "info", "files"])
+            if batch.isEmpty { break }
+            rows += batch
+            if batch.count < 200 { break }
+            page += 1
+        }
+        return rows
+    }
+
+    static func searchHome(account: MusicAccount?)
+        async -> (String, [Song], [Song]) {
+        async let chart = search("热歌", offset: 0, account: account)
+        async let rec = search("热门", offset: 0, account: account)
+        let (c, r) = await (chart, rec)
+        return ("酷狗 · 热歌", c, r)
+    }
+}
+
+// MARK: 波点
+
+enum BodianDirect {
+    private static let apiOrigin = "https://bd-api.kuwo.cn"
+    private static let lyricOrigin = "https://mlyric.kuwo.cn"
+
+    static func deviceId() -> String {
+        let d = UserDefaults.standard
+        if let saved = d.string(forKey: "bodianDeviceV1"),
+           saved.count == 32 { return saved }
+        let made = (0..<16).map { _ in
+            String(format: "%02x", UInt8.random(in: 0...255))
+        }.joined()
+        d.set(made, forKey: "bodianDeviceV1")
+        return made
+    }
+    private static func formEncode(_ items: [(String, String)]) -> String {
+        var allowed = CharacterSet(
+            charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+        allowed.insert(charactersIn: "*-._")
+        func encode(_ v: String) -> String {
+            v.split(separator: " ", omittingEmptySubsequences: false)
+                .map { $0.addingPercentEncoding(
+                    withAllowedCharacters: allowed) ?? "" }
+                .joined(separator: "+")
+        }
+        return items.map { "\(encode($0.0))=\(encode($0.1))" }
+            .joined(separator: "&")
+    }
+    private static func sign(path: String, query: String,
+                             body: String = "") -> String {
+        var seed = "kuwotest" + String(query.filter {
+            $0.isASCII && ($0.isLetter || $0.isNumber)
+        }.sorted())
+        if !body.isEmpty { seed += PCrypto.md5(body + "kuwotest") }
+        return PCrypto.md5(seed + path)
+    }
+    private static func call(
+        _ path: String, params: [(String, String)] = [],
+        body: [String: Any]? = nil, method: String = "GET",
+        signed: Bool = false, anonymous: Bool = false,
+        lyric: Bool = false, account: MusicAccount? = nil
+    ) async -> [String: Any]? {
+        let uid = anonymous ? "-1" : (account?.userId ?? "-1")
+        let token = anonymous ? "" : (account?.cookies["token"] ?? "")
+        var query = params + [("uid", uid), ("token", token)]
+        var bodyText = ""
+        var bodyData: Data?
+        if let body, method != "GET" {
+            bodyData = try? JSONSerialization.data(
+                withJSONObject: body, options: [.sortedKeys])
+            bodyText = bodyData.flatMap {
+                String(data: $0, encoding: .utf8)
+            } ?? ""
+        }
+        if signed {
+            query.append(("timestamp",
+                          String(Int64(Date().timeIntervalSince1970 * 1000))))
+            query.append(("sign", sign(
+                path: path, query: formEncode(query), body: bodyText)))
+        }
+        let url = (lyric ? lyricOrigin : apiOrigin) + path + "?"
+            + formEncode(query)
+        var headers: [String: String] = [
+            "User-Agent": "Dart/3.3 (dart:io)", "plat": "win",
+            "channel": "W1", "ver": "1.1.7", "svrver": "13",
+            "api-ver": "application/json", "brand": "Windows",
+            "net": "wifi", "devid": deviceId(), "qimei36": deviceId(),
+            "Content-Type": "application/json",
+        ]
+        if !anonymous, let account {
+            headers["uid"] = account.userId
+            headers["token"] = account.cookies["token"] ?? ""
+        }
+        guard let (json, resp) = await ProviderHTTP.json(
+            url, method: method, headers: headers, body: bodyData),
+              let http = resp, (200..<300).contains(http.statusCode),
+              PJSON.int(json["code"]) == 200
+        else { return nil }
+        return json
+    }
+    private static func data(
+        _ path: String, _ params: [(String, String)] = [],
+        account: MusicAccount? = nil, signed: Bool = false
+    ) async -> [String: Any]? {
+        await call("/api/\(path)", params: params, signed: signed,
+                   account: account)?["data"] as? [String: Any]
+    }
+
+    static func qrStart() async -> (key: String, url: String)? {
+        guard let json = await call(
+            "/api/ucenter/login/qrCode", signed: true, anonymous: true),
+              let key = (json["data"] as? [String: Any])?["qrCode"]
+                as? String, !key.isEmpty else { return nil }
+        let url = "https://bodian-oia.kuwo.cn/bodian/download.html?pageName=login_pc&pt=3&id=\(API.enc(key))"
+        return (key, url)
+    }
+    /// code: 0 等待 / 1 已扫 / 2 过期 / 3 成功
+    static func qrPoll(key: String) async -> (Int, MusicAccount?) {
+        guard let json = await call(
+            "/api/ucenter/login/qrCodeStatus",
+            params: [("qrCode", key)], signed: true, anonymous: true)
+        else { return (0, nil) }
+        let status = PJSON.int(
+            (json["data"] as? [String: Any])?["status"])
+        switch status {
+        case 1: return (0, nil)
+        case 2: return (2, nil)
+        case 3: break
+        default: return (0, nil)
+        }
+        guard let login = await call(
+            "/api/ucenter/users/login",
+            body: ["authType": 10, "qrCode": key], method: "POST",
+            signed: true, anonymous: true)?["data"] as? [String: Any]
+        else { return (1, nil) }
+        guard let account = makeAccount(login) else { return (1, nil) }
+        return (3, account)
+    }
+    private static func makeAccount(_ login: [String: Any]) -> MusicAccount? {
+        let user = login["userInfo"] as? [String: Any]
+            ?? login["user"] as? [String: Any] ?? [:]
+        let uid = [login["id"], login["uid"], user["id"], user["uid"]]
+            .map { PJSON.str($0) }.first { !$0.isEmpty && $0 != "0" } ?? ""
+        let token = PJSON.str(login["token"])
+        guard !uid.isEmpty, !token.isEmpty else { return nil }
+        let nick = PJSON.str(user["nickname"])
+        return MusicAccount(
+            id: "bodian:\(uid)", platform: "bodian", userId: uid,
+            nickname: nick.isEmpty ? "波点音乐用户" : nick,
+            avatar: coverText(user["headImg"] ?? user["avatarUrl"]),
+            cookies: ["userid": uid, "token": token])
+    }
+    static func account(cookies: [String: String]) async -> MusicAccount? {
+        let uid = (cookies["userid"] ?? cookies["uid"] ?? "")
+            .filter { $0.isNumber }
+        guard !uid.isEmpty, let token = cookies["token"], !token.isEmpty
+        else { return nil }
+        let probe = MusicAccount(
+            id: "bodian:\(uid)", platform: "bodian", userId: uid,
+            nickname: cookies["nickname"] ?? "波点音乐用户",
+            avatar: cookies["avatar"] ?? "",
+            cookies: ["userid": uid, "token": token])
+        let lists = await playlists(account: probe)
+        guard !lists.isEmpty else { return nil }
+        return probe
+    }
+    private static func coverText(_ v: Any?) -> String {
+        var s = PJSON.str(v)
+        if s.hasPrefix("http://") { s = "https://" + String(s.dropFirst(7)) }
+        return s
+    }
+    static func song(_ item: [String: Any]) -> Song? {
+        let id = PJSON.str(item["id"])
+        guard !id.isEmpty, id != "0" else { return nil }
+        let title = PJSON.str(item["songName"]).isEmpty
+            ? PJSON.str(item["name"]) : PJSON.str(item["songName"])
+        guard !title.isEmpty else { return nil }
+        var artist = PJSON.str(item["artist"])
+        if let artists = item["artists"] as? [[String: Any]], !artists.isEmpty {
+            let names = artists.map { PJSON.str($0["name"]) }
+                .filter { !$0.isEmpty }
+            if !names.isEmpty { artist = names.joined(separator: " / ") }
+        }
+        let freeSign = PJSON.str(item["freeSign"]).isEmpty
+            ? PJSON.str(item["fsig"]) : PJSON.str(item["freeSign"])
+        return Song(
+            key: "bodian:\(id)", title: PUtil.clean(title),
+            artist: PUtil.clean(artist),
+            durationMs: PJSON.int(item["duration"]) * 1000,
+            cover: coverText(item["albumPic"] ?? item["pic"]),
+            source: "bodian", remoteId: id,
+            mediaMid: freeSign.isEmpty ? nil : freeSign,
+            numericId: PJSON.str(item["albumId"]).isEmpty
+                ? nil : PJSON.str(item["albumId"]))
+    }
+    private static func playlistInfo(
+        _ item: [String: Any], source: Int, account: MusicAccount,
+        liked: Bool = false, subtitle: String) -> PlaylistInfo? {
+        let id = PJSON.str(item["id"])
+        guard !id.isEmpty, id != "0" else { return nil }
+        return PlaylistInfo(
+            id: PUtil.stableId("bodian:\(account.userId):\(id)"),
+            name: PJSON.str(item["name"]).isEmpty
+                ? "波点歌单" : PJSON.str(item["name"]),
+            cover: coverText(item["pic700"] ?? item["pic500"]
+                             ?? item["pic300"] ?? item["pic"]),
+            count: PJSON.int(item["musicCount"] ?? item["musicCnt"]),
+            liked: liked, source: "bodian",
+            remoteId: "\(id)|\(source)", accountId: account.id,
+            subtitle: subtitle)
+    }
+    static func playlists(account: MusicAccount) async -> [PlaylistInfo] {
+        let user: [(String, String)] = [("userId", account.userId),
+                                        ("fromUid", account.userId)]
+        async let ownedTask = data("service/playlist/userCreate", user,
+                                   account: account)
+        async let favTask = data("service/playlist/fond", user,
+                                 account: account)
+        async let collectedTask = allPages(
+            "service/collect/4/list", extra: user, field: "playLists",
+            firstPage: 1, account: account)
+        let (owned, fav, collected) = await (ownedTask, favTask, collectedTask)
+        var out: [PlaylistInfo] = []
+        var seen = Set<String>()
+        if let fav, fav["id"] != nil,
+           var pl = playlistInfo(fav, source: 5, account: account,
+                                 liked: true, subtitle: "我喜欢的音乐") {
+            if pl.name.isEmpty { pl.name = "我喜欢的音乐" }
+            out.append(pl)
+            seen.insert(pl.remoteId ?? "")
+        }
+        for row in owned?["playLists"] as? [[String: Any]] ?? [] {
+            guard let pl = playlistInfo(
+                row, source: 5, account: account,
+                subtitle: "我创建的歌单"),
+                  seen.insert(pl.remoteId ?? "").inserted else { continue }
+            out.append(pl)
+        }
+        for row in collected where PJSON.int(row["sourceType"]) != 6 {
+            let src = PJSON.int(row["sourceType"]) == 0
+                ? 4 : PJSON.int(row["sourceType"])
+            guard let pl = playlistInfo(
+                row, source: src, account: account,
+                subtitle: "收藏的歌单"),
+                  seen.insert(pl.remoteId ?? "").inserted else { continue }
+            out.append(pl)
+        }
+        return out
+    }
+    private static func allPages(
+        _ path: String, extra: [(String, String)] = [], field: String,
+        firstPage: Int, account: MusicAccount? = nil
+    ) async -> [[String: Any]] {
+        var rows: [[String: Any]] = []
+        var page = firstPage
+        while rows.count < 2000 {
+            guard let d = await data(
+                path, extra + [("pn", String(page)), ("rn", "100")],
+                account: account) else { break }
+            let batch = d["resultList"] as? [[String: Any]]
+                ?? d[field] as? [[String: Any]] ?? []
+            if batch.isEmpty { break }
+            rows += batch
+            let total = PJSON.int(d["total"])
+            let fetched = (page - firstPage + 1) * 100
+            if total > 0 ? fetched >= total : batch.count < 100 { break }
+            page += 1
+        }
+        return rows
+    }
+    static func playlistSongs(account: MusicAccount,
+                              playlist: PlaylistInfo) async -> [Song] {
+        let parts = (playlist.remoteId ?? "").split(separator: "|")
+            .map(String.init)
+        let id = parts.first ?? ""
+        let source = parts.count > 1 ? parts[1] : "4"
+        guard !id.isEmpty else { return [] }
+        let rows = await allPages(
+            "service/playlist/\(id)/musicList",
+            extra: [("source", source)], field: "list", firstPage: 1,
+            account: account)
+        return rows.compactMap { song($0) }
+    }
+    static func search(_ q: String, offset: Int,
+                       account: MusicAccount?) async -> [Song] {
+        let page = offset / 30
+        guard let d = await data(
+            "search/music/list",
+            [("keyword", q), ("correct", "1"),
+             ("pn", String(page)), ("rn", "30")],
+            account: account) else { return [] }
+        let rows = d["resultList"] as? [[String: Any]] ?? []
+        return Array(rows.compactMap { song($0) }.prefix(30))
+    }
+    static func playURL(song: Song, account: MusicAccount?) async -> URL? {
+        let freeSign = song.mediaMid ?? ""
+        guard let right = await call(
+            "/api/play/music/v2/checkRight",
+            params: [("musicId", song.remoteId), ("freeSign", freeSign)],
+            signed: true, account: account)?["data"] as? [String: Any]
+        else { return nil }
+        let status = PJSON.int(right["status"])
+        // 3 试听 / 7 无权限，都不播片段
+        guard status != 3, status != 7 else { return nil }
+        guard let audio = await call(
+            "/api/play/music/v2/audioUrl",
+            params: [("devId", deviceId()), ("musicId", song.remoteId),
+                     ("format", "mp3"), ("br", "128kmp3"),
+                     ("freeSign", freeSign)],
+            signed: true, account: account)?["data"] as? [String: Any]
+        else { return nil }
+        let address = PJSON.str(audio["audioHttpsUrl"]).isEmpty
+            ? PJSON.str(audio["audioUrl"])
+            : PJSON.str(audio["audioHttpsUrl"])
+        guard API.usableAudioURL(address) else { return nil }
+        return API.webURL(address)
+    }
+    static func lyrics(song: Song) async -> [LyricLine] {
+        let query = "type=lyric&req=2&lrcx=1&rid=\(song.remoteId)&songname=&artist=&corp=kuwo&fromchannel=bodian"
+        let encoded = Data(query.utf8).base64EncodedString()
+        guard let json = await call(
+            "/mobi.s", params: [("f", "bodian"), ("q", encoded)],
+            anonymous: true, lyric: true),
+              let content = (json["data"] as? [String: Any])?["content"]
+                as? String,
+              let data = Data(base64Encoded: content)
+        else { return [] }
+        let text = String(decoding: data, as: UTF8.self)
+        return parseBodianLyric(text)
+    }
+    /// 波点逐字：[kuwo:八进制] 因子，<a,b> 解出字偏移/时长，
+    /// 同时间第二行是译文。
+    static func parseBodianLyric(_ text: String) -> [LyricLine] {
+        var factors = 11
+        if let r = text.range(of: "[kuwo:"),
+           let end = text[r.upperBound...].firstIndex(of: "]"),
+           let v = Int(text[r.upperBound..<end], radix: 8) {
+            factors = v
+        }
+        let startFactor = max(1, factors / 10)
+        let durFactor = max(1, factors % 10)
+        var lines: [LyricLine] = []
+        var translations: [Int: String] = [:]
+        var seen = Set<Int>()
+        for raw in text.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("["), let close = line.firstIndex(of: "]")
+            else { continue }
+            let stamp = String(line[line.index(after: line.startIndex)..<close])
+            let parts = stamp.split(separator: ":")
+            guard parts.count == 2, let m = Int(parts[0]),
+                  let s = Double(parts[1]) else { continue }
+            let startMs = m * 60_000 + Int((s * 1000).rounded())
+            let body = String(line[line.index(after: close)...])
+            // 拆 <a,b>字
+            var words: [LyricWord] = []
+            var plain = ""
+            var rest = body
+            while let lt = rest.firstIndex(of: "<"),
+                  let gt = rest.firstIndex(of: ">"), lt < gt {
+                plain += String(rest[..<lt])
+                let inside = rest[rest.index(after: lt)..<gt]
+                    .split(separator: ",")
+                let after = String(rest[rest.index(after: gt)...])
+                let nextLt = after.firstIndex(of: "<") ?? after.endIndex
+                let word = String(after[..<nextLt])
+                if inside.count == 2, let a = Int(inside[0]),
+                   let b = Int(inside[1]), !word.isEmpty {
+                    let off = abs((a + b) / (2 * startFactor))
+                    let dur = abs((a - b) / (2 * durFactor))
+                    words.append(LyricWord(
+                        start: Double(startMs + off) / 1000,
+                        duration: Double(max(dur, 1)) / 1000, text: word))
+                    plain += word
+                } else {
+                    plain += word
+                }
+                rest = String(after[nextLt...])
+            }
+            plain += rest
+            plain = plain.trimmingCharacters(in: .whitespaces)
+            if plain.isEmpty { continue }
+            if !seen.insert(startMs).inserted {
+                translations[startMs] = plain
+                continue
+            }
+            lines.append(LyricLine(
+                time: Double(startMs) / 1000, text: plain, words: words))
+        }
+        lines.sort { $0.time < $1.time }
+        return lines.enumerated().map { i, line in
+            var l = line
+            l.seq = i
+            if let t = translations[Int((line.time * 1000).rounded())] {
+                l.translation = t
+            }
+            return l
+        }
+    }
+    static func setLiked(account: MusicAccount, song: Song,
+                         liked: Bool) async -> Bool {
+        let lists = await playlists(account: account)
+        guard let fav = lists.first(where: { $0.liked }) else { return false }
+        let listId = (fav.remoteId ?? "").split(separator: "|").first
+            .map(String.init) ?? ""
+        guard let listNum = Int64(listId),
+              let musicNum = Int64(song.remoteId) else { return false }
+        let path = "/api/service/playlist/music" + (liked ? "" : "/delete")
+        return await call(
+            path, body: ["playListId": listNum,
+                         "musicIdList": [musicNum]],
+            method: "POST", signed: true, account: account) != nil
+    }
+    static func searchHome(account: MusicAccount?)
+        async -> (String, [Song], [Song]) {
+        async let chart = search("热歌", offset: 0, account: account)
+        async let rec = search("热门", offset: 0, account: account)
+        let (c, r) = await (chart, rec)
+        return ("波点 · 热歌", c, r)
+    }
+}
+
+// MARK: 汽水
+
+/// 汽水登录签名：隔离 WKWebView 里加载字节官方 bdms.js，
+/// 由 SDK 给 passport 请求加 a_bogus/msToken。自己写的最小版，
+/// 不把账号凭证发给任何第三方签名服务。
+@MainActor
+final class QishuiPassport: NSObject, WKNavigationDelegate {
+    static let shared = QishuiPassport()
+    private var web: WKWebView?
+    private var ready = false
+    private var navContinuation: CheckedContinuation<Bool, Never>?
+    private var seed = ""
+
+    private func ensureWeb() async -> WKWebView? {
+        if let web, ready { return web }
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 900, height: 600),
+                             configuration: config)
+        view.navigationDelegate = self
+        web = view
+        ready = false
+        var bytes = [UInt8](repeating: 0, count: 88)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        seed = Data(bytes).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+        let loaded: Bool = await withCheckedContinuation { cont in
+            navContinuation = cont
+            view.load(URLRequest(url: URL(string: "https://api.qishui.com/")!))
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                if let c = navContinuation {
+                    navContinuation = nil
+                    c.resume(returning: false)
+                }
+            }
+        }
+        guard loaded else { return nil }
+        let bootstrap = """
+        if (location.origin !== 'https://api.qishui.com') throw new Error('origin');
+        localStorage.setItem('xmst', securitySeed);
+        localStorage.setItem('xmsty', securitySeed);
+        window.mofPassportToken = securitySeed;
+        const context = {hardwareConcurrency:navigator.hardwareConcurrency,
+          webdriver:Boolean(navigator.webdriver), plugins:navigator.plugins?.length || 0,
+          innerHeight:window.innerHeight, innerWidth:window.innerWidth,
+          outerHeight:window.outerHeight, outerWidth:window.outerWidth,
+          request_host:'resources', request_pathname:'/main.asar/main.html',
+          browser:{t:String(Date.now()).split('').reverse().join(''),
+            bit_protocol:'false', bit_helper:false}};
+        const bytes = new TextEncoder().encode(JSON.stringify(context));
+        window.mofPassportSourceInfo = Array.from(bytes,b=>(b^5).toString(16)).join('');
+        window.mofSigLen = 0;
+        const nativeOpen = XMLHttpRequest.prototype.open;
+        XMLHttpRequest.prototype.open = function(method, address) {
+          try {
+            const parsed = new URL(address, location.href);
+            if (parsed.origin === location.origin &&
+                parsed.pathname.startsWith('/passport/')) {
+              window.mofSigLen = (parsed.searchParams.get('a_bogus') || '').length;
+            }
+          } catch (_) {}
+          return nativeOpen.apply(this, arguments);
+        };
+        await new Promise((resolve, reject) => {
+          const script = document.createElement('script');
+          script.charset = 'utf-8';
+          const timeout = setTimeout(() => reject(new Error('sdk timeout')), 15000);
+          script.src = 'https://lf-headquarters-speed.yhgfb-cn-static.com/obj/rc-client-security/web/stable/1.0.0.41/bdms.js';
+          script.onload = () => { clearTimeout(timeout); resolve(); };
+          script.onerror = () => { clearTimeout(timeout); reject(new Error('sdk')); };
+          document.head.appendChild(script);
+        });
+        if (typeof window.bdms?.init !== 'function') throw new Error('sdk');
+        await window.bdms.init({aid: 386088, paths: ['/passport']});
+        return true;
+        """
+        do {
+            let ok = try await view.callAsyncJavaScript(
+                bootstrap, arguments: ["securitySeed": seed],
+                in: nil, contentWorld: .page)
+            guard ok as? Bool == true else { return nil }
+        } catch { return nil }
+        ready = true
+        return view
+    }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        navContinuation?.resume(returning: true)
+        navContinuation = nil
+    }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!,
+                 withError error: Error) {
+        navContinuation?.resume(returning: false)
+        navContinuation = nil
+    }
+    func webView(_ webView: WKWebView,
+                 didFailProvisionalNavigation navigation: WKNavigation!,
+                 withError error: Error) {
+        navContinuation?.resume(returning: false)
+        navContinuation = nil
+    }
+    func reset() {
+        web?.stopLoading()
+        web = nil
+        ready = false
+    }
+    /// 发一个 passport 请求，返回 (json, cookieHeader)
+    func send(path: String, query: [String: String],
+              form: [String: String]?) async -> ([String: Any], String)? {
+        guard let view = await ensureWeb() else { return nil }
+        var params = query
+        params.merge([
+            "aid": "386088", "passport_jssdk_version": "2.4.13",
+            "passport_jssdk_type": "normal", "is_from_ttaccountsdk": "1",
+            "language": "zh", "account_sdk_source": "web",
+            "p_js_v": "2.4.13", "p_js_t": "pro", "p_zt": "3.3.5",
+            "p_ver": "1.0.29", "p_bd": "1.0.0.41",
+            "is_from_iesaccountsaas": "1",
+            "request_host": "app%3A%2F%2Fresources", "is_new_login": "1",
+            "device_platform": "PC", "version_code": "3.5.2",
+            "device_id": QishuiDirect.passportDeviceId,
+            "did": QishuiDirect.passportDeviceId,
+            "install_id": QishuiDirect.passportInstallId,
+            "iid": QishuiDirect.passportInstallId,
+        ]) { _, current in current }
+        var comps = URLComponents(string: "https://api.qishui.com" + path)
+        comps?.queryItems = params.sorted { $0.key < $1.key }
+            .map { URLQueryItem(name: $0.key, value: $0.value) }
+        guard let address = comps?.url?.absoluteString else { return nil }
+        let body: String? = form.map {
+            var c = URLComponents()
+            c.queryItems = $0.sorted { $0.key < $1.key }
+                .map { URLQueryItem(name: $0.key, value: $0.value) }
+            return (c.percentEncodedQuery ?? "")
+                .replacingOccurrences(of: "+", with: "%2B")
+        }
+        let script = """
+        const destination = new URL(address);
+        if (destination.origin !== location.origin ||
+            !destination.pathname.startsWith('/passport/')) throw new Error('dest');
+        destination.searchParams.set('msToken', window.mofPassportToken);
+        destination.searchParams.set('account_sdk_source_info',
+                                     window.mofPassportSourceInfo);
+        window.mofSigLen = 0;
+        return await new Promise((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open(method, destination.href, true);
+          xhr.withCredentials = true;
+          xhr.timeout = 20000;
+          if (body !== null) xhr.setRequestHeader(
+            'Content-Type', 'application/x-www-form-urlencoded');
+          xhr.onload = () => resolve({status:xhr.status,
+            text:xhr.responseText, sig:window.mofSigLen});
+          xhr.onerror = () => reject(new Error('network'));
+          xhr.ontimeout = () => reject(new Error('timeout'));
+          xhr.send(body);
+        });
+        """
+        do {
+            let value = try await view.callAsyncJavaScript(
+                script,
+                arguments: ["address": address,
+                            "method": form == nil ? "GET" : "POST",
+                            "body": body as Any? ?? NSNull()],
+                in: nil, contentWorld: .page)
+            guard let response = value as? [String: Any],
+                  let text = response["text"] as? String,
+                  let obj = (try? JSONSerialization.jsonObject(
+                      with: Data(text.utf8))) as? [String: Any]
+            else { return nil }
+            let cookies = await allCookies(view)
+            let header = cookies.filter {
+                let domain = $0.domain.trimmingCharacters(
+                    in: CharacterSet(charactersIn: "."))
+                return domain == "qishui.com"
+                    || domain.hasSuffix(".qishui.com")
+            }.sorted { $0.name < $1.name }
+                .map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+            return (obj, header)
+        } catch { return nil }
+    }
+    private func allCookies(_ view: WKWebView) async -> [HTTPCookie] {
+        await withCheckedContinuation { cont in
+            view.configuration.websiteDataStore.httpCookieStore
+                .getAllCookies { cont.resume(returning: $0) }
+        }
+    }
+}
+
+enum QishuiDirect {
+    static var passportDeviceId: String {
+        let d = UserDefaults.standard
+        if let saved = d.string(forKey: "qishuiPassportDevice"),
+           saved.count == 16 { return saved }
+        let made = String(UInt64.random(
+            in: 1_000_000_000_000_000...9_999_999_999_999_999))
+        d.set(made, forKey: "qishuiPassportDevice")
+        return made
+    }
+    static var passportInstallId: String {
+        let d = UserDefaults.standard
+        if let saved = d.string(forKey: "qishuiPassportInstall"),
+           saved.count == 15 { return saved }
+        let made = String(UInt64.random(
+            in: 100_000_000_000_000...999_999_999_999_999))
+        d.set(made, forKey: "qishuiPassportInstall")
+        return made
+    }
+    private static let accountCookieKeys: Set<String> = [
+        "sessionid", "sessionid_ss", "sid_guard", "sid_tt", "uid_tt",
+        "uid_tt_ss", "ssid_ucp_v1", "session_tlb_tag",
+        "passport_csrf_token", "passport_csrf_token_default",
+    ]
+    static func cookieHeader(_ account: MusicAccount?) -> String {
+        guard let account else { return "" }
+        let stored = CookieBox.parse(account.cookies["cookie"] ?? "")
+            .filter { accountCookieKeys.contains($0.key) }
+        if !stored.isEmpty { return CookieBox.header(stored) }
+        let sid = account.cookies["sessionid"] ?? ""
+        return sid.isEmpty ? "" : "sessionid=\(sid);"
+    }
+    private static func request(
+        host: String = "https://api.qishui.com", path: String,
+        query: [String: String] = [:], payload: [String: Any]? = nil,
+        account: MusicAccount? = nil, cookie: String? = nil,
+        userAgent: String? = nil
+    ) async -> [String: Any]? {
+        var comps = URLComponents(string: host + path)
+        comps?.queryItems = query.sorted { $0.key < $1.key }
+            .map { URLQueryItem(name: $0.key, value: $0.value) }
+        guard let url = comps?.url?.absoluteString else { return nil }
+        var headers: [String: String] = [
+            "User-Agent": userAgent ?? (host.contains("api.qishui")
+                ? "LunaPC/3.0.0(290101097)" : "Luna/19.1.0 Android"),
+            "Accept": "application/json",
+            "Cookie": cookie ?? cookieHeader(account),
+        ]
+        var body: Data?
+        if let payload {
+            body = try? JSONSerialization.data(withJSONObject: payload)
+            headers["Content-Type"] = "application/json; charset=utf-8"
+            if let body {
+                headers["X-SS-STUB"] = PCrypto.md5Data(body).uppercased()
+            }
+        }
+        guard let (json, resp) = await ProviderHTTP.json(
+            url, method: payload == nil ? "GET" : "POST",
+            headers: headers, body: body),
+              let http = resp, (200..<300).contains(http.statusCode)
+        else { return nil }
+        for name in ["status_code", "error_code"] {
+            if let code = json[name], PJSON.int(code) != 0 { return nil }
+        }
+        return json
+    }
+    static func imageURL(_ value: Any?) -> String {
+        if let list = value as? [Any] {
+            for item in list {
+                let url = imageURL(item)
+                if !url.isEmpty { return url }
+            }
+            return ""
+        }
+        var raw = ""
+        if let text = value as? String {
+            raw = text
+        } else if let object = value as? [String: Any] {
+            let uri = PJSON.str(object["uri"])
+            let template = PJSON.str(object["template_prefix"])
+            if !uri.isEmpty, !template.isEmpty, !uri.contains("://") {
+                return "https://p3-luna.douyinpic.com/img/\(uri)~\(template)-resize:960:960.png"
+            }
+            var candidate = imageURL(object["urls"])
+            if candidate.isEmpty { candidate = imageURL(object["url_list"]) }
+            if candidate.isEmpty {
+                candidate = imageURL(object["url"])
+                if candidate.isEmpty { candidate = uri }
+            }
+            if !uri.isEmpty, candidate.hasSuffix("/"),
+               !candidate.contains(uri) { candidate += uri }
+            raw = candidate
+        }
+        if raw.hasPrefix("//") { raw = "https:" + raw }
+        return raw
+    }
+    static func song(_ object: [String: Any]?) -> Song? {
+        guard let object else { return nil }
+        let id = PJSON.str(object["id"])
+        let title = PJSON.str(object["name"])
+        guard !id.isEmpty, !title.isEmpty else { return nil }
+        let album = object["album"] as? [String: Any] ?? [:]
+        let artists = (object["artists"] as? [[String: Any]] ?? [])
+            .map {
+                PJSON.str($0["name"] ?? $0["simple_display_name"]
+                          ?? ($0["user_info"] as? [String: Any])?["nickname"])
+            }.filter { !$0.isEmpty }
+        var cover = imageURL(album["url_cover"] ?? album["cover_url"])
+        if cover.isEmpty {
+            cover = imageURL(object["url_cover"] ?? object["cover_url"])
+        }
+        let duration = (object["duration"] as? NSNumber)?.doubleValue
+            ?? (object["duration_ms"] as? NSNumber)?.doubleValue ?? 0
+        return Song(
+            key: "qishui:\(id)", title: PUtil.clean(title),
+            artist: artists.joined(separator: " / "),
+            durationMs: Int(duration), cover: cover, source: "qishui",
+            remoteId: id,
+            numericId: PJSON.str(album["id"]).isEmpty
+                ? nil : PJSON.str(album["id"]))
+    }
+    private static func trackEntity(_ resource: [String: Any])
+        -> [String: Any]? {
+        let entity = resource["entity"] as? [String: Any] ?? resource
+        return (entity["track_wrapper"] as? [String: Any])?["track"]
+            as? [String: Any] ?? entity["track"] as? [String: Any]
+    }
+    private static func playlistInfo(
+        _ object: [String: Any], account: MusicAccount) -> PlaylistInfo? {
+        let id = PJSON.str(object["id"])
+        guard !id.isEmpty else { return nil }
+        let name = ["public_title", "title", "name"]
+            .map { PJSON.str(object[$0]) }.first { !$0.isEmpty } ?? "汽水歌单"
+        let type = PJSON.int(object["type"] ?? object["playlist_type"])
+        let liked = name.contains("我喜欢")
+        return PlaylistInfo(
+            id: PUtil.stableId("qishui:\(account.userId):\(id)"),
+            name: name,
+            cover: imageURL(object["url_cover"] ?? object["cover_url"]),
+            count: PJSON.int(object["count_tracks"] ?? object["track_count"]),
+            liked: liked, source: "qishui",
+            remoteId: "\(id)|\(type)", accountId: account.id,
+            subtitle: "汽水歌单")
+    }
+    static func profile(cookie: String) async -> [String: Any]? {
+        guard let body = await request(
+            path: "/luna/pc/me", query: ["aid": "386088"], cookie: cookie)
+        else { return nil }
+        let root = body["data"] as? [String: Any] ?? body
+        let profile = body["my_info"] as? [String: Any]
+            ?? body["user"] as? [String: Any]
+            ?? root["my_info"] as? [String: Any]
+            ?? root["user"] as? [String: Any] ?? root
+        guard !PJSON.str(profile["id"]).isEmpty else { return nil }
+        return profile
+    }
+    private static func makeAccount(sessionId: String,
+                                    profile: [String: Any],
+                                    cookie: String) -> MusicAccount? {
+        let uid = PJSON.str(profile["id"])
+        guard !uid.isEmpty, !sessionId.isEmpty else { return nil }
+        let nick = PJSON.str(profile["nickname"] ?? profile["name"])
+        var avatar = ""
+        for key in ["medium_avatar_url", "large_avatar_url", "avatar_url",
+                    "avatar_medium", "thumb_avatar_url", "avatar_thumb",
+                    "url_avatar", "avatar"] {
+            let url = imageURL(profile[key])
+            if url.hasPrefix("http") { avatar = url; break }
+        }
+        let kept = CookieBox.parse(cookie)
+            .filter { accountCookieKeys.contains($0.key) }
+        return MusicAccount(
+            id: "qishui:\(uid)", platform: "qishui", userId: uid,
+            nickname: nick.isEmpty ? "汽水音乐用户" : nick, avatar: avatar,
+            cookies: ["sessionid": sessionId,
+                      "cookie": CookieBox.header(kept)])
+    }
+    static func account(cookies: [String: String]) async -> MusicAccount? {
+        var jar = CookieBox.parse(cookies["cookie"] ?? "")
+        if let sid = cookies["sessionid"] ?? cookies["sessionid_ss"] {
+            jar["sessionid"] = sid
+        }
+        for (k, v) in cookies where accountCookieKeys.contains(k) {
+            jar[k] = v
+        }
+        guard let sid = jar["sessionid"] ?? jar["sessionid_ss"],
+              !sid.isEmpty else { return nil }
+        let header = CookieBox.header(
+            jar.filter { accountCookieKeys.contains($0.key) })
+        guard let profile = await profile(cookie: header) else { return nil }
+        return makeAccount(sessionId: sid, profile: profile, cookie: header)
+    }
+    // 扫码登录
+    private static var qrCookies: [String: String] = [:]
+    static func qrStart() async -> (key: String, url: String)? {
+        await MainActor.run { QishuiPassport.shared.reset() }
+        let query = ["need_logo": "false", "need_short_url": "false",
+                     "is_new_login": "1", "next": "https://api.qishui.com"]
+        guard let (body, cookie) = await QishuiPassport.shared.send(
+            path: "/passport/web/get_qrcode/", query: query, form: nil)
+        else { return nil }
+        let data = body["data"] as? [String: Any] ?? body
+        let token = PJSON.str(data["token"])
+        guard !token.isEmpty else { return nil }
+        qrCookies[token] = cookie
+        // 扫码地址：index_url 里的 token 换成 scan_login 路由
+        let index = PJSON.str(data["qrcode_index_url"])
+        var scan = index
+        if let comps = URLComponents(string: index),
+           let scanToken = comps.queryItems?
+               .first(where: { $0.name == "token" })?.value {
+            var dest = URLComponents()
+            dest.scheme = "https"
+            dest.host = "bff-pc.qishui.com"
+            dest.path = "/light/invoke/scan_login"
+            dest.queryItems = [
+                URLQueryItem(name: "token", value: scanToken),
+                URLQueryItem(name: "os", value: "Windows"),
+                URLQueryItem(name: "computer_name", value: "Mof Music"),
+            ]
+            scan = dest.url?.absoluteString ?? index
+        }
+        return (token, scan)
+    }
+    /// code: 0 等待 / 1 已扫 / 2 过期 / 3 成功 / 4 要安全验证
+    static func qrPoll(key: String) async -> (Int, MusicAccount?) {
+        let form = ["token": key, "need_logo": "false",
+                    "need_short_url": "false", "is_frontier": "true",
+                    "is_new_login": "1", "next": "https://api.qishui.com"]
+        guard let (body, cookie) = await QishuiPassport.shared.send(
+            path: "/passport/web/check_qrconnect/", query: [:], form: form)
+        else { return (0, nil) }
+        let data = body["data"] as? [String: Any] ?? body
+        let error = PJSON.int(data["error_code"] ?? body["error_code"]
+                              ?? body["status_code"])
+        if error == 2046 { return (4, nil) }
+        let status = PJSON.str(data["status"] ?? data["qr_status"]
+                               ?? body["status"]).lowercased()
+        if ["expired", "cancelled", "canceled", "timeout", "-1"]
+            .contains(status) || [2, 10001].contains(error) {
+            return (2, nil)
+        }
+        var jar = CookieBox.parse(qrCookies[key] ?? "")
+        for (k, v) in CookieBox.parse(cookie) { jar[k] = v }
+        for (k, v) in CookieBox.parse(PJSON.str(data["session_cookie"])) {
+            jar[k] = v
+        }
+        qrCookies[key] = CookieBox.header(jar)
+        switch status {
+        case "new", "unscanned", "": return (0, nil)
+        case "1", "scanned", "scaned": return (1, nil)
+        case "confirmed", "3", "success", "confirm":
+            guard let sid = jar["sessionid"] ?? jar["sessionid_ss"],
+                  !sid.isEmpty else { return (1, nil) }
+            let header = CookieBox.header(
+                jar.filter { accountCookieKeys.contains($0.key) })
+            guard let profile = await profile(cookie: header)
+            else { return (1, nil) }
+            qrCookies[key] = nil
+            return (3, makeAccount(sessionId: sid, profile: profile,
+                                   cookie: header))
+        default:
+            return error == 0 ? (0, nil) : (2, nil)
+        }
+    }
+    private static func mixed(_ text: String) -> String {
+        Data(text.utf8).map { String(format: "%02x", $0 ^ 5) }.joined()
+    }
+    static func smsSend(phone: String) async -> Bool {
+        await MainActor.run { QishuiPassport.shared.reset() }
+        let form = ["is6Digits": "1", "mix_mode": "1",
+                    "mobile": mixed("+86 \(phone)"),
+                    "type": mixed("24"), "fixed_mix_mode": "1"]
+        guard let (body, _) = await QishuiPassport.shared.send(
+            path: "/passport/web/send_code/", query: [:], form: form)
+        else { return false }
+        let data = body["data"] as? [String: Any] ?? body
+        return PJSON.int(data["error_code"] ?? body["error_code"]) == 0
+    }
+    static func smsLogin(phone: String, code: String) async -> MusicAccount? {
+        let form = ["service": "https://api.qishui.com", "mix_mode": "1",
+                    "mobile": mixed("+86 \(phone)"),
+                    "code": mixed(code), "fixed_mix_mode": "1"]
+        guard let (body, cookie) = await QishuiPassport.shared.send(
+            path: "/passport/web/sms_login/", query: [:], form: form)
+        else { return nil }
+        let data = body["data"] as? [String: Any] ?? body
+        guard PJSON.int(data["error_code"] ?? body["error_code"]) == 0
+        else { return nil }
+        var jar = CookieBox.parse(cookie)
+        for (k, v) in CookieBox.parse(PJSON.str(data["session_cookie"])) {
+            jar[k] = v
+        }
+        guard let sid = jar["sessionid"] ?? jar["sessionid_ss"],
+              !sid.isEmpty else { return nil }
+        let header = CookieBox.header(
+            jar.filter { accountCookieKeys.contains($0.key) })
+        guard let profile = await profile(cookie: header) else { return nil }
+        return makeAccount(sessionId: sid, profile: profile, cookie: header)
+    }
+    static func playlists(account: MusicAccount) async -> [PlaylistInfo] {
+        var cursor = ""
+        var seen = Set<String>()
+        var out: [PlaylistInfo] = []
+        for _ in 0..<40 {
+            guard let body = await request(
+                path: "/luna/pc/me/playlist",
+                query: ["aid": "386088", "iid": "27960026095955",
+                        "version_code": "30020100", "cursor": cursor,
+                        "count": "50"],
+                account: account),
+                  let rows = body["playlists"] as? [[String: Any]]
+            else { break }
+            for row in rows {
+                guard let pl = playlistInfo(row, account: account),
+                      seen.insert(pl.remoteId ?? "").inserted else { continue }
+                out.append(pl)
+            }
+            let hasMore = ["1", "true"].contains(
+                PJSON.str(body["has_more"]).lowercased())
+            cursor = PJSON.str(body["next_cursor"])
+            if !hasMore || cursor.isEmpty { break }
+        }
+        out.sort { a, b in a.liked && !b.liked }
+        return out
+    }
+    static func playlistSongs(account: MusicAccount,
+                              playlist: PlaylistInfo) async -> [Song] {
+        let parts = (playlist.remoteId ?? "").split(separator: "|")
+            .map(String.init)
+        let id = parts.first ?? ""
+        let type = parts.count > 1 ? Int(parts[1]) ?? 0 : 0
+        guard !id.isEmpty else { return [] }
+        var cursor = ""
+        var songs: [Song] = []
+        var seen = Set<String>()
+        for _ in 0..<60 {
+            var body = await request(
+                path: "/luna/pc/playlist/detail",
+                query: ["aid": "386088", "playlist_id": id,
+                        "cursor": cursor, "count": "50",
+                        "app_name": "luna_pc", "device_platform": "windows",
+                        "version_code": "30030000"],
+                account: account, userAgent: "LunaPC/3.3.0(359450208)")
+            if body == nil {
+                body = await request(
+                    host: "https://beta-luna.douyin.com",
+                    path: "/luna/playlist/detail",
+                    payload: ["playlist_id": id, "playlist_type": type,
+                              "cursor": cursor, "count": 50],
+                    account: account)
+            }
+            guard let body else { break }
+            let root = body["data"] as? [String: Any] ?? body
+            let resources = root["media_resources"] as? [[String: Any]] ?? []
+            for resource in resources {
+                if let s = song(trackEntity(resource)),
+                   seen.insert(s.key).inserted { songs.append(s) }
+            }
+            let hasMore = ["1", "true"].contains(
+                PJSON.str(root["has_more"]).lowercased())
+            cursor = PJSON.str(root["next_cursor"])
+            if !hasMore || cursor.isEmpty { break }
+        }
+        return songs
+    }
+    static func search(_ q: String, offset: Int,
+                       account: MusicAccount?) async -> [Song] {
+        // 先无签名 PC 搜索（带登录 cookie），拿不到再走 app 搜索
+        var cursor = "0"
+        var collected: [Song] = []
+        var seen = Set<String>()
+        for _ in 0..<8 {
+            guard let body = await request(
+                path: "/luna/pc/search/track",
+                query: ["aid": "386088", "q": q, "count": "20",
+                        "cursor": cursor],
+                account: account) else { break }
+            let groups = body["result_groups"] as? [[String: Any]] ?? []
+            let resources = groups.flatMap {
+                $0["data"] as? [[String: Any]] ?? []
+            }
+            for resource in resources {
+                if let s = song(trackEntity(resource)),
+                   seen.insert(s.key).inserted { collected.append(s) }
+            }
+            let page = groups.first {
+                ["1", "true"].contains(
+                    PJSON.str($0["has_more"]).lowercased())
+            } ?? groups.first
+            let next = PJSON.str(page?["next_cursor"]
+                                 ?? body["next_cursor"] ?? body["cursor"])
+            if collected.count >= offset + 30 || next.isEmpty
+                || next == cursor { break }
+            cursor = next
+        }
+        if collected.count > offset {
+            return Array(collected.dropFirst(offset).prefix(30))
+        }
+        return offset == 0 ? Array(collected.prefix(30)) : []
+    }
+    private static func trackBody(trackId: String,
+                                  account: MusicAccount?)
+        async -> [String: Any]? {
+        if let body = await request(
+            path: "/luna/pc/track_v2",
+            query: ["track_id": trackId, "media_type": "track",
+                    "aid": "386088", "device_platform": "web",
+                    "channel": "pc_web"],
+            account: account,
+            userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36") {
+            return body
+        }
+        return await request(
+            host: "https://beta-luna.douyin.com",
+            path: "/luna/h5/seo_track",
+            query: ["track_id": trackId, "device_platform": "web"],
+            account: account,
+            userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
+    }
+    private static func trackObject(_ body: [String: Any]) -> [String: Any] {
+        let seo = body["seo_track"] as? [String: Any]
+        return [body["track"], body["track_info"], seo?["track"]]
+            .compactMap { $0 as? [String: Any] }
+            .first { !$0.isEmpty } ?? [:]
+    }
+    struct Stream {
+        var url: String
+        var bitrate: Int
+        var size: Int
+        var format: String
+        var quality: String
+        var playAuth: String
+    }
+    private static func streams(body: [String: Any],
+                                fullMs: Int) -> [Stream] {
+        let seo = body["seo_track"] as? [String: Any]
+        let track = trackObject(body)
+        let player = body["track_player"] as? [String: Any]
+            ?? seo?["track_player"] as? [String: Any] ?? [:]
+        var model = player["video_model"]
+        for _ in 0..<3 {
+            guard let text = model as? String else { break }
+            model = try? JSONSerialization.jsonObject(
+                with: Data(text.utf8), options: .fragmentsAllowed)
+        }
+        let range = track["playable_range"] as? [String: Any] ?? [:]
+        let playableMs = (range["duration"] as? NSNumber)?.doubleValue ?? 0
+        let restricted = (range["start"] as? NSNumber)?.doubleValue ?? 0 != 0
+            || (playableMs > 0 && playableMs < Double(fullMs) - 1000)
+        if restricted { return [] }
+        var out: [Stream] = []
+        func collect(_ node: Any?, durationMs: Double, auth: String,
+                     depth: Int) {
+            guard depth < 12 else { return }
+            if let list = node as? [Any] {
+                for entry in list {
+                    collect(entry, durationMs: durationMs, auth: auth,
+                            depth: depth + 1)
+                }
+                return
+            }
+            guard let entry = node as? [String: Any] else { return }
+            let meta = entry["video_meta"] as? [String: Any] ?? [:]
+            let encryption = entry["encrypt_info"] as? [String: Any]
+                ?? entry["EncryptInfo"] as? [String: Any]
+                ?? entry["encryptInfo"] as? [String: Any] ?? [:]
+            let ownAuth = [entry["play_auth"], entry["PlayAuth"],
+                           entry["spade_a"], encryption["spade_a"],
+                           encryption["SpadeA"], encryption["spadeA"],
+                           encryption["PlayAuth"], encryption["play_auth"]]
+                .map { PJSON.str($0) }.first { !$0.isEmpty } ?? auth
+            let duration = (entry["video_duration"] as? NSNumber)?.doubleValue
+                ?? (entry["duration"] as? NSNumber)?.doubleValue
+                ?? (entry["Duration"] as? NSNumber)?.doubleValue
+                ?? (meta["duration"] as? NSNumber)?.doubleValue ?? 0
+            let ms = duration > 0
+                ? (duration > 1000 ? duration : duration * 1000)
+                : durationMs
+            let addresses = ["main_url", "main_play_url", "MainPlayUrl",
+                             "MainUrl", "url", "backup_url",
+                             "backup_play_url", "BackupPlayUrl",
+                             "BackupUrl", "backup_url_1"]
+            if let url = addresses.lazy
+                .map({ PJSON.str(entry[$0]) })
+                .first(where: { $0.hasPrefix("https://") }),
+               ms > 0, ms >= Double(fullMs) - 1000 {
+                let rate = [entry["bitrate"], entry["Bitrate"],
+                            entry["BitRate"], meta["bitrate"],
+                            meta["real_bitrate"]]
+                    .compactMap { ($0 as? NSNumber)?.doubleValue }
+                    .first { $0 > 0 } ?? 0
+                let bitrate = rate > 0 && rate < 10000
+                    ? Int(rate * 1000) : Int(rate)
+                let formats = [entry["codec_type"], meta["codec_type"],
+                               entry["format"], entry["Format"],
+                               entry["vtype"], meta["format"]]
+                    .map { PJSON.str($0).lowercased() }
+                out.append(Stream(
+                    url: url, bitrate: bitrate,
+                    size: PJSON.int(entry["size"] ?? entry["Size"]
+                                    ?? entry["file_size"] ?? meta["size"]),
+                    format: formats.first { !$0.isEmpty } ?? "",
+                    quality: PJSON.str(entry["quality"] ?? entry["Quality"]
+                                       ?? entry["definition"]
+                                       ?? meta["quality"]
+                                       ?? entry["gear_des_key"]),
+                    playAuth: ownAuth))
+            }
+            for child in entry.values {
+                collect(child, durationMs: ms, auth: ownAuth,
+                        depth: depth + 1)
+            }
+        }
+        collect(model, durationMs: 0, auth: "", depth: 0)
+        return out
+    }
+    static func playURL(song: Song, account: MusicAccount?) async -> URL? {
+        guard let body = await trackBody(
+            trackId: song.remoteId, account: account) else { return nil }
+        let track = trackObject(body)
+        let fullMs = Int((track["duration"] as? NSNumber)?.doubleValue
+                         ?? Double(song.durationMs))
+        guard fullMs > 0 else { return nil }
+        var found = streams(body: body, fullMs: fullMs)
+        if found.isEmpty {
+            // url_player_info 指向播放信息 JSON
+            let seo = body["seo_track"] as? [String: Any]
+            let player = body["track_player"] as? [String: Any]
+                ?? seo?["track_player"] as? [String: Any] ?? [:]
+            let infoURL = PJSON.str(player["url_player_info"])
+            if infoURL.hasPrefix("https://"),
+               let (json, _) = await ProviderHTTP.json(infoURL) {
+                let result = json["Result"] as? [String: Any]
+                    ?? json["result"] as? [String: Any] ?? [:]
+                let info = result["Data"] as? [String: Any]
+                    ?? result["data"] as? [String: Any] ?? [:]
+                found = streams(
+                    body: ["track": track,
+                           "track_player": [
+                               "video_model": info["PlayInfoList"]
+                                   ?? info["play_info_list"] ?? []]],
+                    fullMs: fullMs)
+            }
+        }
+        // 低音质优先：明文流里挑码率最低但完整的；加密流要整首下载解密，
+        // 只在没有明文时用，并且挑最小的。
+        let plain = found.filter { $0.playAuth.isEmpty }
+            .sorted { $0.bitrate < $1.bitrate }
+        if let first = plain.first, API.usableAudioURL(first.url) {
+            return API.webURL(first.url)
+        }
+        let encrypted = found.filter { !$0.playAuth.isEmpty }
+            .sorted { ($0.size == 0 ? Int.max : $0.size)
+                < ($1.size == 0 ? Int.max : $1.size) }
+        for stream in encrypted.prefix(2) {
+            if let file = await QishuiAudioDecrypt.prepare(
+                stream: stream, trackId: song.remoteId,
+                userId: account?.userId ?? "") {
+                return file
+            }
+        }
+        return nil
+    }
+    static func lyrics(song: Song) async -> [LyricLine] {
+        guard let body = await trackBody(
+            trackId: song.remoteId, account: nil) else { return [] }
+        let seo = body["seo_track"] as? [String: Any]
+        let payloads = [body["lyric"], seo?["lyric"],
+                        trackObject(body)["lyric"]]
+            .compactMap { $0 as? [String: Any] }
+        var translation = ""
+        for payload in payloads {
+            let translations = payload["translations"] as? [String: String]
+            let languages = payload["lang_translations"]
+                as? [String: [String: Any]]
+            let hit = [translations?["cn"],
+                       languages?["CHINESE"]?["content"] as? String]
+                .compactMap { $0 }.first { !API.parseLRC($0).isEmpty }
+            if let hit { translation = hit; break }
+        }
+        for payload in payloads {
+            guard let content = payload["content"] as? String,
+                  !content.isEmpty else { continue }
+            var lines = parseKRC(content)
+            if lines.isEmpty { lines = API.parseLRC(content) }
+            if lines.isEmpty { continue }
+            if !translation.isEmpty {
+                let trans = API.parseLRC(translation)
+                lines = lines.map { line in
+                    var l = line
+                    if let t = trans.min(by: {
+                        abs($0.time - line.time) < abs($1.time - line.time)
+                    }), abs(t.time - line.time) < 1.2 {
+                        l.translation = t.text
+                    }
+                    return l
+                }
+            }
+            return lines
+        }
+        return []
+    }
+    /// KRC 逐字：[句开始ms,句时长ms]<字偏移ms,字时长ms,0>字…
+    static func parseKRC(_ text: String) -> [LyricLine] {
+        var out: [LyricLine] = []
+        for raw in text.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("["), let close = line.firstIndex(of: "]")
+            else { continue }
+            let head = line[line.index(after: line.startIndex)..<close]
+                .split(separator: ",")
+            guard head.count >= 1, let startMs = Double(head[0])
+            else { continue }
+            var rest = String(line[line.index(after: close)...])
+            var words: [LyricWord] = []
+            var plain = ""
+            while rest.hasPrefix("<") {
+                guard let gt = rest.firstIndex(of: ">") else { break }
+                let inside = rest[rest.index(after: rest.startIndex)..<gt]
+                    .split(separator: ",")
+                rest = String(rest[rest.index(after: gt)...])
+                let nextLt = rest.firstIndex(of: "<") ?? rest.endIndex
+                let word = String(rest[..<nextLt])
+                rest = String(rest[nextLt...])
+                if inside.count >= 2, let off = Double(inside[0]),
+                   let dur = Double(inside[1]), !word.isEmpty {
+                    words.append(LyricWord(
+                        start: (startMs + off) / 1000,
+                        duration: dur / 1000, text: word))
+                    plain += word
+                }
+            }
+            if words.isEmpty { continue }
+            out.append(LyricLine(time: startMs / 1000, text: plain,
+                                 words: words))
+        }
+        return out.sorted { $0.time < $1.time }.enumerated().map { i, line in
+            var l = line; l.seq = i; return l
+        }
+    }
+    static func setLiked(account: MusicAccount, song: Song,
+                         liked: Bool) async -> Bool {
+        var payload: [String: Any] = [
+            "media": [["type": "track", "id": song.remoteId]]]
+        if liked { payload["scene"] = "" }
+        let path = "/luna/pc/me/collection/media" + (liked ? "" : "/delete")
+        guard let body = await request(
+            path: path, payload: payload, account: account,
+            userAgent: "LunaPC/3.3.0(359450208)") else { return false }
+        return PJSON.str(body["status_code"]) == "0"
+            || (body["status_code"] == nil
+                && body["status_info"] is [String: Any])
+    }
+    static func searchHome(account: MusicAccount?)
+        async -> (String, [Song], [Song]) {
+        // 热歌榜
+        var chart: [Song] = []
+        if let body = await request(
+            path: "/luna/pc/charts/7036274230471712007",
+            query: ["aid": "386088", "app_name": "luna_pc",
+                    "device_platform": "windows",
+                    "version_code": "30030000", "region": "cn"],
+            account: account),
+           let rows = (body["chart"] as? [String: Any])?["track_ranks"]
+               as? [[String: Any]] {
+            chart = rows.compactMap { song($0["track"] as? [String: Any]) }
+        }
+        if chart.isEmpty {
+            chart = await search("热歌", offset: 0, account: account)
+        }
+        let rec = await search("热门", offset: 0, account: account)
+        return ("汽水 · 热歌榜", chart, rec)
+    }
+}
+
+/// 汽水加密音频：play_auth 解出 AES 密钥，整首下载后按
+/// MP4 senc 样本表 CTR 解密成本地 m4a。自己写的最小版。
+enum QishuiAudioDecrypt {
+    static var directory: URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("MofQishuiAudio", isDirectory: true)
+    }
+    static func key(from playAuth: String) -> Data? {
+        guard let data = Data(base64Encoded:
+                playAuth.trimmingCharacters(in: .whitespacesAndNewlines)),
+              data.count >= 3 else { return nil }
+        let padding = Int(data[0] ^ data[1] ^ data[2]) - 48
+        guard padding >= 0, padding <= data.count - 2 else { return nil }
+        let encoded = Array(data[1..<(data.count - padding)])
+        let prefix: [UInt8] = [0xfa, 0x55]
+        let decoded = encoded.enumerated().map { index, byte in
+            let previous = index < 2 ? prefix[index] : encoded[index - 2]
+            let value = Int(byte ^ previous) - index.nonzeroBitCount - 21
+            return UInt8(value < 0 ? value + 255 : value)
+        }
+        guard decoded.count >= 33,
+              let skip = Int(String(UnicodeScalar(decoded[0])), radix: 36),
+              decoded.count - skip == 33 else { return nil }
+        let hex = String(decoding: decoded[1..<33], as: UTF8.self)
+        guard hex.count == 32 else { return nil }
+        return Data(hex: hex)
+    }
+    static func prepare(stream: QishuiDirect.Stream, trackId: String,
+                        userId: String) async -> URL? {
+        guard let key = key(from: stream.playAuth),
+              let url = URL(string: stream.url) else { return nil }
+        let identity = "\(userId)|\(trackId)|\(stream.url)|\(key.base64EncodedString())"
+        let name = PCrypto.md5(identity) + ".m4a"
+        let destination = directory.appendingPathComponent(name)
+        if FileManager.default.fileExists(atPath: destination.path) {
+            return destination
+        }
+        var req = URLRequest(url: url)
+        req.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+                     forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 60
+        guard let (download, resp) = try? await URLSession.shared
+                .download(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200
+        else { return nil }
+        defer { try? FileManager.default.removeItem(at: download) }
+        let ok = await Task.detached(priority: .utility) {
+            decryptFile(download, to: destination, key: key)
+        }.value
+        return ok ? destination : nil
+    }
+    private struct Box {
+        var type: String
+        var start: Int
+        var payload: Range<Int>
+        var end: Int { payload.upperBound }
+    }
+    private static func read(_ bytes: Data, _ offset: Int,
+                             _ count: Int = 4) -> UInt64 {
+        bytes[offset..<offset + count].reduce(0) { ($0 << 8) | UInt64($1) }
+    }
+    private static func boxes(in bytes: Data,
+                              range: Range<Int>) -> [Box]? {
+        var out: [Box] = []
+        var cursor = range.lowerBound
+        while cursor < range.upperBound {
+            let remaining = range.upperBound - cursor
+            guard remaining >= 8, out.count < 8192 else { return nil }
+            var size = read(bytes, cursor)
+            let header = size == 1 ? 16 : 8
+            if size == 1 {
+                guard remaining >= header else { return nil }
+                size = read(bytes, cursor + 8, 8)
+            } else if size == 0 {
+                size = UInt64(remaining)
+            }
+            guard size >= header, size <= remaining else { return nil }
+            let end = cursor + Int(size)
+            let type = String(
+                decoding: bytes[cursor + 4..<cursor + 8], as: UTF8.self)
+            out.append(Box(type: type, start: cursor,
+                           payload: cursor + header..<end))
+            cursor = end
+        }
+        return out
+    }
+    static func decryptFile(_ source: URL, to destination: URL,
+                            key: Data) -> Bool {
+        guard let bytes = try? Data(contentsOf: source, options: .mappedIfSafe),
+              let top = boxes(in: bytes, range: 0..<bytes.count),
+              let movie = top.first(where: { $0.type == "moov" }),
+              let media = top.first(where: { $0.type == "mdat" }),
+              key.count == 16 else { return false }
+        var current = movie
+        for type in ["trak", "mdia", "minf", "stbl"] {
+            guard let next = boxes(in: bytes, range: current.payload)?
+                    .first(where: { $0.type == type }) else { return false }
+            current = next
+        }
+        let table = current
+        guard let children = boxes(in: bytes, range: table.payload),
+              let movieChildren = boxes(in: bytes, range: movie.payload),
+              let sizes = children.first(where: { $0.type == "stsz" }),
+              sizes.payload.count >= 12,
+              let description = children.first(where: { $0.type == "stsd" }),
+              description.payload.count >= 8,
+              let encryption = (children + movieChildren)
+                  .first(where: { $0.type == "senc" }),
+              encryption.payload.count >= 8 else { return false }
+        let sizeOffset = sizes.payload.lowerBound
+        let fixedSize = Int(read(bytes, sizeOffset + 4))
+        let sampleCount = Int(read(bytes, sizeOffset + 8))
+        var info = encryption.payload.lowerBound
+        let flags = read(bytes, info) & 0x00ff_ffff
+        guard flags & ~2 == 0, sampleCount > 0,
+              sampleCount <= 4_194_304,
+              sampleCount == Int(read(bytes, info + 4)) else { return false }
+        info += 8
+        guard let entries = boxes(
+                in: bytes,
+                range: description.payload.lowerBound + 8..<description.end),
+              let entry = entries.first(where: { $0.type == "enca" }),
+              entry.payload.count >= 28,
+              let entryChildren = boxes(
+                in: bytes,
+                range: entry.payload.lowerBound + 28..<entry.end)
+        else { return false }
+        let protection = (entryChildren + children)
+            .first { $0.type == "sinf" }
+        let protectionChildren = protection.flatMap {
+            boxes(in: bytes, range: $0.payload)
+        } ?? []
+        let format = (protectionChildren + entryChildren)
+            .first { $0.type == "frma" && $0.payload.count >= 4 }
+        let original = format.map {
+            bytes.subdata(in: $0.payload.lowerBound..<$0.payload.lowerBound + 4)
+        } ?? Data("mp4a".utf8)
+        let scheme = protectionChildren.first { $0.type == "schi" }
+        let trackEncryption = scheme.flatMap {
+            boxes(in: bytes, range: $0.payload)?.first { $0.type == "tenc" }
+        }
+        let ivLength = trackEncryption.flatMap {
+            $0.payload.count >= 8 ? Int(bytes[$0.payload.lowerBound + 7]) : nil
+        } ?? 8
+        guard [8, 16].contains(ivLength) else { return false }
+        let manager = FileManager.default
+        try? manager.createDirectory(
+            at: directory, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
+        let staging = directory.appendingPathComponent(UUID().uuidString)
+        guard manager.createFile(
+            atPath: staging.path, contents: nil,
+            attributes: [.posixPermissions: 0o600]),
+              let output = try? FileHandle(forWritingTo: staging)
+        else { return false }
+        defer { try? manager.removeItem(at: staging) }
+        func writeClear(_ range: Range<Int>) -> Bool {
+            let typeOffset = entry.start + 4
+            do {
+                if range.contains(typeOffset) {
+                    try output.write(
+                        contentsOf: bytes[range.lowerBound..<typeOffset])
+                    try output.write(contentsOf: original)
+                    try output.write(
+                        contentsOf: bytes[typeOffset + 4..<range.upperBound])
+                } else {
+                    try output.write(contentsOf: bytes[range])
+                }
+                return true
+            } catch { return false }
+        }
+        guard writeClear(0..<media.payload.lowerBound) else { return false }
+        var position = media.payload.lowerBound
+        for sample in 0..<sampleCount {
+            let size = fixedSize > 0
+                ? fixedSize : Int(read(bytes, sizeOffset + 12 + sample * 4))
+            guard size > 0, size <= media.end - position,
+                  ivLength <= encryption.end - info else { return false }
+            var iv = Data(bytes[info..<info + ivLength])
+            iv.append(Data(count: 16 - ivLength))
+            info += ivLength
+            let end = position + size
+            guard let cipher = CTRCipher(key: key, iv: iv) else {
+                return false
+            }
+            if flags & 2 == 0 {
+                guard let plain = cipher.apply(bytes[position..<end]),
+                      (try? output.write(contentsOf: plain)) != nil
+                else { return false }
+                position = end
+                continue
+            }
+            guard encryption.end - info >= 2 else { return false }
+            let count = Int(read(bytes, info, 2))
+            info += 2
+            guard count <= (encryption.end - info) / 6 else { return false }
+            for _ in 0..<count {
+                let clear = Int(read(bytes, info, 2))
+                let encrypted = Int(read(bytes, info + 2))
+                info += 6
+                guard clear <= end - position,
+                      encrypted <= end - position - clear else { return false }
+                guard (try? output.write(
+                        contentsOf: bytes[position..<position + clear])) != nil
+                else { return false }
+                position += clear
+                if encrypted > 0 {
+                    guard let plain = cipher.apply(
+                            bytes[position..<position + encrypted]),
+                          (try? output.write(contentsOf: plain)) != nil
+                    else { return false }
+                    position += encrypted
+                }
+            }
+            guard (try? output.write(contentsOf: bytes[position..<end])) != nil
+            else { return false }
+            position = end
+        }
+        guard position == media.end, info == encryption.end,
+              writeClear(media.end..<bytes.count) else { return false }
+        try? output.close()
+        do {
+            try manager.moveItem(at: staging, to: destination)
+        } catch {
+            return manager.fileExists(atPath: destination.path)
+        }
+        return true
+    }
+    private final class CTRCipher {
+        private let ref: CCCryptorRef
+        init?(key: Data, iv: Data) {
+            var cryptor: CCCryptorRef?
+            let status = key.withUnsafeBytes { k in
+                iv.withUnsafeBytes { v in
+                    CCCryptorCreateWithMode(
+                        CCOperation(kCCDecrypt), CCMode(kCCModeCTR),
+                        CCAlgorithm(kCCAlgorithmAES), CCPadding(ccNoPadding),
+                        v.baseAddress, k.baseAddress, key.count,
+                        nil, 0, 0, CCModeOptions(kCCModeOptionCTR_BE),
+                        &cryptor)
+                }
+            }
+            guard status == kCCSuccess, let cryptor else { return nil }
+            ref = cryptor
+        }
+        deinit { CCCryptorRelease(ref) }
+        func apply(_ input: Data) -> Data? {
+            var result = Data(count: input.count)
+            var written = 0
+            let status = result.withUnsafeMutableBytes { o in
+                input.withUnsafeBytes { i in
+                    CCCryptorUpdate(ref, i.baseAddress, input.count,
+                                    o.baseAddress, o.count, &written)
+                }
+            }
+            guard status == kCCSuccess, written == input.count else {
+                return nil
+            }
+            return result
+        }
+    }
+}
+
+// MARK: 五平台统一入口（搜索/播放/歌词/歌单/收藏/登录）
+
+enum ProviderAPI {
+    static func search(_ source: String, _ q: String,
+                       offset: Int) async -> [Song] {
+        let account = AccountStore.account(for: source)
+        switch source {
+        case "kugou":
+            return await KugouDirect.search(q, offset: offset, account: account)
+        case "qishui":
+            return await QishuiDirect.search(q, offset: offset, account: account)
+        case "bodian":
+            return await BodianDirect.search(q, offset: offset, account: account)
+        default:
+            return []
+        }
+    }
+    static func searchHome(_ source: String)
+        async -> (String, [Song], [Song]) {
+        let account = AccountStore.account(for: source)
+        switch source {
+        case "kugou":
+            return await KugouDirect.searchHome(account: account)
+        case "qishui":
+            return await QishuiDirect.searchHome(account: account)
+        case "bodian":
+            return await BodianDirect.searchHome(account: account)
+        default:
+            return ("", [], [])
+        }
+    }
+    static func playURL(_ song: Song) async -> URL? {
+        let account = AccountStore.account(for: song.source)
+        switch song.source {
+        case "kugou":
+            return await KugouDirect.playURL(song: song, account: account)
+        case "qishui":
+            return await QishuiDirect.playURL(song: song, account: account)
+        case "bodian":
+            return await BodianDirect.playURL(song: song, account: account)
+        default:
+            return nil
+        }
+    }
+    static func lyrics(_ song: Song) async -> [LyricLine] {
+        switch song.source {
+        case "kugou": return await KugouDirect.lyrics(song: song)
+        case "qishui": return await QishuiDirect.lyrics(song: song)
+        case "bodian": return await BodianDirect.lyrics(song: song)
+        default: return []
+        }
+    }
+    static func playlists(account: MusicAccount) async -> [PlaylistInfo] {
+        switch account.platform {
+        case "netease": return await NeteaseDirect.playlists(account: account)
+        case "qq": return await QQDirect.playlists(account: account)
+        case "kugou": return await KugouDirect.playlists(account: account)
+        case "qishui": return await QishuiDirect.playlists(account: account)
+        case "bodian": return await BodianDirect.playlists(account: account)
+        default: return []
+        }
+    }
+    static func playlistSongs(account: MusicAccount,
+                              playlist: PlaylistInfo) async -> [Song] {
+        switch account.platform {
+        case "netease":
+            return await NeteaseDirect.playlistSongs(
+                account: account, playlist: playlist)
+        case "qq":
+            return await QQDirect.playlistSongs(
+                account: account, playlist: playlist)
+        case "kugou":
+            return await KugouDirect.playlistSongs(
+                account: account, playlist: playlist)
+        case "qishui":
+            return await QishuiDirect.playlistSongs(
+                account: account, playlist: playlist)
+        case "bodian":
+            return await BodianDirect.playlistSongs(
+                account: account, playlist: playlist)
+        default:
+            return []
+        }
+    }
+    /// 收藏/取消收藏同步到歌曲所在平台（账号优先当前激活账号）
+    static func setLiked(song: Song, liked: Bool) async -> Bool {
+        guard let account = AccountStore.account(for: song.source)
+        else { return false }
+        switch song.source {
+        case "netease":
+            return await NeteaseDirect.setLiked(
+                account: account, song: song, liked: liked)
+        case "qq":
+            return await QQDirect.setLiked(
+                account: account, song: song, liked: liked)
+        case "kugou":
+            return await KugouDirect.setLiked(
+                account: account, song: song, liked: liked)
+        case "qishui":
+            return await QishuiDirect.setLiked(
+                account: account, song: song, liked: liked)
+        case "bodian":
+            return await BodianDirect.setLiked(
+                account: account, song: song, liked: liked)
+        default:
+            return false
+        }
+    }
+    /// 粘贴 Cookie 登录校验（校验通过才算登录成功）
+    static func validate(platform: String,
+                         cookies: [String: String]) async -> MusicAccount? {
+        switch platform {
+        case "netease": return await NeteaseDirect.account(cookies: cookies)
+        case "qq": return await QQDirect.account(cookies: cookies)
+        case "kugou": return await KugouDirect.account(cookies: cookies)
+        case "qishui": return await QishuiDirect.account(cookies: cookies)
+        case "bodian": return await BodianDirect.account(cookies: cookies)
+        default: return nil
+        }
+    }
+    /// 各平台支持的登录方式
+    static func loginMethods(_ platform: String) -> [String] {
+        switch platform {
+        case "netease": return ["扫码登录", "短信登录", "网页登录", "Cookie 登录"]
+        case "qq": return ["QQ 扫码", "微信扫码", "网页登录", "Cookie 登录"]
+        case "kugou": return ["扫码登录", "短信登录", "Cookie 登录"]
+        case "qishui": return ["扫码登录", "短信登录", "网页登录", "Cookie 登录"]
+        case "bodian": return ["扫码登录", "Cookie 登录"]
+        default: return []
+        }
+    }
+    static func qrStart(platform: String, method: String)
+        async -> (key: String, url: String)? {
+        switch (platform, method) {
+        case ("netease", _):
+            guard let key = await NeteaseDirect.qrKey() else { return nil }
+            return (key, "https://music.163.com/login?codekey=\(key)")
+        case ("qq", "微信扫码"): return await QQLogin.wechatStart()
+        case ("qq", _): return await QQLogin.qqStart()
+        case ("kugou", _): return await KugouDirect.qrStart()
+        case ("qishui", _): return await QishuiDirect.qrStart()
+        case ("bodian", _): return await BodianDirect.qrStart()
+        default: return nil
+        }
+    }
+    /// code: 0 等待 / 1 已扫 / 2 过期 / 3 成功 / 4 要安全验证
+    static func qrPoll(platform: String, method: String, key: String)
+        async -> (Int, MusicAccount?) {
+        switch (platform, method) {
+        case ("netease", _):
+            let r = await NeteaseDirect.qrPoll(key: key)
+            switch r.code {
+            case 800: return (2, nil)
+            case 802: return (1, nil)
+            case 803:
+                if let acc = await NeteaseDirect.account(cookies: r.cookies) {
+                    return (3, acc)
+                }
+                return (2, nil)
+            default: return (0, nil)
+            }
+        case ("qq", "微信扫码"): return await QQLogin.wechatPoll(key: key)
+        case ("qq", _): return await QQLogin.qqPoll(key: key)
+        case ("kugou", _): return await KugouDirect.qrPoll(key: key)
+        case ("qishui", _): return await QishuiDirect.qrPoll(key: key)
+        case ("bodian", _): return await BodianDirect.qrPoll(key: key)
+        default: return (2, nil)
+        }
+    }
+    static func smsSend(platform: String, phone: String) async -> Bool {
+        switch platform {
+        case "netease": return await NeteaseDirect.smsSend(phone: phone)
+        case "kugou": return await KugouDirect.smsSend(phone: phone)
+        case "qishui": return await QishuiDirect.smsSend(phone: phone)
+        default: return false
+        }
+    }
+    static func smsLogin(platform: String, phone: String,
+                         code: String) async -> MusicAccount? {
+        switch platform {
+        case "netease":
+            return await NeteaseDirect.smsLogin(phone: phone, code: code)
+        case "kugou":
+            return await KugouDirect.smsLogin(phone: phone, code: code)
+        case "qishui":
+            return await QishuiDirect.smsLogin(phone: phone, code: code)
+        default:
+            return nil
+        }
+    }
+}
+
+// MARK: QQ / 微信扫码登录
+
+enum QQLogin {
+    private struct Jar {
+        var cookies: [String: [String: String]] = [:]
+    }
+    private static var qqJar = Jar()
+    private static var wxJar = Jar()
+    private static let desktopUA =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+
+    private static func collect(into jar: inout Jar, key: String,
+                                resp: HTTPURLResponse) {
+        guard let header = resp.allHeaderFields as? [String: String]
+        else { return }
+        let parsed = HTTPCookie.cookies(
+            withResponseHeaderFields: header, for: resp.url ?? URL(string: "https://qq.com")!)
+        var map = jar.cookies[key] ?? [:]
+        for cookie in parsed {
+            let domain = cookie.domain
+                .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            if domain == "qq.com" || domain.hasSuffix(".qq.com")
+                || domain == "weixin.qq.com" {
+                map[cookie.name] = cookie.value
+            }
+        }
+        jar.cookies[key] = map
+    }
+    private static func raw(_ url: String, jar: Jar, key: String,
+                            referer: String)
+        async -> (Data, HTTPURLResponse)? {
+        guard let address = URL(string: url) else { return nil }
+        var req = URLRequest(url: address)
+        req.setValue(desktopUA, forHTTPHeaderField: "User-Agent")
+        req.setValue(referer, forHTTPHeaderField: "Referer")
+        let cookie = CookieBox.header(jar.cookies[key] ?? [:])
+        if !cookie.isEmpty {
+            req.setValue(cookie, forHTTPHeaderField: "Cookie")
+        }
+        req.timeoutInterval = 20
+        // 不自动跟随重定向，手动收 cookie
+        let session = URLSession(
+            configuration: .ephemeral, delegate: NoRedirectDelegate.shared,
+            delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse else { return nil }
+        return (data, http)
+    }
+    final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+        static let shared = NoRedirectDelegate()
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+    private static func hash33(_ text: String) -> Int {
+        var hash = 0
+        for scalar in text.unicodeScalars {
+            hash = (hash << 5) &+ hash &+ Int(scalar.value)
+            hash &= 0x7fff_ffff
+        }
+        return hash
+    }
+    // QQ 扫码
+    static func qqStart() async -> (key: String, url: String)? {
+        let key = UUID().uuidString
+        qqJar.cookies[key] = [:]
+        let url = "https://ssl.ptlogin2.qq.com/ptqrshow?appid=716027609&e=2&l=M&s=3&d=72&v=4&t=0.1&daid=383&pt_3rd_aid=100497308"
+        guard let (_, resp) = await raw(
+            url, jar: qqJar, key: key,
+            referer: "https://xui.ptlogin2.qq.com/") else { return nil }
+        collect(into: &qqJar, key: key, resp: resp)
+        guard let qrsig = qqJar.cookies[key]?["qrsig"], !qrsig.isEmpty
+        else { return nil }
+        // 二维码内容就是 ptqrshow 的图片；给扫码页拼一个可扫地址：
+        // QQ 扫 ptlogin 二维码图片内容无法从链接还原，这里把图片地址
+        // 作为扫码链接展示（登录页用图片二维码渲染这个地址）。
+        return (key, url)
+    }
+    static func qqPoll(key: String) async -> (Int, MusicAccount?) {
+        guard let qrsig = qqJar.cookies[key]?["qrsig"] else { return (2, nil) }
+        let token = hash33(qrsig)
+        let url = "https://ssl.ptlogin2.qq.com/ptqrlogin?u1=https%3A%2F%2Fgraph.qq.com%2Foauth2.0%2Flogin_jump&ptqrtoken=\(token)&ptredirect=0&h=1&t=1&g=1&from_ui=1&ptlang=2052&action=0-0-0&js_ver=20102616&js_type=1&login_sig=&pt_uistyle=40&aid=716027609&daid=383&pt_3rd_aid=100497308"
+        guard let (data, resp) = await raw(
+            url, jar: qqJar, key: key,
+            referer: "https://xui.ptlogin2.qq.com/") else { return (0, nil) }
+        collect(into: &qqJar, key: key, resp: resp)
+        let text = String(decoding: data, as: UTF8.self)
+        // ptuiCB('66','0','','0','二维码未失效。','')
+        guard let range = text.range(
+            of: #"ptuiCB\('(\d+)'"#, options: .regularExpression) else {
+            return (0, nil)
+        }
+        let codeText = String(text[range])
+            .filter { $0.isNumber }
+        switch codeText {
+        case "66": return (0, nil)
+        case "67": return (1, nil)
+        case "65", "68":
+            qqJar.cookies[key] = nil
+            return (2, nil)
+        case "0":
+            // 成功：跟随跳转收 cookie，再走 graph 授权换 QQ 音乐凭证
+            var next = text.components(separatedBy: "'")
+                .first { $0.hasPrefix("http") } ?? ""
+            for _ in 0..<6 where !next.isEmpty {
+                guard let (_, jump) = await raw(
+                    next, jar: qqJar, key: key,
+                    referer: "https://xui.ptlogin2.qq.com/") else { break }
+                collect(into: &qqJar, key: key, resp: jump)
+                next = jump.value(forHTTPHeaderField: "Location") ?? ""
+            }
+            if let account = await exchange(key: key) {
+                qqJar.cookies[key] = nil
+                return (3, account)
+            }
+            return (2, nil)
+        default:
+            return (0, nil)
+        }
+    }
+    private static func exchange(key: String) async -> MusicAccount? {
+        let jar = qqJar.cookies[key] ?? [:]
+        let gTk = QQDirect.gTk(jar)
+        let authURL = "https://graph.qq.com/oauth2.0/authorize?response_type=code&client_id=100497308&redirect_uri=https%3A%2F%2Fy.qq.com%2Fportal%2Fwx_redirect.html%3Flogin_type%3D2%26surl%3Dhttps%3A%2F%2Fy.qq.com%2F&state=state&display=pc&g_tk=\(gTk)&auth_time=\(Int(Date().timeIntervalSince1970 * 1000))&ui=9B5F2A"
+        guard let (_, resp) = await raw(
+            authURL, jar: qqJar, key: key,
+            referer: "https://graph.qq.com/") else { return nil }
+        collect(into: &qqJar, key: key, resp: resp)
+        let location = resp.value(forHTTPHeaderField: "Location") ?? ""
+        guard let comps = URLComponents(string: location),
+              let code = comps.queryItems?
+                  .first(where: { $0.name == "code" })?.value,
+              !code.isEmpty else { return nil }
+        // 用 code 换 QQ 音乐凭证
+        guard let (datas, _) = await QQDirect.musicu(
+            [("QQConnectLogin.LoginServer", "QQLogin", ["code": code])],
+            kind: "web", cookies: qqJar.cookies[key] ?? [:]),
+              let data = datas.first, !data.isEmpty else { return nil }
+        var merged = qqJar.cookies[key] ?? [:]
+        for field in ["musickey", "qm_keyst", "qqmusic_key", "encryptUin",
+                      "euin", "openid", "unionid", "refresh_token",
+                      "musickeyCreateTime", "keyExpiresIn"] {
+            let value = PJSON.str(data[field])
+            if !value.isEmpty { merged[field] = value }
+        }
+        if let uin = PJSON.str(data["loginUin"] ?? data["uin"]) as String?,
+           !uin.isEmpty, merged["uin"] == nil {
+            merged["uin"] = uin
+        }
+        return await QQDirect.account(cookies: merged)
+    }
+    // 微信扫码
+    static func wechatStart() async -> (key: String, url: String)? {
+        let key = UUID().uuidString
+        wxJar.cookies[key] = [:]
+        let url = "https://open.weixin.qq.com/connect/qrconnect?appid=wx48db31d50e334801&redirect_uri=https%3A%2F%2Fy.qq.com%2Fportal%2Fwx_redirect.html%3Flogin_type%3D1%26surl%3Dhttps%3A%2F%2Fy.qq.com%2F&response_type=code&scope=snsapi_login&state=STATE"
+        guard let (data, resp) = await raw(
+            url, jar: wxJar, key: key,
+            referer: "https://y.qq.com/") else { return nil }
+        collect(into: &wxJar, key: key, resp: resp)
+        let html = String(decoding: data, as: UTF8.self)
+        guard let range = html.range(
+            of: #"uuid=([A-Za-z0-9_-]+)"#, options: .regularExpression)
+        else { return nil }
+        let uuid = String(html[range]).replacingOccurrences(of: "uuid=",
+                                                            with: "")
+        wxJar.cookies[key]?["mof_uuid"] = uuid
+        return (key, "https://open.weixin.qq.com/connect/confirm?uuid=\(uuid)")
+    }
+    static func wechatPoll(key: String) async -> (Int, MusicAccount?) {
+        guard let uuid = wxJar.cookies[key]?["mof_uuid"] else { return (2, nil) }
+        let url = "https://lp.open.weixin.qq.com/connect/l/qrconnect?uuid=\(uuid)&f=url&_=\(Int(Date().timeIntervalSince1970 * 1000))"
+        guard let (data, resp) = await raw(
+            url, jar: wxJar, key: key,
+            referer: "https://open.weixin.qq.com/") else { return (0, nil) }
+        collect(into: &wxJar, key: key, resp: resp)
+        let text = String(decoding: data, as: UTF8.self)
+        // window.wx_errcode=408;window.wx_code='';
+        var errcode = ""
+        var code = ""
+        if let r = text.range(of: #"wx_errcode=(\d+)"#,
+                              options: .regularExpression) {
+            errcode = String(text[r]).filter { $0.isNumber }
+        }
+        if let r = text.range(of: #"wx_code='([^']*)'"#,
+                              options: .regularExpression) {
+            code = String(text[r])
+                .replacingOccurrences(of: "wx_code='", with: "")
+                .replacingOccurrences(of: "'", with: "")
+        }
+        switch errcode {
+        case "408": return (0, nil)
+        case "404": return (1, nil)
+        case "402", "403":
+            wxJar.cookies[key] = nil
+            return (2, nil)
+        case "405":
+            guard !code.isEmpty,
+                  let (datas, _) = await QQDirect.musicu(
+                      [("music.login.LoginServer", "Login",
+                        ["code": code, "strAppid": "wx48db31d50e334801"])],
+                      kind: "web", cookies: [:]),
+                  let payload = datas.first, !payload.isEmpty
+            else { return (2, nil) }
+            var merged: [String: String] = [:]
+            for field in ["musickey", "qm_keyst", "qqmusic_key",
+                          "encryptUin", "euin", "openid", "unionid",
+                          "wxuin", "wxopenid", "refresh_token",
+                          "musickeyCreateTime", "keyExpiresIn"] {
+                let value = PJSON.str(payload[field])
+                if !value.isEmpty { merged[field] = value }
+            }
+            let uin = PJSON.str(payload["loginUin"] ?? payload["uin"])
+            if !uin.isEmpty { merged["uin"] = uin }
+            wxJar.cookies[key] = nil
+            if let account = await QQDirect.account(cookies: merged) {
+                return (3, account)
+            }
+            return (2, nil)
+        default:
+            return (0, nil)
+        }
+    }
+}
+
+extension QQDirect {
+    static func lyrics(_ song: Song,
+                       account: MusicAccount?) async -> [LyricLine] {
+        await lyrics(song: song)
+    }
+}
+extension NeteaseDirect {
+    static func lyrics(id: String,
+                       account: MusicAccount?) async -> [LyricLine] {
+        let stub = Song(key: "netease:\(id)", title: "", artist: "",
+                        durationMs: 0, cover: "", source: "netease",
+                        remoteId: id)
+        return await lyrics(song: stub, account: account)
     }
 }
 
@@ -2648,6 +6726,42 @@ final class PlaybackClock: ObservableObject {
     @Published var duration: Double = 0
 }
 
+
+/// 锁屏 3:4 封面资产盒：先把动态封面对象挂给系统，
+/// 预览图/视频备好再喂给系统请求，不等下载导出完才挂，
+/// 免得锁屏先摆方形静态封面、点不开全屏。
+final class LockArtworkBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var preview: UIImage?
+    private var file: URL?
+    private var previewDone = false
+    private var fileDone = false
+    private var previewWaiters: [(UIImage?) -> Void] = []
+    private var fileWaiters: [(URL?) -> Void] = []
+
+    func requestPreview(_ completion: @escaping (UIImage?) -> Void) {
+        lock.lock()
+        if previewDone { let v = preview; lock.unlock(); completion(v); return }
+        previewWaiters.append(completion); lock.unlock()
+    }
+    func requestFile(_ completion: @escaping (URL?) -> Void) {
+        lock.lock()
+        if fileDone { let v = file; lock.unlock(); completion(v); return }
+        fileWaiters.append(completion); lock.unlock()
+    }
+    func setPreview(_ image: UIImage?) {
+        lock.lock(); preview = image; previewDone = true
+        let waiters = previewWaiters; previewWaiters = []; lock.unlock()
+        waiters.forEach { $0(image) }
+    }
+    func setFile(_ url: URL?) {
+        lock.lock(); file = url; fileDone = true
+        let waiters = fileWaiters; fileWaiters = []; lock.unlock()
+        waiters.forEach { $0(url) }
+    }
+    func fail() { setPreview(nil); setFile(nil) }
+}
+
 @MainActor
 final class Player: ObservableObject {
     let clock = PlaybackClock()
@@ -2707,12 +6821,13 @@ final class Player: ObservableObject {
     /// 摘耳机时是不是正在播：是才记下，戴上才恢复；
     /// 本来就暂停的不许戴上自己响。
     private var pausedByHeadphoneRemoval = false
-    /// 锁屏沉浸动态封面：备好的系统动态封面（方形/3:4），
-    /// lockArtworkID 对上当前歌和动态封面地址才挂到锁屏信息上，
-    /// 切歌/换源先清掉，不把上一首的动态封面挂到下一首。
+    /// 锁屏全屏封面：只挂 3:4 竖版（方形那版会让系统停在
+    /// 方封面卡片，进不了全屏）。有动态封面用动态的裁 3:4，
+    /// 没有就用封面图生成 3:4，对象先挂、资产后喂。
     private var lockArtworkTask: Task<Void, Never>?
     private var lockArtworkID: String = ""
     private var lockArtworkInfo: [String: Any] = [:]
+    private var lockArtworkBox: LockArtworkBox?
 
     init() {
         setupRemoteCommands()
@@ -3071,7 +7186,7 @@ final class Player: ObservableObject {
             let key = "cover:" + CoverMemory.normalize(song.cover)
             guard DiskCache.cover.data(for: key) == nil,
                   let url = API.webURL(CoverMemory.largeURL(song.cover,
-                                                             pixels: 900))
+                                                             pixels: 1024))
             else { return }
             var req = URLRequest(url: url)
             req.setValue(API.ua, forHTTPHeaderField: "User-Agent")
@@ -3333,10 +7448,10 @@ final class Player: ObservableObject {
             MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
         ]
-        // 锁屏沉浸动态封面备好了就一起挂上；这函数会被封面
-        // 匹配等事反复调，不带上动态封面会被这次重写冲掉。
-        if dynamicCoverKey == song.key,
-           lockArtworkID == song.key + "|" + dynamicCoverURL {
+        // 锁屏 3:4 全屏封面先挂上；这函数会被封面匹配等事
+        // 反复调，不带上会被这次重写冲掉。
+        ensureLockArtwork(song: song)
+        if lockArtworkID.hasPrefix(song.key + "|") {
             for (k, v) in lockArtworkInfo { info[k] = v }
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
@@ -3346,7 +7461,7 @@ final class Player: ObservableObject {
         QuickAction.refresh(isPlaying: isPlaying, hasCurrent: true)
         if !song.cover.isEmpty,
            let url = API.webURL(CoverMemory.largeURL(song.cover,
-                                                     pixels: 900)) {
+                                                     pixels: 1024)) {
             let key = song.key
             let coverKey = "cover:" + CoverMemory.normalize(song.cover)
             Task.detached {
@@ -3361,7 +7476,7 @@ final class Player: ObservableObject {
                     data = jpg
                 }
                 if let data,
-                   let img = downsampledImage(data: data, maxPixel: 900) {
+                   let img = downsampledImage(data: data, maxPixel: 1024) {
                     let art = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
                     await MainActor.run { [weak self] in
                         guard self?.current?.key == key else { return }
@@ -3374,22 +7489,98 @@ final class Player: ObservableObject {
         }
     }
 
-    // MARK: 锁屏沉浸动态封面
+    // MARK: 锁屏全屏封面（只挂 3:4）
 
-    /// 动态封面地址到手：播放页照旧用，锁屏另备一份系统
-    /// 动态封面（MPMediaItemAnimatedArtwork，iOS 26 起）。
-    /// 系统只认本机文件、不认远程地址，所以后台把视频下到
-    /// 本机，方形（1:1）和竖版（3:4）两版都备：原视频比例
-    /// 对上的直接用，另一版居中裁出来。备好挂到锁屏信息上，
-    /// 锁屏点封面就能沉浸全屏动；没动态封面/老系统照旧静态。
+    /// 参照 Antunes 的锁屏做法自己写：第一次发布曲目信息时
+    /// 就把 3:4 动态封面对象挂上，预览/视频用请求回调后喂；
+    /// 只给 3:4 不给 1:1，系统才进全屏，不停在方封面。
+    /// 有真动态封面优先裁成 3:4，没有就拿封面图生成 3:4
+    /// （虚化底 + 完整封面居中、上下渐隐），每首都能全屏。
+    private func registerLockArtwork(song: Song, id: String,
+                                     box: LockArtworkBox) {
+        lockArtworkID = id
+        lockArtworkBox = box
+        lockArtworkInfo = [:]
+        guard #available(iOS 26.0, *),
+              MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
+                .contains(MPNowPlayingInfoProperty3x4AnimatedArtwork)
+        else { return }
+        lockArtworkInfo[MPNowPlayingInfoProperty3x4AnimatedArtwork] =
+            MPMediaItemAnimatedArtwork(
+                artworkID: id,
+                previewImageRequestHandler: { _, completion in
+                    box.requestPreview(completion)
+                },
+                videoAssetFileURLRequestHandler: { _, completion in
+                    box.requestFile(completion)
+                })
+    }
+
+    private func publishLockArtwork() {
+        guard var now = MPNowPlayingInfoCenter.default()
+            .nowPlayingInfo else { return }
+        if #available(iOS 26.0, *) {
+            now.removeValue(
+                forKey: MPNowPlayingInfoProperty1x1AnimatedArtwork)
+        }
+        for (k, v) in lockArtworkInfo { now[k] = v }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = now
+    }
+
+    private func ensureLockArtwork(song: Song) {
+        if lockArtworkID.hasPrefix(song.key + "|dynamic|") { return }
+        let id = song.key + "|cover|" + song.cover
+        if lockArtworkID == id { return }
+        prepareGeneratedLockArtwork(song: song, id: id, publish: false)
+    }
+
     private func applyDynamicCover(song: Song, url: String) {
         dynamicCoverURL = url
-        prepareLockArtwork(song: song, urlString: url)
+        guard !url.isEmpty, let remote = API.webURL(url) else {
+            ensureLockArtwork(song: song)
+            publishLockArtwork()
+            return
+        }
+        let id = song.key + "|dynamic|" + url
+        if lockArtworkID == id { return }
+        lockArtworkTask?.cancel()
+        let box = LockArtworkBox()
+        registerLockArtwork(song: song, id: id, box: box)
+        publishLockArtwork()
+        lockArtworkTask = Task(priority: .utility) { [weak self] in
+            let made = await Self.makeLockArtwork(song: song,
+                                                  remote: remote)
+            guard !Task.isCancelled, let self,
+                  self.current?.key == song.key,
+                  self.lockArtworkID == id else { return }
+            if let made {
+                box.setPreview(made.preview)
+                box.setFile(made.file)
+            } else {
+                // 动态的备不出来，退回封面图生成的 3:4，
+                // 不让锁屏掉回方封面
+                await Self.fillGeneratedLockArtwork(song: song, box: box)
+            }
+        }
+    }
+
+    private func prepareGeneratedLockArtwork(song: Song, id: String,
+                                             publish: Bool) {
+        lockArtworkTask?.cancel()
+        let box = LockArtworkBox()
+        registerLockArtwork(song: song, id: id, box: box)
+        if publish { publishLockArtwork() }
+        lockArtworkTask = Task(priority: .utility) { [weak self] in
+            await Self.fillGeneratedLockArtwork(song: song, box: box)
+            guard let self, self.lockArtworkID == id else { return }
+        }
     }
 
     private func clearLockArtwork() {
         lockArtworkTask?.cancel()
         lockArtworkTask = nil
+        lockArtworkBox?.fail()
+        lockArtworkBox = nil
         lockArtworkID = ""
         lockArtworkInfo = [:]
         if #available(iOS 26.0, *),
@@ -3402,64 +7593,239 @@ final class Player: ObservableObject {
         }
     }
 
-    private func prepareLockArtwork(song: Song, urlString: String) {
-        let id = song.key + "|" + urlString
-        if lockArtworkID == id, !lockArtworkInfo.isEmpty { return }
-        lockArtworkTask?.cancel()
-        lockArtworkID = id
-        lockArtworkInfo = [:]
-        guard !urlString.isEmpty,
-              let remote = API.webURL(urlString) else { return }
-        guard #available(iOS 26.0, *) else { return }
-        let supported = MPNowPlayingInfoCenter
-            .supportedAnimatedArtworkKeys
-        guard !supported.isEmpty else { return }
-        lockArtworkTask = Task(priority: .utility) { [weak self] in
-            let info = await Self.makeLockArtwork(
-                song: song, remote: remote, supported: supported)
-            guard !Task.isCancelled, !info.isEmpty,
-                  let self, self.current?.key == song.key,
-                  self.lockArtworkID == id,
-                  self.dynamicCoverURL == urlString else { return }
-            self.lockArtworkInfo = info
-            guard var now = MPNowPlayingInfoCenter.default()
-                .nowPlayingInfo else { return }
-            for (k, v) in info { now[k] = v }
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = now
+    /// 封面图生成 3:4：预览图先喂系统，视频随后生成再喂。
+    private nonisolated static func fillGeneratedLockArtwork(
+        song: Song, box: LockArtworkBox
+    ) async {
+        guard let image = await lockCoverImage(song: song) else {
+            box.fail(); return
         }
+        let preview = lockComposition(image: image,
+                                      size: CGSize(width: 768,
+                                                   height: 1024))
+        box.setPreview(preview)
+        let file = await generatedLockVideo(song: song, image: image)
+        box.setFile(file)
     }
 
-    @available(iOS 26.0, *)
-    private nonisolated static func makeLockArtwork(
-        song: Song, remote: URL, supported: [String]
-    ) async -> [String: Any] {
-        let fm = FileManager.default
-        guard let caches = fm.urls(for: .cachesDirectory,
-                                   in: .userDomainMask).first
-        else { return [:] }
+    private nonisolated static func lockCoverImage(
+        song: Song
+    ) async -> UIImage? {
+        let coverKey = "cover:" + CoverMemory.normalize(song.cover)
+        if let data = DiskCache.cover.data(for: coverKey),
+           let img = downsampledImage(data: data, maxPixel: 1024) {
+            return img
+        }
+        guard !song.cover.isEmpty,
+              let url = API.webURL(CoverMemory.largeURL(song.cover,
+                                                        pixels: 1024)),
+              let (data, resp) = try? await URLSession.shared.data(
+                from: url),
+              (resp as? HTTPURLResponse)?.statusCode == 200
+        else { return nil }
+        return downsampledImage(data: data, maxPixel: 1024)
+    }
+
+    /// 3:4 画面：同图虚化铺满打底压暗，完整封面居中，
+    /// 上下边缘渐隐进虚化底，不留方框硬边。
+    private nonisolated static func lockComposition(
+        image: UIImage, size: CGSize
+    ) -> UIImage? {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: size, format: format)
+            .image { ctx in
+                let rect = CGRect(origin: .zero, size: size)
+                UIColor.black.setFill(); ctx.fill(rect)
+                // 虚化底：放大铺满后高斯虚化
+                if let cg = image.cgImage {
+                    let ci = CIImage(cgImage: cg)
+                    let scale = max(size.width / ci.extent.width,
+                                    size.height / ci.extent.height)
+                    let scaled = ci.transformed(by: CGAffineTransform(
+                        scaleX: scale, y: scale))
+                    let dx = (size.width - scaled.extent.width) / 2
+                        - scaled.extent.origin.x
+                    let dy = (size.height - scaled.extent.height) / 2
+                        - scaled.extent.origin.y
+                    let placed = scaled.transformed(
+                        by: CGAffineTransform(translationX: dx, y: dy))
+                    let blurred = placed.clampedToExtent()
+                        .applyingFilter("CIGaussianBlur",
+                                        parameters: [kCIInputRadiusKey: 42.0])
+                        .cropped(to: rect)
+                    if let out = CIContext().createCGImage(
+                        blurred, from: rect) {
+                        UIImage(cgImage: out).draw(in: rect)
+                    }
+                }
+                UIColor.black.withAlphaComponent(0.22).setFill()
+                ctx.fill(rect)
+                // 前景封面整宽居中，上下渐隐
+                let fgW = size.width
+                let fgH = fgW * image.size.height
+                    / max(image.size.width, 1)
+                let fgRect = CGRect(x: 0, y: (size.height - fgH) / 2,
+                                    width: fgW, height: fgH)
+                let cg = ctx.cgContext
+                cg.saveGState()
+                let fade = min(150, fgH * 0.16)
+                let colors = [UIColor.clear.cgColor,
+                              UIColor.black.cgColor,
+                              UIColor.black.cgColor,
+                              UIColor.clear.cgColor] as CFArray
+                let stops: [CGFloat] = [
+                    0, fade / max(fgH, 1),
+                    1 - fade / max(fgH, 1), 1]
+                if let grad = CGGradient(
+                    colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                    colors: colors, locations: stops) {
+                    // 用渐变作遮罩：先画封面到透明层再 destinationIn
+                    cg.beginTransparencyLayer(auxiliaryInfo: nil)
+                    image.draw(in: fgRect)
+                    cg.setBlendMode(.destinationIn)
+                    cg.drawLinearGradient(
+                        grad,
+                        start: CGPoint(x: 0, y: fgRect.minY),
+                        end: CGPoint(x: 0, y: fgRect.maxY),
+                        options: [])
+                    cg.endTransparencyLayer()
+                } else {
+                    image.draw(in: fgRect)
+                }
+                cg.restoreGState()
+            }
+    }
+
+    private nonisolated static func lockArtworkDir() -> URL? {
+        guard let caches = FileManager.default.urls(
+            for: .cachesDirectory, in: .userDomainMask).first
+        else { return nil }
         let dir = caches.appendingPathComponent(
             "LockAnimatedArtwork", isDirectory: true)
-        try? fm.createDirectory(at: dir,
-                                withIntermediateDirectories: true)
-        let digest = SHA256.hash(
-            data: Data((song.key + "|" + remote.absoluteString).utf8))
-        let hash = digest.map { String(format: "%02x", $0) }
-            .joined().prefix(24)
+        try? FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private nonisolated static func lockHash(_ text: String) -> String {
+        SHA256.hash(data: Data(text.utf8))
+            .map { String(format: "%02x", $0) }.joined().prefix(24)
+            .description
+    }
+
+    /// 生成 3:4 静止视频（2 秒 30 帧，循环无接缝），缓存复用。
+    private nonisolated static func generatedLockVideo(
+        song: Song, image: UIImage
+    ) async -> URL? {
+        guard let dir = lockArtworkDir() else { return nil }
+        let hash = lockHash(song.key + "|cover|" + song.cover)
+        let file = dir.appendingPathComponent("\(hash)-cover.mp4")
+        let size = ((try? FileManager.default.attributesOfItem(
+            atPath: file.path)[.size] as? NSNumber)?.int64Value ?? 0)
+        if size > 10_000 { return file }
+        guard let frame = lockComposition(
+            image: image, size: CGSize(width: 900, height: 1200)),
+              let cg = frame.cgImage else { return nil }
+        let tmp = file.appendingPathExtension("tmp.mp4")
+        try? FileManager.default.removeItem(at: tmp)
+        guard let writer = try? AVAssetWriter(outputURL: tmp,
+                                              fileType: .mp4)
+        else { return nil }
+        let settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: 900,
+            AVVideoHeightKey: 1200,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: 2_500_000,
+                AVVideoMaxKeyFrameIntervalKey: 30,
+                AVVideoExpectedSourceFrameRateKey: 30,
+            ],
+        ]
+        let input = AVAssetWriterInput(mediaType: .video,
+                                       outputSettings: settings)
+        input.expectsMediaDataInRealTime = false
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String:
+                    kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: 900,
+                kCVPixelBufferHeightKey as String: 1200,
+            ])
+        guard writer.canAdd(input) else { return nil }
+        writer.add(input)
+        guard writer.startWriting() else { return nil }
+        writer.startSession(atSourceTime: .zero)
+        var buffer: CVPixelBuffer?
+        let attrs: [String: Any] = [
+            kCVPixelBufferCGImageCompatibilityKey as String: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+        ]
+        guard CVPixelBufferCreate(kCFAllocatorDefault, 900, 1200,
+                                  kCVPixelFormatType_32BGRA,
+                                  attrs as CFDictionary, &buffer)
+                == kCVReturnSuccess, let buffer else {
+            writer.cancelWriting(); return nil
+        }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        if let base = CVPixelBufferGetBaseAddress(buffer),
+           let ctx = CGContext(
+            data: base, width: 900, height: 1200,
+            bitsPerComponent: 8,
+            bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
+                | CGBitmapInfo.byteOrder32Little.rawValue) {
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 900,
+                                    height: 1200))
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        for frameIndex in 0..<60 {
+            while !input.isReadyForMoreMediaData {
+                try? await Task.sleep(nanoseconds: 5_000_000)
+                if Task.isCancelled { writer.cancelWriting(); return nil }
+            }
+            adaptor.append(buffer, withPresentationTime:
+                CMTime(value: Int64(frameIndex), timescale: 30))
+        }
+        input.markAsFinished()
+        await withCheckedContinuation { cont in
+            writer.finishWriting { cont.resume() }
+        }
+        let got = ((try? FileManager.default.attributesOfItem(
+            atPath: tmp.path)[.size] as? NSNumber)?.int64Value ?? 0)
+        guard writer.status == .completed, got > 10_000 else {
+            try? FileManager.default.removeItem(at: tmp); return nil
+        }
+        try? FileManager.default.removeItem(at: file)
+        guard (try? FileManager.default.moveItem(at: tmp, to: file))
+                != nil else { return nil }
+        pruneLockArtwork(dir: dir, keepPrefix: hash)
+        return file
+    }
+
+    /// 真动态封面只备 3:4 一版：比例对上直接用原文件，
+    /// 方形/横版居中裁 3:4。方形版不再挂，免得系统停方卡。
+    private nonisolated static func makeLockArtwork(
+        song: Song, remote: URL
+    ) async -> (preview: UIImage?, file: URL)? {
+        guard let dir = lockArtworkDir() else { return nil }
+        let hash = lockHash(song.key + "|" + remote.absoluteString)
         let isHLS = remote.pathExtension.lowercased() == "m3u8"
         let ext = ["mp4", "mov", "m4v"].contains(
             remote.pathExtension.lowercased())
             ? remote.pathExtension.lowercased() : "mp4"
         let sourceFile = dir.appendingPathComponent(
             "\(hash)-source.\(ext)")
-        // HLS 不能直接下成一个文件，留远程地址走导出裁切；
-        // mp4 先下到本机，比例对上的那版直接用原文件。
         let assetURL: URL
         if isHLS {
             assetURL = remote
         } else {
             guard await downloadLockVideo(remote: remote,
                                           to: sourceFile)
-            else { return [:] }
+            else { return nil }
             assetURL = sourceFile
         }
         let asset = AVURLAsset(url: assetURL)
@@ -3469,7 +7835,7 @@ final class Player: ObservableObject {
               natural.width > 0, natural.height > 0,
               let preferred = try? await track.load(
                 .preferredTransform)
-        else { return [:] }
+        else { return nil }
         let fps = (try? await track.load(.nominalFrameRate)) ?? 0
         let duration = (try? await asset.load(.duration)) ?? .zero
         let hasAudio = !((try? await asset.loadTracks(
@@ -3477,44 +7843,25 @@ final class Player: ObservableObject {
         let shown = CGRect(origin: .zero, size: natural)
             .applying(preferred)
         let aspect = abs(shown.width) / max(abs(shown.height), 1)
-        let variants: [(key: String, name: String, size: CGSize)] = [
-            (MPNowPlayingInfoProperty1x1AnimatedArtwork,
-             "square", CGSize(width: 720, height: 720)),
-            (MPNowPlayingInfoProperty3x4AnimatedArtwork,
-             "tall", CGSize(width: 720, height: 960)),
-        ]
-        var info: [String: Any] = [:]
-        for variant in variants where supported.contains(variant.key) {
-            if Task.isCancelled { return [:] }
-            let targetAspect = variant.size.width / variant.size.height
-            // 原文件能直接用的条件：本机文件、比例对上、帧率
-            // 不超 60、没声音轨（动态封面不该带声）
-            let direct = !isHLS && !hasAudio && fps <= 60.5
-                && abs(aspect - targetAspect) < 0.03
-            let file = direct ? sourceFile
-                : dir.appendingPathComponent(
-                    "\(hash)-\(variant.name).mp4")
-            if !direct {
-                let ready = ((try? fm.attributesOfItem(
-                    atPath: file.path)[.size] as? NSNumber)?
-                    .int64Value ?? 0) > 10_000
-                if !ready {
-                    let ok = await exportLockVideo(
-                        asset: asset, track: track, natural: natural,
-                        preferred: preferred, fps: fps,
-                        duration: duration, target: variant.size,
-                        to: file)
-                    if !ok { continue }
-                }
+        let target = CGSize(width: 900, height: 1200)
+        let direct = !isHLS && !hasAudio && fps <= 60.5
+            && abs(aspect - 0.75) < 0.03
+        let file = direct ? sourceFile
+            : dir.appendingPathComponent("\(hash)-tall.mp4")
+        if !direct {
+            let ready = ((try? FileManager.default.attributesOfItem(
+                atPath: file.path)[.size] as? NSNumber)?
+                .int64Value ?? 0) > 10_000
+            if !ready {
+                let ok = await exportLockVideo(
+                    asset: asset, track: track, natural: natural,
+                    preferred: preferred, fps: fps,
+                    duration: duration, target: target, to: file)
+                if !ok { return nil }
             }
-            let preview = lockPreviewImage(file: file)
-            info[variant.key] = MPMediaItemAnimatedArtwork(
-                artworkID: song.key + "-" + variant.name,
-                previewImageRequestHandler: { _ in preview },
-                videoAssetFileURLRequestHandler: { _ in file })
         }
-        pruneLockArtwork(dir: dir, keepPrefix: String(hash))
-        return info
+        pruneLockArtwork(dir: dir, keepPrefix: hash)
+        return (lockPreviewImage(file: file), file)
     }
 
     private nonisolated static func downloadLockVideo(
@@ -3541,8 +7888,7 @@ final class Player: ObservableObject {
         return (try? fm.moveItem(at: tmp, to: file)) != nil
     }
 
-    /// 居中裁成目标比例导出（只留画面、最多 30 秒、最高 30 帧），
-    /// 方形封面裁出 3:4 竖版、竖版裁出方形，锁屏沉浸才有竖版用。
+    /// 居中裁成 3:4 导出（只留画面、最多 30 秒、最高 30 帧）。
     private nonisolated static func exportLockVideo(
         asset: AVURLAsset, track: AVAssetTrack, natural: CGSize,
         preferred: CGAffineTransform, fps: Float,
@@ -3614,14 +7960,13 @@ final class Player: ObservableObject {
         let generator = AVAssetImageGenerator(
             asset: AVURLAsset(url: file))
         generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: 720, height: 960)
+        generator.maximumSize = CGSize(width: 768, height: 1024)
         guard let cg = try? generator.copyCGImage(
             at: .zero, actualTime: nil) else { return nil }
         return UIImage(cgImage: cg)
     }
 
-    /// 锁屏动态封面缓存别越攒越大：当前这首留着，
-    /// 其余按最近用的留、总量封顶 150MB，旧的删。
+    /// 锁屏封面缓存别越攒越大：当前这首留着，其余封顶 150MB。
     private nonisolated static func pruneLockArtwork(
         dir: URL, keepPrefix: String
     ) {
@@ -3643,11 +7988,8 @@ final class Player: ObservableObject {
         for f in sorted {
             let size = Int64((try? f.resourceValues(
                 forKeys: [.fileSizeKey]))?.fileSize ?? 0)
-            if f.lastPathComponent.hasPrefix(keepPrefix) {
-                total += size
-                continue
-            }
             total += size
+            if f.lastPathComponent.hasPrefix(keepPrefix) { continue }
             if total > 150_000_000 { try? fm.removeItem(at: f) }
         }
     }
@@ -3722,6 +8064,72 @@ final class AppState: ObservableObject {
     // 控件上只留播放页封面缩小放过去的那一张，不叠两张。
     // 落稳撤播放页的同一帧再露出来，位置一模一样换手。
     @Published var miniCoverHiddenForFly = false
+    // 五平台账号（凭证只存 Keychain）：当前账号的歌单/收藏跟随切换
+    @Published var accounts: [MusicAccount] = AccountStore.all()
+    @Published var activeAccountId: String = AccountStore.active()?.id ?? ""
+    @Published var accountPlaylists: [PlaylistInfo] = []
+    @Published var accountLikedKeys: Set<String> = []
+    @Published var accountLoading = false
+    private var accountEpoch = 0
+    var activeAccount: MusicAccount? {
+        accounts.first { $0.id == activeAccountId } ?? accounts.first
+    }
+    var accountLikedPlaylist: PlaylistInfo? {
+        accountPlaylists.first { $0.liked }
+    }
+    func refreshAccounts() {
+        accounts = AccountStore.all()
+        activeAccountId = AccountStore.active()?.id ?? ""
+    }
+    func refreshAccountData() {
+        refreshAccounts()
+        guard let account = activeAccount else {
+            accountPlaylists = []; accountLikedKeys = []; return
+        }
+        accountEpoch += 1
+        let epoch = accountEpoch
+        accountLoading = true
+        Task { [weak self] in
+            let playlists = await ProviderAPI.playlists(account: account)
+            guard let self, epoch == self.accountEpoch else { return }
+            self.accountPlaylists = playlists
+            self.accountLoading = false
+            if let liked = playlists.first(where: { $0.liked }) {
+                let songs = await ProviderAPI.playlistSongs(
+                    account: account, playlist: liked)
+                guard epoch == self.accountEpoch else { return }
+                self.accountLikedKeys = Set(songs.map { $0.key })
+            }
+        }
+    }
+    func switchAccount(_ account: MusicAccount) {
+        AccountStore.setActive(account.id)
+        accountPlaylists = []
+        accountLikedKeys = []
+        // 搜索默认跟随当前账号平台
+        if !selectedSources.contains(account.platform) {
+            setSource(account.platform, enabled: true)
+        }
+        refreshAccountData()
+        showToast("已切换到 \(MusicSource.name(account.platform))")
+    }
+    func addAccount(_ account: MusicAccount) {
+        AccountStore.upsert(account)
+        AccountStore.setActive(account.id)
+        if !selectedSources.contains(account.platform) {
+            setSource(account.platform, enabled: true)
+        }
+        refreshAccountData()
+        showToast("登录成功")
+    }
+    func removeAccount(_ account: MusicAccount) {
+        AccountStore.remove(account.id)
+        if activeAccountId == account.id {
+            accountPlaylists = []; accountLikedKeys = []
+        }
+        refreshAccountData()
+        showToast("已退出该账号")
+    }
 
     init() {
         load()
@@ -3736,6 +8144,12 @@ final class AppState: ObservableObject {
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 await self?.pullCloud()
+            }
+        }
+        if activeAccount != nil {
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                self?.refreshAccountData()
             }
         }
         player.onSongPlayed = { [weak self] song in
@@ -3815,6 +8229,7 @@ final class AppState: ObservableObject {
 
     func isFavorite(_ song: Song) -> Bool {
         favoriteKeys.contains(song.key)
+            || accountLikedKeys.contains(song.key)
     }
 
     func toggleFavorite(_ song: Song) {
@@ -3839,6 +8254,20 @@ final class AppState: ObservableObject {
         }
         save()
         pushCloud()
+        // 同步到歌曲所在平台的「我喜欢」（有该平台账号才同步，
+        // 失败只提示，不回滚本地）
+        let nowLiked = isFavorite(song)
+        if AccountStore.account(for: song.source) != nil {
+            if nowLiked { accountLikedKeys.insert(song.key) }
+            else { accountLikedKeys.remove(song.key) }
+            Task { [weak self] in
+                let ok = await ProviderAPI.setLiked(
+                    song: song, liked: nowLiked)
+                if !ok {
+                    self?.showToast("平台收藏同步失败")
+                }
+            }
+        }
     }
 
     func addToLocalPlaylist(_ playlistId: String, song: Song) {

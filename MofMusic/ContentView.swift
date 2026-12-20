@@ -891,59 +891,73 @@ struct MiniSwipeInstaller: UIViewRepresentable {
     }
 }
 
-/// 播放控件/播放页文字：字号固定不缩小，放不下就横向滚动展示
+/// 播放控件/播放页文字：字号固定不缩小。空间够就静止，
+/// 放不下且正在播放才慢速滚动；暂停立刻回开头静止。
 private struct MiniMarqueeText: View {
     let text: String
     let font: Font
     let color: Color
     let height: CGFloat
+    var playing: Bool = true
     @State private var textWidth: CGFloat = 0
-    @State private var offset: CGFloat = 0
+    @State private var containerWidth: CGFloat = 0
+    @State private var startedAt = Date()
 
-    private var label: some View {
+    private var needsScroll: Bool {
+        containerWidth > 0 && textWidth > containerWidth + 2
+    }
+
+    private func label(measure: Bool) -> some View {
         Text(text)
             .font(font)
             .foregroundStyle(color)
             .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
             .background {
-                GeometryReader { g in
-                    Color.clear
-                        .onAppear { textWidth = g.size.width }
-                        .onChange(of: g.size.width) { textWidth = $0 }
+                if measure {
+                    GeometryReader { g in
+                        Color.clear
+                            .onAppear { textWidth = g.size.width }
+                            .onChange(of: g.size.width) { textWidth = $0 }
+                    }
                 }
             }
     }
 
-    private func start(container: CGFloat) {
-        withTransaction(Transaction(animation: nil)) { offset = 0 }
-        guard textWidth > container + 1 else { return }
-        let cycle = textWidth + 24
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-            withAnimation(.linear(duration: Double(cycle / 32))
-                .repeatForever(autoreverses: false)) {
-                offset = -cycle
-            }
-        }
-    }
-
     var body: some View {
         GeometryReader { geo in
-            HStack(spacing: 24) {
-                label
-                if textWidth > geo.size.width + 1 { label }
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0,
+                                    paused: !playing || !needsScroll)) { ctx in
+                let cycle = textWidth + 28
+                let elapsed = max(0, ctx.date.timeIntervalSince(startedAt) - 1.2)
+                // 18pt/秒：比上一版 32 慢接近一半，短歌名根本不进这里。
+                // 一圈走完整首再停 1.2 秒，不提前切回开头。
+                let travel = cycle > 0 ? Double(cycle / 18) : 0
+                let phase = travel > 0
+                    ? elapsed.truncatingRemainder(dividingBy: travel + 1.2) : 0
+                let offset = (playing && needsScroll && cycle > 0)
+                    ? -min(CGFloat(phase * 18), cycle)
+                    : 0
+                HStack(spacing: 28) {
+                    label(measure: true)
+                    if needsScroll { label(measure: false) }
+                }
+                .offset(x: offset)
+                .frame(width: geo.size.width, height: height,
+                       alignment: .leading)
+                .clipped()
             }
-            .offset(x: offset)
-            .frame(width: geo.size.width, height: height,
-                   alignment: .leading)
-            .clipped()
-            .onAppear { start(container: geo.size.width) }
-            .onChange(of: textWidth) { _ in
-                start(container: geo.size.width)
+            .onAppear {
+                containerWidth = geo.size.width
+                startedAt = Date()
             }
             .onChange(of: geo.size.width) {
-                start(container: $0)
+                containerWidth = $0
+                startedAt = Date()
             }
+            .onChange(of: text) { _ in startedAt = Date() }
+            .onChange(of: playing) { _ in startedAt = Date() }
+            .onChange(of: textWidth) { _ in startedAt = Date() }
         }
         .frame(height: height)
     }
@@ -1006,11 +1020,13 @@ struct MiniPlayer: View {
                     MiniMarqueeText(
                         text: song.title,
                         font: .system(size: 15, weight: .medium),
-                        color: G.ink, height: 18)
+                        color: G.ink, height: 18,
+                        playing: player.isPlaying)
                     MiniMarqueeText(
                         text: song.artist,
                         font: .system(size: 13),
-                        color: G.inkSoft, height: 16)
+                        color: G.inkSoft, height: 16,
+                        playing: player.isPlaying)
                 }
                 // 文字区一直显示到播放按钮左边一点，不留空
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -2437,6 +2453,24 @@ struct PlaylistsView: View {
                             }
                         }
                         .id("top")
+                        if let account = state.activeAccount,
+                           !state.accountPlaylists.isEmpty {
+                            groupHead("\(MusicSource.name(account.platform)) · \(account.nickname)")
+                            groupCard {
+                                let pls = state.accountPlaylists
+                                ForEach(Array(pls.enumerated()), id: \.offset) { i, pl in
+                                    NavigationLink {
+                                        RemotePlaylistView(playlist: pl, showPlayer: $showPlayer)
+                                    } label: {
+                                        playlistRow(cover: pl.cover,
+                                                    name: pl.liked ? "我喜欢的音乐" : pl.name,
+                                                    sub: "\(pl.subtitle ?? MusicSource.name(account.platform)) · \(pl.count) 首")
+                                    }
+                                    .buttonStyle(.plain)
+                                    if i < pls.count - 1 { rowDivider }
+                                }
+                            }
+                        }
                         if state.isSynced {
                             groupHead("网易云同步")
                             groupCard {
@@ -2565,7 +2599,7 @@ struct RemotePlaylistView: View {
         self.playlist = playlist
         self._showPlayer = showPlayer
         // 打开过就直接摆缓存整单，不转圈、不重新拉
-        let cached = PlaylistCache.memory("pl-\(playlist.id)") // init只看内存，磁盘缓存load()后台读，免得列表每次刷新同步解码近千首
+        let cached = PlaylistCache.memory(RemotePlaylistView.cacheKey(playlist)) // init只看内存，磁盘缓存load()后台读，免得列表每次刷新同步解码近千首
         self._songs = State(initialValue: cached?.songs ?? [])
         self._cover = State(initialValue: playlist.cover.isEmpty ? (cached?.cover ?? "") : playlist.cover)
         self._loaded = State(initialValue: cached != nil)
@@ -2580,8 +2614,14 @@ struct RemotePlaylistView: View {
         .task { await load() }
     }
 
+    static func cacheKey(_ playlist: PlaylistInfo) -> String {
+        if let source = playlist.source, let accountId = playlist.accountId {
+            return "pl-\(source)-\(accountId)-\(playlist.remoteId ?? String(playlist.id))"
+        }
+        return "pl-\(playlist.id)"
+    }
     private func load() async {
-        let key = "pl-\(playlist.id)"
+        let key = Self.cacheKey(playlist)
         var cached = PlaylistCache.memory(key)
         if cached == nil {
             cached = await PlaylistCache.load(key)
@@ -2593,6 +2633,18 @@ struct RemotePlaylistView: View {
         }
         // 缓存还新就不拉网络；旧了后台悄悄刷新，拿到新的才换、空的留旧版
         if let cached, PlaylistCache.isFresh(cached) { return }
+        if let accountId = playlist.accountId,
+           let account = AccountStore.all().first(where: { $0.id == accountId }) {
+            let fresh = await ProviderAPI.playlistSongs(
+                account: account, playlist: playlist)
+            if !fresh.isEmpty {
+                if fresh != songs { songs = fresh }
+                PlaylistCache.save(key: key, name: playlist.name,
+                                   cover: cover, songs: fresh)
+            }
+            loaded = true
+            return
+        }
         let fresh = await API.playlistSongs(id: playlist.id)
         if !fresh.songs.isEmpty {
             if fresh.songs != songs { songs = fresh.songs }
@@ -2810,7 +2862,22 @@ struct SearchView: View {
                 .background(G.bg)
                 .scrollDismissesKeyboard(.immediately)
                 .toolbar(.hidden, for: .navigationBar)
-                .task { await loadHome() }
+                .task {
+                    if let platform = state.activeAccount?.platform,
+                       state.selectedSources.contains(platform) {
+                        source = platform
+                    }
+                    await loadHome()
+                }
+                .onChange(of: state.activeAccountId) { _ in
+                    if let platform = state.activeAccount?.platform,
+                       state.selectedSources.contains(platform),
+                       source != platform {
+                        source = platform
+                        Task { await loadHome() }
+                        if searched { Task { await doSearch(reset: true) } }
+                    }
+                }
                 .onChange(of: state.selectedSources) { selected in
                     // 设置里增减播放音源，搜索页跟着变；
                     // 当前源被关掉就切到剩下的第一个并重搜
@@ -2951,6 +3018,7 @@ struct MineView: View {
     @Binding var showPlayer: Bool
     @State private var showSync = false
     @State private var showLogout = false
+    @State private var showAccounts = false
     var body: some View {
         NavigationStack {
             ScrollViewReader { proxy in
@@ -2974,30 +3042,25 @@ struct MineView: View {
                         }
                         .id("top")
                         HStack(spacing: 14) {
-                            CoverImage(url: state.avatar, size: 56)
+                            CoverImage(url: state.activeAccount?.avatar ?? state.avatar, size: 56)
                                 .clipShape(Circle())
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(state.isSynced ? state.nickname : "未绑定")
+                                Text(state.activeAccount?.nickname ?? (state.isSynced ? state.nickname : "未登录"))
                                     .font(.system(size: 17, weight: .semibold))
-                                    .foregroundStyle(G.ink)
-                                if !state.isSynced {
-                                    Text("同步公开歌单至 Mof 歌单。")
-                                        .font(.system(size: 13)).foregroundStyle(G.inkSoft)
-                                }
+                                    .foregroundStyle(G.ink).lineLimit(1)
+                                Text(state.activeAccount.map {
+                                    MusicSource.name($0.platform)
+                                } ?? "网易云 / QQ / 酷狗 / 汽水 / 波点")
+                                    .font(.system(size: 13)).foregroundStyle(G.inkSoft)
                             }
                             Spacer()
-                            if state.isSynced {
-                                Button("登出") { showLogout = true }
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(G.ink)
-                                    .systemGlassButton()
-                            } else {
-                                Button("同步") { showSync = true }
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(G.bg)
-                                    .tint(G.ink)
-                                    .systemGlassButton(prominent: true)
+                            Button(state.accounts.isEmpty ? "登录" : "切换") {
+                                showAccounts = true
                             }
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(G.bg)
+                            .tint(G.ink)
+                            .systemGlassButton(prominent: true)
                         }
                         .padding(16)
                         .background(G.card)
@@ -3007,7 +3070,7 @@ struct MineView: View {
                         }
                         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                         .contentShape(Rectangle())
-                        .onTapGesture { showSync = true }
+                        .onTapGesture { showAccounts = true }
                         .padding(.top, 8)
                         VStack(spacing: 0) {
                             NavigationLink {
@@ -3023,6 +3086,11 @@ struct MineView: View {
                             } label: {
                                 menuRow("最近播放")
                             }
+                            Divider().overlay(G.line).padding(.leading, 16)
+                            Button { showSync = true } label: {
+                                menuRow(state.isSynced ? "网易云 UID 同步" : "网易云 UID 同步（免登录）")
+                            }
+                            .buttonStyle(.plain)
                         }
                         .background(G.card)
                         .overlay {
@@ -3038,6 +3106,7 @@ struct MineView: View {
                 .background(G.bg)
                 .toolbar(.hidden, for: .navigationBar)
                 .sheet(isPresented: $showSync) { SyncView().environmentObject(state).environmentObject(state.player).environmentObject(state.player.clock) }
+                .sheet(isPresented: $showAccounts) { AccountsView().environmentObject(state).environmentObject(state.player).environmentObject(state.player.clock) }
                 .confirmationDialog("登出后只解绑 UID，已同步歌单保留。", isPresented: $showLogout) {
                     Button("登出", role: .destructive) { state.logout() }
                     Button("取消", role: .cancel) {}
@@ -4881,6 +4950,14 @@ struct PlayerView: View {
                         // 进度线左右 20、线底离屏底小白条+4。
                         // 沉浸只藏歌名和进度，播放键原地留着能按。
                         ZStack(alignment: .bottom) {
+                            // 空白点按层垫底，不和歌名抢宽度
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    guard showLyrics else { return }
+                                    if immersive { wakeImmersive() }
+                                    else { pokeImmersive(); showLyrics = false }
+                                }
                             progressBar(height: 40, line: 4, bottomPad: 2)
                                 .padding(.horizontal, 20)
                                 .opacity(immersive ? 0 : 1)
@@ -4892,15 +4969,6 @@ struct PlayerView: View {
                                     .padding(.bottom, 10)
                                     .opacity(immersive ? 0 : 1)
                                     .offset(y: immersive ? 10 : 0)
-                                // 歌名和播放键中间空白区：歌词页点它切封面页
-                                Color.clear
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                    .contentShape(Rectangle())
-                                    .onTapGesture {
-                                        guard showLyrics else { return }
-                                        if immersive { wakeImmersive() }
-                                        else { pokeImmersive(); showLyrics = false }
-                                    }
                                 Button {
                                     if !immersive { pokeImmersive() }
                                     player.toggle()
@@ -5719,7 +5787,6 @@ struct PlayerView: View {
                                        subLine: 16, spacing: 2)
                                 .opacity(immersive ? 0 : 1)
                                 .offset(y: immersive && minimal ? 10 : 0)
-                            Spacer()
                             if player.loading, !immersive {
                                 Text("加载中").font(.system(size: 13))
                                     .foregroundStyle(.white.opacity(0.72))
@@ -5848,11 +5915,13 @@ struct PlayerView: View {
                 MiniMarqueeText(
                     text: song.title,
                     font: .system(size: size, weight: .bold),
-                    color: .white, height: titleLine)
+                    color: .white, height: titleLine,
+                    playing: player.isPlaying)
                 MiniMarqueeText(
                     text: song.artist,
                     font: .system(size: sub),
-                    color: .white.opacity(0.72), height: subLine)
+                    color: .white.opacity(0.72), height: subLine,
+                    playing: player.isPlaying)
             }
             .id(song.key)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -7753,5 +7822,439 @@ private struct VoiceWaveformView: View {
         .frame(height: 20)
         .onAppear { driver.start() }
         .onDisappear { driver.stop() }
+    }
+}
+
+// MARK: - 五平台账号（登录 / 多账号切换）
+
+import WebKit
+import CoreImage.CIFilterBuiltins
+
+struct AccountsView: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) var dismiss
+    @State private var loginPlatform: String? = nil
+    @State private var removeTarget: MusicAccount? = nil
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 26) {
+                    if !state.accounts.isEmpty {
+                        group("已登录账号") {
+                            ForEach(Array(state.accounts.enumerated()),
+                                    id: \.element.id) { i, account in
+                                if i > 0 { divider }
+                                HStack(spacing: 12) {
+                                    CoverImage(url: account.avatar, size: 44)
+                                        .clipShape(Circle())
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(account.nickname.isEmpty
+                                             ? MusicSource.name(account.platform)
+                                             : account.nickname)
+                                            .font(.system(size: 16, weight: .medium))
+                                            .foregroundStyle(G.ink).lineLimit(1)
+                                        Text(MusicSource.name(account.platform))
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(G.inkSoft)
+                                    }
+                                    Spacer()
+                                    if state.activeAccount?.id == account.id {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundStyle(G.blue)
+                                    }
+                                }
+                                .padding(.horizontal, 16).padding(.vertical, 10)
+                                .contentShape(Rectangle())
+                                .onTapGesture { state.switchAccount(account) }
+                                .contextMenu {
+                                    Button("退出该账号", role: .destructive) {
+                                        removeTarget = account
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    group("添加账号") {
+                        ForEach(Array(MusicSource.all.enumerated()),
+                                id: \.element) { i, platform in
+                            if i > 0 { divider }
+                            Button { loginPlatform = platform } label: {
+                                HStack {
+                                    Text(MusicSource.name(platform))
+                                        .font(.system(size: 17))
+                                        .foregroundStyle(G.ink)
+                                    Spacer()
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(G.inkFaint)
+                                }
+                                .padding(.horizontal, 16).frame(height: 54)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(.horizontal, 16).padding(.top, 16)
+                .padding(.bottom, 32)
+            }
+            .background { G.groupedBg.ignoresSafeArea() }
+            .navigationTitle("账号")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .sheet(item: Binding(
+                get: { loginPlatform.map { LoginTarget(platform: $0) } },
+                set: { loginPlatform = $0?.platform })) { target in
+                LoginSheet(platform: target.platform)
+                    .environmentObject(state)
+                    .environmentObject(state.player)
+                    .environmentObject(state.player.clock)
+            }
+            .confirmationDialog("退出后只删除本机登录，本地歌单保留。",
+                                isPresented: Binding(
+                                    get: { removeTarget != nil },
+                                    set: { if !$0 { removeTarget = nil } })) {
+                Button("退出该账号", role: .destructive) {
+                    if let target = removeTarget {
+                        state.removeAccount(target)
+                    }
+                    removeTarget = nil
+                }
+                Button("取消", role: .cancel) { removeTarget = nil }
+            }
+        }
+    }
+    private var divider: some View {
+        Divider().overlay(G.line).padding(.leading, 16)
+    }
+    @ViewBuilder
+    private func group<Content: View>(_ title: String,
+                                       @ViewBuilder content: () -> Content)
+        -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.system(size: 13)).foregroundStyle(G.inkSoft)
+                .padding(.horizontal, 20)
+            VStack(spacing: 0) { content() }
+                .background(G.groupedCard)
+                .clipShape(RoundedRectangle(cornerRadius: 28,
+                                            style: .continuous))
+        }
+    }
+}
+
+private struct LoginTarget: Identifiable {
+    let platform: String
+    var id: String { platform }
+}
+
+struct LoginSheet: View {
+    let platform: String
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) var dismiss
+    @State private var method: String = ""
+    @State private var qrKey = ""
+    @State private var qrURL = ""
+    @State private var qrStatus = ""
+    @State private var phone = ""
+    @State private var code = ""
+    @State private var cookieText = ""
+    @State private var busy = false
+    @State private var error = ""
+    @State private var pollTask: Task<Void, Never>? = nil
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    Picker("登录方式", selection: $method) {
+                        ForEach(ProviderAPI.loginMethods(platform),
+                                id: \.self) { m in
+                            Text(m).tag(m)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: method) { _ in start() }
+                    if method.contains("扫码") {
+                        qrArea
+                    } else if method == "短信登录" {
+                        smsArea
+                    } else if method == "网页登录" {
+                        WebLoginView(platform: platform) { cookies in
+                            finish(cookies: cookies)
+                        }
+                        .frame(height: 520)
+                        .clipShape(RoundedRectangle(cornerRadius: 20,
+                                                    style: .continuous))
+                    } else {
+                        cookieArea
+                    }
+                    if !error.isEmpty {
+                        Text(error).font(.system(size: 13))
+                            .foregroundStyle(.red)
+                    }
+                }
+                .padding(.horizontal, 16).padding(.top, 16)
+                .padding(.bottom, 32)
+            }
+            .background { G.groupedBg.ignoresSafeArea() }
+            .navigationTitle("\(MusicSource.name(platform))登录")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+            .onAppear {
+                if method.isEmpty {
+                    method = ProviderAPI.loginMethods(platform).first ?? ""
+                    start()
+                }
+            }
+            .onDisappear { pollTask?.cancel() }
+        }
+    }
+    @ViewBuilder private var qrArea: some View {
+        VStack(spacing: 14) {
+            if qrURL.isEmpty {
+                ProgressView().frame(height: 220)
+            } else if let image = qrImage(qrURL) {
+                Image(uiImage: image)
+                    .interpolation(.none).resizable()
+                    .frame(width: 220, height: 220)
+                    .padding(16).background(Color.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 20,
+                                                style: .continuous))
+            }
+            Text(qrStatus.isEmpty
+                 ? "用\(MusicSource.name(platform))扫码登录" : qrStatus)
+                .font(.system(size: 14)).foregroundStyle(G.inkSoft)
+            Button("刷新二维码") { start() }
+                .font(.system(size: 14, weight: .medium))
+                .systemGlassButton()
+        }
+        .frame(maxWidth: .infinity)
+    }
+    @ViewBuilder private var smsArea: some View {
+        VStack(spacing: 12) {
+            TextField("手机号", text: $phone)
+                .keyboardType(.phonePad).autocorrectionDisabled()
+                .font(.system(size: 17)).settingsRow()
+                .background(G.groupedCard)
+                .clipShape(RoundedRectangle(cornerRadius: 28,
+                                            style: .continuous))
+            HStack(spacing: 12) {
+                TextField("验证码", text: $code)
+                    .keyboardType(.numberPad).autocorrectionDisabled()
+                    .font(.system(size: 17)).settingsRow()
+                    .background(G.groupedCard)
+                    .clipShape(RoundedRectangle(cornerRadius: 28,
+                                                style: .continuous))
+                Button("获取验证码") {
+                    Task {
+                        busy = true
+                        let ok = await ProviderAPI.smsSend(
+                            platform: platform, phone: phone)
+                        busy = false
+                        error = ok ? "" : "验证码没发出去，稍后再试"
+                    }
+                }
+                .disabled(busy || phone.count < 11)
+                .systemGlassButton()
+            }
+            Button(busy ? "登录中…" : "登录") {
+                Task {
+                    busy = true
+                    let account = await ProviderAPI.smsLogin(
+                        platform: platform, phone: phone, code: code)
+                    busy = false
+                    if let account {
+                        state.addAccount(account); dismiss()
+                    } else {
+                        error = "没登录上，检查手机号和验证码"
+                    }
+                }
+            }
+            .disabled(busy || phone.count < 11 || code.isEmpty)
+            .font(.system(size: 16, weight: .semibold))
+            .frame(maxWidth: .infinity).frame(height: 50)
+            .systemGlassButton(prominent: true)
+        }
+    }
+    @ViewBuilder private var cookieArea: some View {
+        VStack(spacing: 12) {
+            TextEditor(text: $cookieText)
+                .font(.system(size: 14)).frame(height: 140)
+                .padding(8).background(G.groupedCard)
+                .clipShape(RoundedRectangle(cornerRadius: 20,
+                                            style: .continuous))
+            Button(busy ? "校验中…" : "登录") {
+                finish(cookies: CookieBox.parse(cookieText))
+            }
+            .disabled(busy || cookieText.isEmpty)
+            .font(.system(size: 16, weight: .semibold))
+            .frame(maxWidth: .infinity).frame(height: 50)
+            .systemGlassButton(prominent: true)
+        }
+    }
+    private func finish(cookies: [String: String]) {
+        Task {
+            busy = true
+            let account = await ProviderAPI.validate(
+                platform: platform, cookies: cookies)
+            busy = false
+            if let account {
+                state.addAccount(account); dismiss()
+            } else {
+                error = "没登录上，凭证可能已失效"
+            }
+        }
+    }
+    private func start() {
+        pollTask?.cancel()
+        error = ""
+        guard method.contains("扫码") else { return }
+        qrURL = ""; qrStatus = ""
+        let currentMethod = method
+        pollTask = Task {
+            guard let started = await ProviderAPI.qrStart(
+                platform: platform, method: currentMethod) else {
+                if !Task.isCancelled { error = "二维码没拿到，点刷新再试" }
+                return
+            }
+            if Task.isCancelled { return }
+            qrKey = started.key
+            qrURL = started.url
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if Task.isCancelled { return }
+                let (result, account) = await ProviderAPI.qrPoll(
+                    platform: platform, method: currentMethod,
+                    key: started.key)
+                switch result {
+                case 1:
+                    qrStatus = "已扫码，在手机上确认"
+                case 2:
+                    qrStatus = "二维码已过期，点刷新"
+                    return
+                case 3:
+                    if let account {
+                        state.addAccount(account); dismiss()
+                    } else {
+                        error = "没登录上，再试一次"
+                    }
+                    return
+                case 4:
+                    qrStatus = "要安全验证，换短信或网页登录"
+                    return
+                default:
+                    break
+                }
+            }
+        }
+    }
+    private func qrImage(_ text: String) -> UIImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(
+            by: CGAffineTransform(scaleX: 12, y: 12))
+        let context = CIContext()
+        guard let cg = context.createCGImage(scaled, from: scaled.extent)
+        else { return nil }
+        return UIImage(cgImage: cg)
+    }
+}
+
+/// 网页登录：官方页面里登录，读回本站 cookie 校验后保存。
+struct WebLoginView: UIViewRepresentable {
+    let platform: String
+    let onCookies: ([String: String]) -> Void
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var parent: WebLoginView
+        var sent = false
+        init(_ parent: WebLoginView) { self.parent = parent }
+        func webView(_ webView: WKWebView,
+                     didFinish navigation: WKNavigation!) {
+            check(webView)
+        }
+        func check(_ webView: WKWebView) {
+            guard !sent else { return }
+            webView.configuration.websiteDataStore.httpCookieStore
+                .getAllCookies { [weak self] cookies in
+                    guard let self, !self.sent else { return }
+                    var jar: [String: String] = [:]
+                    for cookie in cookies {
+                        let domain = cookie.domain.trimmingCharacters(
+                            in: CharacterSet(charactersIn: "."))
+                        let ok: Bool
+                        switch self.parent.platform {
+                        case "netease":
+                            ok = domain == "music.163.com"
+                                || domain.hasSuffix(".163.com")
+                        case "qq":
+                            ok = domain == "qq.com"
+                                || domain.hasSuffix(".qq.com")
+                        case "qishui":
+                            ok = domain == "qishui.com"
+                                || domain.hasSuffix(".qishui.com")
+                        default:
+                            ok = false
+                        }
+                        if ok { jar[cookie.name] = cookie.value }
+                    }
+                    let ready: Bool
+                    switch self.parent.platform {
+                    case "netease": ready = jar["MUSIC_U"] != nil
+                    case "qq":
+                        ready = jar["qm_keyst"] != nil
+                            || jar["qqmusic_key"] != nil
+                            || jar["musickey"] != nil
+                    case "qishui":
+                        ready = jar["sessionid"] != nil
+                            || jar["sessionid_ss"] != nil
+                    default: ready = false
+                    }
+                    if ready {
+                        self.sent = true
+                        DispatchQueue.main.async {
+                            self.parent.onCookies(jar)
+                        }
+                    }
+                }
+        }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let view = WKWebView(frame: .zero, configuration: config)
+        view.navigationDelegate = context.coordinator
+        view.customUserAgent =
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+        let address: String
+        switch platform {
+        case "netease": address = "https://music.163.com/m/login"
+        case "qq": address = "https://y.qq.com/"
+        case "qishui": address = "https://www.qishui.com/"
+        default: address = "about:blank"
+        }
+        if let url = URL(string: address) {
+            view.load(URLRequest(url: url))
+        }
+        // 登录后页面不一定整页跳转，定时查一次 cookie
+        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { timer in
+            if context.coordinator.sent { timer.invalidate(); return }
+            context.coordinator.check(view)
+        }
+        return view
+    }
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        context.coordinator.parent = self
     }
 }
