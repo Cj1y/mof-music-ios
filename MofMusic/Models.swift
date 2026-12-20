@@ -2356,7 +2356,7 @@ return ""
             return await ProviderAPI.playURL(song)
         case "qq":
             if let u = await QQDirect.playURL(
-                song, account: AccountStore.account(for: "qq")) { return u }
+                song: song, account: AccountStore.account(for: "qq")) { return u }
             let d = await get("/api/qq-detail?mid=\(enc(song.remoteId))", timeout: 3.5)
             if let u = d?["audioUrl"] as? String, usableAudioURL(u) { return webURL(u) }
             return nil
@@ -2375,7 +2375,7 @@ return ""
             return webURL(s)
         default:
             if let u = await NeteaseDirect.playURL(
-                song, account: AccountStore.account(for: "netease")) { return u }
+                song: song, account: AccountStore.account(for: "netease")) { return u }
             let d = await get("/api/url?id=\(song.remoteId)", timeout: 3.5)
             if let u = d?["url"] as? String, usableAudioURL(u) { return webURL(u) }
             return nil
