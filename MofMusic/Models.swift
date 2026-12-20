@@ -4,6 +4,7 @@ import MediaPlayer
 import UIKit
 import ImageIO
 import Intents
+import CryptoKit
 
 // MARK: - 数据模型
 
@@ -337,182 +338,412 @@ enum API {
         return URL(string: t)
     }
 
-    // MARK: 动态封面（能拿就抓，拿不到用静态封面）
+// MARK: 动态封面（各平台都找，能拿就抓，拿不到用静态封面）
 
-    private static var dynCoverCache: [String: (url: String, at: Date)] = [:]
-    private static var appleToken: (value: String, exp: Date)?
-    private static let dynLock = NSLock()
+private static var dynCoverCache: [String: (url: String, until: Date)] = [:]
+private static var appleToken: (value: String, exp: Date)?
+private static var neteaseGuest: (value: String, exp: Date)?
+private static let dynLock = NSLock()
 
-    /// 动态封面地址：网易云自己的动态封面要登录态，匿名回 301，
-    /// 先试它，拿不到再去 Apple Music 对同名同歌手的专辑动态封面。
-    /// 对不上、没有，就回空，播放页照旧静态封面，不硬凑错图。
-    static func dynamicCover(song: Song) async -> String {
-        let key = song.title + "|" + song.artist
-        dynLock.lock()
-        if let hit = dynCoverCache[key],
-           Date().timeIntervalSince(hit.at) < 86_400 {
-            dynLock.unlock()
-            return hit.url
-        }
-        dynLock.unlock()
-        var url = ""
-        if song.source == "netease" {
-            url = await neteaseDynamicCover(id: song.remoteId)
-        }
-        if url.isEmpty {
-            url = await appleDynamicCover(title: song.title,
-                                          artist: song.artist)
-        }
-        dynLock.lock()
-        dynCoverCache[key] = (url, Date())
-        dynLock.unlock()
-        return url
-    }
+/// 动态封面地址：不管这首歌从哪个平台播，都去各平台找同一首的
+/// 动态封面——网易云（歌曲级，游客身份）、QQ 音乐（专辑级）、
+/// Apple Music（专辑级）三路一起找，认准同一首才用，
+/// 本平台的优先。酷我/酷狗/Spotify 没有匿名能拿的动态封面
+/// （酷狗只有它自己 App 本机缓存，Spotify 要登录 Cookie），
+/// 不硬凑。对不上、没有，就回空，播放页照旧静态封面。
+/// 网易云地址约半小时过期、QQ 约 6 小时，所以拿到只缓存 20 分钟，
+/// 没拿到缓存 6 小时免得每首反复问。
+static func dynamicCover(song: Song) async -> String {
+let key = song.title + "|" + song.artist
+dynLock.lock()
+if let hit = dynCoverCache[key], hit.until > Date() {
+dynLock.unlock()
+return hit.url
+}
+dynLock.unlock()
+async let neTask = neteaseDynamicCover(song: song)
+async let qqTask = qqDynamicCover(song: song)
+async let appleTask = appleDynamicCover(title: song.title,
+artist: song.artist)
+let found: [String: String] = ["netease": await neTask,
+"qq": await qqTask,
+"apple": await appleTask]
+let order = song.source == "qq"
+? ["qq", "netease", "apple"]: ["netease", "qq", "apple"]
+let url = order.compactMap { found[$0]}.first {!$0.isEmpty}?? ""
+dynLock.lock()
+dynCoverCache[key] = (url, Date().addingTimeInterval(
+url.isEmpty? 6 * 3600: 20 * 60))
+dynLock.unlock()
+return url
+}
 
-    private static func neteaseDynamicCover(id: String) async -> String {
-        guard let u = URL(string: "https://music.163.com/api/songplay/dynamic-cover")
-        else { return "" }
-        var req = URLRequest(url: u)
-        req.httpMethod = "POST"
-        req.httpBody = "songId=\(enc(id))".data(using: .utf8)
-        req.setValue("application/x-www-form-urlencoded",
-                     forHTTPHeaderField: "Content-Type")
-        req.setValue(ua, forHTTPHeaderField: "User-Agent")
-        req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
-        req.timeoutInterval = 4
-        guard let (data, _) = try? await URLSession.shared.data(for: req),
-              let d = (try? JSONSerialization.jsonObject(with: data))
-                as? [String: Any],
-              let inner = d["data"] as? [String: Any]
-        else { return "" }
-        let v = (inner["videoPlayUrl"] as? String)
-            ?? (inner["url"] as? String) ?? ""
-        return webURL(v) != nil ? v : ""
-    }
+/// 跨平台认同一首：歌名本体 + 歌手整名 + 版本 + 时长差，
+/// 同 sameSong；一边没时长时歌名歌手版本都对上才认，
+/// 短歌名没时长不认（同名别人的太多）。
+private static func dynSameSong(_ c: Song, as song: Song) -> Bool {
+if sameSong(c, as: song) { return true}
+guard c.durationMs == 0 || song.durationMs == 0,
+cleanTitle(c.title) == cleanTitle(song.title),
+cleanTitle(song.title).count > 2,
+versionMatches(c.title, song.title)
+else { return false}
+return!Set(artistTokens(c.artist))
+.intersection(Set(artistTokens(song.artist))).isEmpty
+}
 
-    private static func appleWebToken() async -> String? {
-        dynLock.lock()
-        if let t = appleToken, t.exp > Date().addingTimeInterval(120) {
-            dynLock.unlock()
-            return t.value
-        }
-        dynLock.unlock()
-        func text(_ s: String) async -> String? {
-            guard let u = URL(string: s) else { return nil }
-            var req = URLRequest(url: u)
-            req.setValue(ua, forHTTPHeaderField: "User-Agent")
-            req.timeoutInterval = 8
-            guard let (data, _) = try? await URLSession.shared.data(for: req)
-            else { return nil }
-            return String(data: data, encoding: .utf8)
-        }
-        guard let home = await text("https://music.apple.com/us/browse"),
-              let bundle = firstMatch(home, #"/assets/index[^"']*\.js"#),
-              let js = await text("https://music.apple.com" + bundle),
-              let token = firstMatch(
-                js, #"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#)
-        else { return nil }
-        var exp = Date().addingTimeInterval(3600)
-        let parts = token.split(separator: ".")
-        if parts.count == 3 {
-            var b64 = String(parts[1])
-                .replacingOccurrences(of: "-", with: "+")
-                .replacingOccurrences(of: "_", with: "/")
-            while b64.count % 4 != 0 { b64 += "=" }
-            if let data = Data(base64Encoded: b64),
-               let payload = (try? JSONSerialization.jsonObject(with: data))
-                as? [String: Any],
-               let e = (payload["exp"] as? NSNumber)?.doubleValue {
-                exp = Date(timeIntervalSince1970: e)
-            }
-        }
-        dynLock.lock()
-        appleToken = (token, exp)
-        dynLock.unlock()
-        return token
-    }
+private static func dynMatch(song: Song, source: String) async -> Song? {
+if song.source == source { return song}
+let hits = await search(song.artist + " " + song.title,
+source: source, timeout: 6)
+return hits.first { dynSameSong($0, as: song)}
+}
 
-    private static func firstMatch(_ s: String, _ pattern: String) -> String? {
-        guard let re = try? NSRegularExpression(pattern: pattern),
-              let m = re.firstMatch(
-                in: s, range: NSRange(s.startIndex..., in: s)),
-              let r = Range(m.range, in: s)
-        else { return nil }
-        return String(s[r])
-    }
+// MARK: 网易云动态封面（游客身份）
 
-    private static func appleGet(_ s: String, token: String) async
-        -> [String: Any]? {
-        guard let u = URL(string: s) else { return nil }
-        var req = URLRequest(url: u)
-        req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
-        req.setValue("https://music.apple.com", forHTTPHeaderField: "Origin")
-        req.setValue("https://music.apple.com/", forHTTPHeaderField: "Referer")
-        req.setValue(ua, forHTTPHeaderField: "User-Agent")
-        req.timeoutInterval = 8
-        guard let (data, _) = try? await URLSession.shared.data(for: req)
-        else { return nil }
-        return (try? JSONSerialization.jsonObject(with: data))
-            as? [String: Any]
-    }
+private static func neteaseDynamicCover(song: Song) async -> String {
+guard let match = await dynMatch(song: song, source: "netease"),
+!match.remoteId.isEmpty,
+match.remoteId.allSatisfy({ $0.isNumber})
+else { return ""}
+for _ in 0..<2 {
+guard let guest = await neteaseGuestToken() else { return ""}
+let (code, url) = await neteaseDynamicCoverFetch(
+id: match.remoteId, guest: guest)
+if code == 301 {
+// 游客身份被拒：丢掉换一个再问一次
+dynLock.lock()
+if neteaseGuest?.value == guest { neteaseGuest = nil}
+dynLock.unlock()
+UserDefaults.standard.removeObject(
+forKey: "neteaseGuestMusicA")
+continue
+}
+return url
+}
+return ""
+}
 
-    /// 对名：去空格标点、去括号里的版本字，大小写不分
-    private static func dynNorm(_ s: String) -> String {
-        var t = s.lowercased()
-        for pair in [("（", "）"), ("(", ")"), ("【", "】"), ("[", "]")] {
-            while let a = t.range(of: pair.0),
-                  let b = t.range(of: pair.1,
-                                  range: a.upperBound..<t.endIndex) {
-                t.removeSubrange(a.lowerBound..<b.upperBound)
-            }
-        }
-        return t.filter { $0.isLetter || $0.isNumber }
-    }
+private static func neteaseDynamicCoverFetch(id: String, guest: String)
+async -> (code: Int, url: String) {
+guard let u = URL(string: "https://music.163.com/api/songplay/"
++ "dynamic-cover?songId=\(id)")
+else { return (0, "")}
+var req = URLRequest(url: u)
+req.httpShouldHandleCookies = false
+req.setValue(ua, forHTTPHeaderField: "User-Agent")
+req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+req.setValue("os=pc; MUSIC_A=\(guest)", forHTTPHeaderField: "Cookie")
+req.timeoutInterval = 6
+guard let (data, _) = try? await URLSession.shared.data(for: req),
+let d = (try? JSONSerialization.jsonObject(with: data))
+as? [String: Any],
+let code = (d["code"] as? NSNumber)?.intValue
+else { return (0, "")}
+guard code == 200,
+let inner = d["data"] as? [String: Any],
+let v = inner["videoPlayUrl"] as? String,
+let host = URL(string: v)?.host?.lowercased(),
+host.hasSuffix(".music.126.net"),
+webURL(v)!= nil
+else { return (code, "")}
+return (code, v.hasPrefix("http://")
+? "https://" + v.dropFirst(7): v)
+}
 
-    private static func appleDynamicCover(title: String,
-                                          artist: String) async -> String {
-        guard let token = await appleWebToken() else { return "" }
-        let wantTitle = dynNorm(title)
-        let wantArtist = dynNorm(artist)
-        guard !wantTitle.isEmpty, !wantArtist.isEmpty else { return "" }
-        for region in ["cn", "us"] {
-            let term = enc(artist + " " + title)
-            guard let d = await appleGet(
-                "https://amp-api.music.apple.com/v1/catalog/\(region)/search"
-                    + "?term=\(term)&types=songs"
-                    + "&include%5Bsongs%5D=albums&limit=8&platform=web",
-                token: token),
-                  let songs = ((d["results"] as? [String: Any])?["songs"]
-                    as? [String: Any])?["data"] as? [[String: Any]]
-            else { continue }
-            for s in songs {
-                let attrs = s["attributes"] as? [String: Any] ?? [:]
-                let name = dynNorm(attrs["name"] as? String ?? "")
-                let singer = dynNorm(attrs["artistName"] as? String ?? "")
-                guard name == wantTitle,
-                      singer.contains(wantArtist)
-                        || wantArtist.contains(singer),
-                      let albumId = (((s["relationships"]
-                        as? [String: Any])?["albums"] as? [String: Any])?["data"]
-                        as? [[String: Any]])?.first?["id"] as? String
-                else { continue }
-                guard let ad = await appleGet(
-                    "https://amp-api.music.apple.com/v1/catalog/\(region)"
-                        + "/albums/\(albumId)"
-                        + "?extend=editorialVideo&platform=web",
-                    token: token),
-                      let album = (ad["data"] as? [[String: Any]])?.first,
-                      let video = (((album["attributes"]
-                        as? [String: Any])?["editorialVideo"]
-                        as? [String: Any])?["motionDetailSquare"]
-                        as? [String: Any])?["video"] as? String,
-                      webURL(video) != nil
-                else { return "" }
-                return video
-            }
-        }
-        return ""
-    }
+/// 网易云游客身份：/api/register/anonimous 发 MUSIC_A，
+/// 存本机复用（半年有效），注册常被间歇拒绝，连试 3 次。
+private static func neteaseGuestToken() async -> String? {
+dynLock.lock()
+if let g = neteaseGuest, g.exp > Date().addingTimeInterval(86_400) {
+dynLock.unlock()
+return g.value
+}
+dynLock.unlock()
+if let saved = UserDefaults.standard.string(
+forKey: "neteaseGuestMusicA"),!saved.isEmpty {
+let exp = Date(timeIntervalSince1970: UserDefaults.standard
+.double(forKey: "neteaseGuestExp"))
+if exp > Date().addingTimeInterval(86_400) {
+dynLock.lock()
+neteaseGuest = (saved, exp)
+dynLock.unlock()
+return saved
+}
+}
+for attempt in 0..<3 {
+if attempt > 0 {
+try? await Task.sleep(nanoseconds: 1_000_000_000)
+}
+if let fresh = await registerNeteaseGuest() {
+dynLock.lock()
+neteaseGuest = fresh
+dynLock.unlock()
+UserDefaults.standard.set(fresh.value,
+forKey: "neteaseGuestMusicA")
+UserDefaults.standard.set(fresh.exp.timeIntervalSince1970,
+forKey: "neteaseGuestExp")
+return fresh.value
+}
+}
+return nil
+}
+
+private static func registerNeteaseGuest()
+async -> (value: String, exp: Date)? {
+let deviceID = (0..<26).map {
+_ in String(format: "%02X", UInt8.random(in: 0...255))
+}.joined()
+// 游客注册 username 的混淆密钥是网易云客户端协议固定常量
+let xorKey = Array("3go8&$8*3*3h0k(2)2".utf8)
+let mixed = Array(deviceID.utf8).enumerated().map {
+$0.element ^ xorKey[$0.offset % xorKey.count]
+}
+let digest = Data(Insecure.MD5.hash(data: Data(mixed)))
+.base64EncodedString()
+let username = Data("\(deviceID) \(digest)".utf8)
+.base64EncodedString()
+guard let encoded = username.addingPercentEncoding(
+withAllowedCharacters:.alphanumerics),
+let u = URL(string: "https://music.163.com/api/register/"
++ "anonimous?username=\(encoded)")
+else { return nil}
+var req = URLRequest(url: u)
+req.httpShouldHandleCookies = false
+req.setValue(ua, forHTTPHeaderField: "User-Agent")
+req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+req.setValue("os=pc", forHTTPHeaderField: "Cookie")
+req.timeoutInterval = 6
+guard let (data, resp) = try? await URLSession.shared.data(for: req),
+let http = resp as? HTTPURLResponse, http.statusCode == 200,
+let d = (try? JSONSerialization.jsonObject(with: data))
+as? [String: Any],
+(d["code"] as? NSNumber)?.intValue == 200,
+let setCookie = http.value(forHTTPHeaderField: "Set-Cookie")
+else { return nil}
+let cookies = HTTPCookie.cookies(
+withResponseHeaderFields: ["Set-Cookie": setCookie], for: u)
+guard let cookie = cookies.first(
+where: { $0.name == "MUSIC_A" &&!$0.value.isEmpty})
+else { return nil}
+return (cookie.value,
+cookie.expiresDate?? Date().addingTimeInterval(150 * 86_400))
+}
+
+// MARK: QQ 音乐动态封面（专辑级）
+
+private static func qqDynamicCover(song: Song) async -> String {
+guard let match = await dynMatch(song: song, source: "qq")
+else { return ""}
+var albumMid = qqAlbumMid(fromCover: match.cover)
+if albumMid.isEmpty {
+albumMid = await qqAlbumMid(songMid: match.remoteId)
+}
+guard!albumMid.isEmpty,
+let vid = await qqDynamicCoverVid(albumMid: albumMid),
+!vid.isEmpty
+else { return ""}
+return await qqMvURL(vid: vid)
+}
+
+/// QQ 封面地址里 M000 后面那段就是专辑 mid
+private static func qqAlbumMid(fromCover cover: String) -> String {
+guard let r = cover.range(of: "M000") else { return ""}
+let tail = cover[r.upperBound...]
+let mid = tail.prefix { $0.isLetter || $0.isNumber}
+return mid.count >= 10? String(mid): ""
+}
+
+private static func qqAlbumMid(songMid: String) async -> String {
+guard!songMid.isEmpty else { return ""}
+let d = await externalJSON(
+"https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg"
++ "?songmid=\(enc(songMid))&format=json"
++ "&platform=yqq.json&needNewCode=0",
+referer: "https://y.qq.com/", timeout: 6)
+let first = (d?["data"] as? [[String: Any]])?.first
+return (first?["album"] as? [String: Any])?["mid"] as? String?? ""
+}
+
+private static func qqMusicu(body: [String: Any]) async -> [String: Any]? {
+await externalJSON("https://u.y.qq.com/cgi-bin/musicu.fcg",
+referer: "https://y.qq.com/", body: body,
+timeout: 6)
+}
+
+private static func qqDynamicCoverVid(albumMid: String) async -> String? {
+let comm: [String: Any] = ["ct": 11, "cv": "1003006",
+"v": "1003006", "os_ver": "15",
+"phonetype": "24122RKC7C",
+"tmeAppID": "qqmusiclight",
+"nettype": "NETWORK_WIFI", "udid": "0"]
+let d = await qqMusicu(body: [
+"comm": comm,
+"request": ["method": "GetAlbumDetail",
+"module": "music.musichallAlbum.AlbumInfoServer",
+"param": ["albumMid": albumMid]]])
+let data = (d?["request"] as? [String: Any])?["data"]
+as? [String: Any]
+let basic = data?["basicInfo"] as? [String: Any]
+return (basic?["dynamicCoverVid"] as? String)?
+.trimmingCharacters(in:.whitespaces)
+}
+
+/// vid 换 mp4 地址（带签名约 6 小时）：720 宽那档优先，
+/// 画面 3:4 竖幅、中间是方形封面，播放页铺满裁中间。
+private static func qqMvURL(vid: String) async -> String {
+let d = await qqMusicu(body: [
+"comm": ["ct": 24, "cv": 0],
+"req": ["module": "music.stream.MvUrlProxy",
+"method": "GetMvUrls", "param": ["vids": [vid]]]])
+let byVid = (d?["req"] as? [String: Any])?["data"]
+as? [String: Any]
+let files = (byVid?[vid] as? [String: Any])?["mp4"]
+as? [[String: Any]]?? []
+var byType: [Int: String] = [:]
+for f in files {
+guard let type = (f["filetype"] as? NSNumber)?.intValue,
+let raw = (f["freeflow_url"] as? [String])?.first,
+webURL(raw)!= nil
+else { continue}
+byType[type] = raw.hasPrefix("http://")
+? "https://" + raw.dropFirst(7): raw
+}
+for type in [30, 20, 40, 10, 60] {
+if let url = byType[type] { return url}
+}
+return ""
+}
+
+// MARK: Apple Music 动态封面（专辑级）
+
+private static func appleWebToken() async -> String? {
+dynLock.lock()
+if let t = appleToken, t.exp > Date().addingTimeInterval(120) {
+dynLock.unlock()
+return t.value
+}
+dynLock.unlock()
+func text(_ s: String) async -> String? {
+guard let u = URL(string: s) else { return nil}
+var req = URLRequest(url: u)
+req.setValue(ua, forHTTPHeaderField: "User-Agent")
+req.timeoutInterval = 8
+guard let (data, _) = try? await URLSession.shared.data(for: req)
+else { return nil}
+return String(data: data, encoding:.utf8)
+}
+guard let home = await text("https://music.apple.com/us/browse"),
+let bundle = firstMatch(home, #"/assets/index[^"']*\.js"#),
+let js = await text("https://music.apple.com" + bundle),
+let token = firstMatch(
+js, #"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#)
+else { return nil}
+var exp = Date().addingTimeInterval(3600)
+let parts = token.split(separator: ".")
+if parts.count == 3 {
+var b64 = String(parts[1])
+.replacingOccurrences(of: "-", with: "+")
+.replacingOccurrences(of: "_", with: "/")
+while b64.count % 4!= 0 { b64 += "="}
+if let data = Data(base64Encoded: b64),
+let payload = (try? JSONSerialization.jsonObject(with: data))
+as? [String: Any],
+let e = (payload["exp"] as? NSNumber)?.doubleValue {
+exp = Date(timeIntervalSince1970: e)
+}
+}
+dynLock.lock()
+appleToken = (token, exp)
+dynLock.unlock()
+return token
+}
+
+private static func firstMatch(_ s: String, _ pattern: String) -> String? {
+guard let re = try? NSRegularExpression(pattern: pattern),
+let m = re.firstMatch(
+in: s, range: NSRange(s.startIndex..., in: s)),
+let r = Range(m.range, in: s)
+else { return nil}
+return String(s[r])
+}
+
+private static func appleGet(_ s: String, token: String) async
+-> [String: Any]? {
+guard let u = URL(string: s) else { return nil}
+var req = URLRequest(url: u)
+req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+req.setValue("https://music.apple.com", forHTTPHeaderField: "Origin")
+req.setValue("https://music.apple.com/", forHTTPHeaderField: "Referer")
+req.setValue(ua, forHTTPHeaderField: "User-Agent")
+req.timeoutInterval = 8
+guard let (data, _) = try? await URLSession.shared.data(for: req)
+else { return nil}
+return (try? JSONSerialization.jsonObject(with: data))
+as? [String: Any]
+}
+
+/// 对名：去空格标点、去括号里的版本字，大小写不分
+private static func dynNorm(_ s: String) -> String {
+var t = s.lowercased()
+for pair in [("（", "）"), ("(", ")"), (""), ("[", "]")] {
+while let a = t.range(of: pair.0),
+let b = t.range(of: pair.1,
+range: a.upperBound..<t.endIndex) {
+t.removeSubrange(a.lowerBound..<b.upperBound)
+}
+}
+return t.filter { $0.isLetter || $0.isNumber}
+}
+
+private static func appleDynamicCover(title: String,
+artist: String) async -> String {
+guard let token = await appleWebToken() else { return ""}
+let wantTitle = dynNorm(title)
+let wantArtist = dynNorm(artist)
+guard!wantTitle.isEmpty,!wantArtist.isEmpty else { return ""}
+for region in ["cn", "us", "hk", "tw"] {
+let term = enc(artist + " " + title)
+guard let d = await appleGet(
+"https://amp-api.music.apple.com/v1/catalog/\(region)/search"
++ "?term=\(term)&types=songs"
++ "&include%5Bsongs%5D=albums&limit=8&platform=web",
+token: token),
+let songs = ((d["results"] as? [String: Any])?["songs"]
+as? [String: Any])?["data"] as? [[String: Any]]
+else { continue}
+for s in songs {
+let attrs = s["attributes"] as? [String: Any]?? [:]
+let name = dynNorm(attrs["name"] as? String?? "")
+let singer = dynNorm(attrs["artistName"] as? String?? "")
+guard name == wantTitle,
+singer.contains(wantArtist)
+|| wantArtist.contains(singer),
+let albumId = (((s["relationships"]
+as? [String: Any])?["albums"] as? [String: Any])?["data"]
+as? [[String: Any]])?.first?["id"] as? String
+else { continue}
+guard let ad = await appleGet(
+"https://amp-api.music.apple.com/v1/catalog/\(region)"
++ "/albums/\(albumId)"
++ "?extend=editorialVideo&platform=web",
+token: token),
+let album = (ad["data"] as? [[String: Any]])?.first,
+let editorial = (album["attributes"]
+as? [String: Any])?["editorialVideo"]
+as? [String: Any]
+else { continue}
+// 方形优先，没有用竖版；这张专辑没有就看下一首对上的
+for shape in ["motionDetailSquare", "motionDetailTall"] {
+if let video = (editorial[shape] as? [String: Any])?["video"]
+as? String, webURL(video)!= nil {
+return video
+}
+}
+}
+}
+return ""
+}
 
     static func parseSongs(_ raw: Any?, source: String) -> [Song] {
         guard let list = raw as? [[String: Any]] else { return [] }
