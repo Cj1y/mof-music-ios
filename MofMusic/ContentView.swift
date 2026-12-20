@@ -6908,80 +6908,23 @@ struct VoiceOverlay: View {
     var body: some View {
         if voice.active {
             GeometryReader { geo in
-                let fontSize = min(max(geo.size.width * 0.086, 31), 43)
                 ZStack {
-                    Color.black.opacity(0.86)
+                    Color.black.opacity(0.55)
                         .ignoresSafeArea()
                     VStack {
+                        // 语音字和波形都在展开的岛里面，
+                        // 不再在屏幕下方另摆一套
                         VoiceIslandView(
-                            maxWidth: min(geo.size.width - 20, 370))
+                            tokens: tokens,
+                            maxWidth: geo.size.width - 22)
                             .padding(.top, 11)
-                            // 有灵动岛的机型：胶囊顶对准真岛
-                            // （屏顶 11），从岛的位置展开，
+                            // 有灵动岛的机型：顶对准真岛
+                            // （屏顶 11）贴硬件展开，
                             // 不是在岛下面另摆一个胶囊
                             .offset(y: geo.safeAreaInsets.top >= 50
                                     ? -geo.safeAreaInsets.top : 0)
                         Spacer()
                     }
-                    VStack(spacing: 0) {
-                        Spacer()
-                        // 字的位置固定：预留三行高、顶对齐，
-                        // 新词只往下长，已出的字不上下乱跳；
-                        // 词的身份只认第几个，识别改字不重播入场
-                        VoiceFlowLayout(lineSpacing: fontSize * 0.22) {
-                            ForEach(Array(tokens.enumerated()),
-                                    id: \.offset) { item in
-                                VoiceWordView(token: item.element,
-                                              fontSize: fontSize,
-                                              index: item.offset,
-                                              total: tokens.count)
-                                    .id(item.offset)
-                            }
-                        }
-                        .frame(maxWidth: .infinity,
-                               height: fontSize * 1.22 * 3
-                                   + fontSize * 0.22 * 2,
-                               alignment: .topLeading)
-                        .opacity(voice.cancelArmed ? 0.35 : 1)
-                        .padding(.horizontal, 26)
-                        Text(voice.cancelArmed
-                             ? "松手取消" : "松手结束 · 上滑取消")
-                            .font(.system(size: 12.5))
-                            .tracking(0.5)
-                            .foregroundColor(voice.cancelArmed
-                                ? Color.red.opacity(0.9)
-                                : Color.white.opacity(0.34))
-                            .padding(.top, 18)
-                        HStack(alignment: .center, spacing: 0) {
-                            ForEach(Array(voice.levels.enumerated()),
-                                    id: \.offset) { item in
-                                let boost = CGFloat(0.55 + 0.45 * sin(
-                                    Double(item.offset)
-                                    / Double(max(voice.levels.count - 1, 1))
-                                    * Double.pi))
-                                Capsule()
-                                    .fill(Color.white.opacity(
-                                        0.55 + 0.45 * min(
-                                            1, Double(item.element) * 1.6)))
-                                    .frame(
-                                        width: max(
-                                            2.4,
-                                            (geo.size.width - 52)
-                                            / CGFloat(voice.levels.count)
-                                            * 0.42),
-                                        height: max(
-                                            3.2,
-                                            item.element * boost * 68))
-                                    .frame(maxWidth: .infinity)
-                            }
-                        }
-                        .frame(height: 74)
-                        .padding(.horizontal, 26)
-                        .padding(.top, 10)
-                        .animation(.linear(duration: 0.08),
-                                   value: voice.levels)
-                    }
-                    .padding(.bottom, 96)
                 }
             }
             .transition(.opacity)
@@ -7076,55 +7019,141 @@ private struct VoiceFlowLayout: Layout {
     }
 }
 
-/// 灵动岛展开样子：语音时顶部黑胶囊展开，
-/// 左边波形、中间识别字、右边麦克风，弹簧展开收起。
+/// 灵动岛展开：和系统音乐岛展开一样大（整宽留 11 边），
+/// 上半实黑贴住硬件，下半自然过渡到透明液态玻璃，
+/// 中间没有分割线。语音字和波形都在岛里面。
 private struct VoiceIslandView: View {
     @ObservedObject var voice = VoiceInput.shared
-    var maxWidth: CGFloat = 340
+    var tokens: [String] = []
+    var maxWidth: CGFloat = 370
     @State private var expanded = false
+
+    /// 展开高照系统音乐岛
+    private let expandedHeight: CGFloat = 186
+    private var corner: CGFloat { expanded ? 44 : 18.5 }
+
     var body: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 2.5) {
-                ForEach(Array(voice.levels.suffix(7).enumerated()),
+        // 内容按展开尺寸排好，容器从真岛大小弹簧展开时
+        // 只是把内容露出来，字不重排、不跳
+        VStack(alignment: .leading, spacing: 0) {
+            // 顶行和硬件同高：左波形小标、右麦克风
+            HStack {
+                HStack(spacing: 2.5) {
+                    ForEach(Array(voice.levels.suffix(5).enumerated()),
+                            id: \.offset) { item in
+                        Capsule()
+                            .fill(Color.green)
+                            .frame(width: 3,
+                                   height: max(4, item.element * 22))
+                    }
+                }
+                .frame(width: 30, height: 24)
+                Spacer()
+                Image(systemName: "mic.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.green)
+            }
+            .frame(height: 30)
+            // 语音字：逐词模糊到清晰，固定三行高顶对齐
+            VoiceFlowLayout(lineSpacing: 5) {
+                ForEach(Array(tokens.enumerated()),
                         id: \.offset) { item in
-                    Capsule()
-                        .fill(Color.green)
-                        .frame(width: 3,
-                               height: max(4, item.element * 26))
+                    VoiceWordView(token: item.element,
+                                  fontSize: 25,
+                                  index: item.offset,
+                                  total: tokens.count)
+                        .id(item.offset)
                 }
             }
-            .frame(width: 42, height: 28)
-            Text(voice.text.isEmpty ? "正在听" : voice.text)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundColor(.white)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Image(systemName: "mic.fill")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundColor(.green)
+            .frame(maxWidth: .infinity, height: 92,
+                   alignment: .topLeading)
+            .opacity(voice.cancelArmed ? 0.35 : 1)
+            .padding(.top, 8)
+            Spacer(minLength: 0)
+            // 底行：波形 + 提示，都在玻璃那半里
+            HStack(alignment: .center, spacing: 12) {
+                HStack(alignment: .center, spacing: 0) {
+                    ForEach(Array(voice.levels.enumerated()),
+                            id: \.offset) { item in
+                        Capsule()
+                            .fill(Color.white.opacity(
+                                0.5 + 0.5 * min(
+                                    1, Double(item.element) * 1.6)))
+                            .frame(width: 2.6,
+                                   height: max(3, item.element * 30))
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+                Text(voice.cancelArmed
+                     ? "松手取消" : "松手结束 · 上滑取消")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(voice.cancelArmed
+                        ? Color.red.opacity(0.95)
+                        : Color.white.opacity(0.55))
+                    .fixedSize()
+            }
+            .frame(height: 32)
         }
-        .padding(.horizontal, 16)
-        // 先是真岛大小 126×37，再弹簧展开到整宽
+        .padding(.horizontal, 20)
+        .padding(.top, 6)
+        .padding(.bottom, 14)
+        .frame(width: maxWidth, height: expandedHeight,
+               alignment: .topLeading)
         .frame(width: expanded ? maxWidth : 126,
-               height: expanded ? 56 : 37)
-        .background(Color.black, in: Capsule())
-        .clipShape(Capsule())
-        .overlay(Capsule().stroke(
-            LinearGradient(
-                colors: [Color.white.opacity(0.35),
-                         Color.green.opacity(0.25),
-                         Color.white.opacity(0.08)],
-                startPoint: .topLeading, endPoint: .bottomTrailing),
-            lineWidth: 0.8))
-        .shadow(color: .black.opacity(0.6), radius: 22, y: 8)
-        .opacity(expanded ? 1 : 0.95)
+               height: expanded ? expandedHeight : 37,
+               alignment: .top)
+        .background { islandBackground }
+        .clipShape(RoundedRectangle(cornerRadius: corner,
+                                    style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: corner,
+                             style: .continuous)
+                .stroke(LinearGradient(
+                    colors: [Color.white.opacity(0.22),
+                             Color.white.opacity(0.05)],
+                    startPoint: .top, endPoint: .bottom),
+                        lineWidth: 0.8)
+        }
+        .shadow(color: .black.opacity(0.45), radius: 24, y: 10)
         .onAppear {
-            withAnimation(.spring(response: 0.42,
-                                  dampingFraction: 0.78)) {
+            withAnimation(.spring(response: 0.46,
+                                  dampingFraction: 0.82)) {
                 expanded = true
             }
         }
         .animation(.linear(duration: 0.08), value: voice.levels)
+    }
+
+    /// 上实黑、下透明玻璃，渐变自然过渡、无分割线：
+    /// 黑从顶部实心慢慢变透，玻璃材质只在下半慢慢显出来
+    private var islandBackground: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: corner,
+                             style: .continuous)
+                .fill(LinearGradient(
+                    stops: [
+                        .init(color: .black, location: 0),
+                        .init(color: .black, location: 0.38),
+                        .init(color: .black.opacity(
+                            expanded ? 0.55 : 1), location: 0.68),
+                        .init(color: .black.opacity(
+                            expanded ? 0.18 : 1), location: 1),
+                    ],
+                    startPoint: .top, endPoint: .bottom))
+            RoundedRectangle(cornerRadius: corner,
+                             style: .continuous)
+                .fill(.ultraThinMaterial)
+                .mask {
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0.3),
+                            .init(color: .white.opacity(0.55),
+                                  location: 0.72),
+                            .init(color: .white, location: 1),
+                        ],
+                        startPoint: .top, endPoint: .bottom)
+                }
+                .opacity(expanded ? 1 : 0)
+        }
     }
 }
