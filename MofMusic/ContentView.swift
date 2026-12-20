@@ -6502,22 +6502,31 @@ struct CoverLyrics: View {
             attributes: [.font: font], context: nil)
         return max(Int(ceil(rect.height / font.lineHeight - 0.01)), 1)
     }
+    /// 前奏三点第 i 颗亮不亮：按播到第一句的进度三等分
+    private func introDotLit(_ i: Int) -> Bool {
+        guard let first = player.lyrics.first, first.time > 0 else {
+            return true
+        }
+        return clock.time >= first.time * Double(i + 1) / 3
+    }
     var body: some View {
         let idx = player.lyrics.lastIndex { $0.time <= clock.time }
         VStack(alignment: state.lyricLeft ? .leading : .center,
                spacing: min(max(screenHeight * 0.022, 14), 22)) {
             if idx == nil {
-                // 前奏/歌词还没到：先摆歌名，第一句在下面等着，
-                // 不留一片空白看着像卡住（照空间前奏显示歌名）
-                if let song = player.current {
-                    Text(song.title)
-                        .font(.system(size: fontSize(for: song.title,
-                                                     translation: ""),
-                                      weight: .heavy))
-                        .foregroundStyle(.white)
-                        .multilineTextAlignment(state.lyricLeft ? .leading : .center)
-                        .fixedSize(horizontal: false, vertical: true)
+                // 前奏：第一行三点，第一句放第二行等着，
+                // 不留一片空白看着像卡住。三点按前奏进度
+                // 一颗一颗亮，唱到第一句正好全亮。
+                HStack(spacing: 10) {
+                    ForEach(0..<3, id: \.self) { i in
+                        Circle()
+                            .fill(.white.opacity(
+                                introDotLit(i) ? 1 : 0.32))
+                            .frame(width: 9, height: 9)
+                    }
                 }
+                .frame(height: fontSize(for: player.lyrics.first?.text ?? "",
+                                        translation: ""))
                 if let first = player.lyrics.first {
                     lineView(first, active: false)
                 }
@@ -6598,6 +6607,23 @@ struct ImmersiveLyrics: View {
             // 身份按歌词行号定：换句时每行还是它自己，
             // 位置/大小/淡度一起动画上滚，顶行淡出、底行淡入
             ZStack(alignment: .top) {
+                // 前奏：第一行三点，第一句在第二行，
+                // 三点按前奏进度一颗一颗亮
+                if player.lyrics.lastIndex(where: { $0.time <= clock.time }) == nil,
+                   let first = player.lyrics.first {
+                    HStack(spacing: 10) {
+                        ForEach(0..<3, id: \.self) { i in
+                            Circle()
+                                .fill(.white.opacity(
+                                    first.time <= 0
+                                        || clock.time >= first.time
+                                            * Double(i + 1) / 3
+                                        ? 1 : 0.32))
+                                .frame(width: 9, height: 9)
+                        }
+                    }
+                    .frame(height: rowH)
+                }
                 ForEach(Array((idx - 2)...(idx + 8)), id: \.self) { k in
                     if k >= 0, k < player.lyrics.count {
                         lineView(player.lyrics[k], offset: k - idx,
