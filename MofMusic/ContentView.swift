@@ -1910,6 +1910,11 @@ struct HomeView: View {
                                                     cover: likedCardCover,
                                                     songs: likedCardSongs)
                                         }
+                                        if !state.recent.isEmpty {
+                                            bigCard(title: "最近播放",
+                                                    cover: state.recent.first?.cover ?? "",
+                                                    songs: state.recent)
+                                        }
                                         if neteaseAccount != nil {
                                             bigCard(title: "每日推荐",
                                                     cover: dailySongs.first?.cover ?? "",
@@ -1939,7 +1944,7 @@ struct HomeView: View {
                                 .padding(.horizontal, -16)
                             }
                             HStack(alignment: .center) {
-                                SectionHead(title: "今日推荐", count: "\(recommend.count) 首",
+                                SectionHead(title: "歌曲推荐", count: "\(recommend.count) 首",
                                             countBesideTitle: true)
                                 Spacer()
                                 if !recommend.isEmpty {
@@ -2084,6 +2089,8 @@ struct HomeView: View {
     private func bigCardLabel(title: String, cover: String) -> some View {
         ZStack(alignment: .bottomLeading) {
             CoverImage(url: cover, size: 280, cornerRadius: 18)
+                .frame(width: 220, height: 280)
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             LinearGradient(
                 stops: [
                     .init(color: .clear, location: 0.48),
@@ -2093,7 +2100,9 @@ struct HomeView: View {
                 endPoint: .bottom
             )
             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-            Text(title)
+            Text(title.replacingOccurrences(of: "#", with: "")
+                    .replacingOccurrences(of: "＃", with: "")
+                    .trimmingCharacters(in: .whitespaces))
                 .font(.system(size: 20, weight: .semibold))
                 .foregroundStyle(.white)
                 .lineLimit(2)
@@ -2101,7 +2110,7 @@ struct HomeView: View {
                 .shadow(color: .black.opacity(0.35), radius: 4, y: 1)
                 .padding(18)
         }
-        .frame(width: 280, height: 280, alignment: .bottomLeading)
+        .frame(width: 220, height: 280, alignment: .bottomLeading)
         .shadow(color: .black.opacity(0.08), radius: 12, y: 6)
     }
     /// 网易云登录后拿首页大图那几份：我喜欢/每日推荐/
@@ -2130,9 +2139,11 @@ struct HomeView: View {
         async let daily = NeteaseDirect.dailySongs(account: account)
         async let radar = NeteaseDirect.privateRadar(account: account)
         async let roam = NeteaseDirect.personalRoam(account: account)
-        async let similar: [Song] = seed.isEmpty ? []
-            : await NeteaseDirect.similarSongs(account: account,
-                                               seedId: seed)
+        async let similar: [Song] = {
+            if seed.isEmpty { return [] }
+            return await NeteaseDirect.similarSongs(account: account,
+                                                    seedId: seed)
+        }()
         async let liked: [Song] = {
             let pls = await ProviderAPI.playlists(account: account)
             guard let pl = pls.first(where: { $0.liked }) else {
@@ -2141,7 +2152,11 @@ struct HomeView: View {
             return await ProviderAPI.playlistSongs(account: account,
                                                   playlist: pl)
         }()
-        let (d, r, ro, si, li) = await (daily, radar, roam, similar, liked)
+        let d = await daily
+        let r = await radar
+        let ro = await roam
+        let si = await similar
+        let li = await liked
         guard extrasKey == key else { return }
         if !li.isEmpty { accountLikedSongs = li }
         if !d.isEmpty { dailySongs = d }
