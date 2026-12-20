@@ -2707,6 +2707,12 @@ final class Player: ObservableObject {
     /// 摘耳机时是不是正在播：是才记下，戴上才恢复；
     /// 本来就暂停的不许戴上自己响。
     private var pausedByHeadphoneRemoval = false
+    /// 锁屏沉浸动态封面：备好的系统动态封面（方形/3:4），
+    /// lockArtworkID 对上当前歌和动态封面地址才挂到锁屏信息上，
+    /// 切歌/换源先清掉，不把上一首的动态封面挂到下一首。
+    private var lockArtworkTask: Task<Void, Never>?
+    private var lockArtworkID: String = ""
+    private var lockArtworkInfo: [String: Any] = [:]
 
     init() {
         setupRemoteCommands()
@@ -2796,10 +2802,11 @@ final class Player: ObservableObject {
         guard let song = current else { return }
         dynamicCoverKey = song.key
         dynamicCoverURL = ""
+        clearLockArtwork()
         Task {
             let url = await API.dynamicCover(song: song)
             if self.current?.key == song.key {
-                self.dynamicCoverURL = url
+                self.applyDynamicCover(song: song, url: url)
             }
         }
         Task {
@@ -2916,10 +2923,11 @@ final class Player: ObservableObject {
         if dynamicCoverKey != song.key {
             dynamicCoverKey = song.key
             dynamicCoverURL = ""
+            clearLockArtwork()
             Task {
                 let url = await API.dynamicCover(song: song)
                 if self.current?.key == song.key {
-                    self.dynamicCoverURL = url
+                    self.applyDynamicCover(song: song, url: url)
                 }
             }
             // 静态封面也按所选播放音源匹配，认到就换当前歌封面
@@ -3325,6 +3333,12 @@ final class Player: ObservableObject {
             MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
         ]
+        // 锁屏沉浸动态封面备好了就一起挂上；这函数会被封面
+        // 匹配等事反复调，不带上动态封面会被这次重写冲掉。
+        if dynamicCoverKey == song.key,
+           lockArtworkID == song.key + "|" + dynamicCoverURL {
+            for (k, v) in lockArtworkInfo { info[k] = v }
+        }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         // 告诉系统现在在播，耳机单击才知道该发暂停还是恢复
         MPNowPlayingInfoCenter.default().playbackState =
@@ -3357,6 +3371,284 @@ final class Player: ObservableObject {
                     }
                 }
             }
+        }
+    }
+
+    // MARK: 锁屏沉浸动态封面
+
+    /// 动态封面地址到手：播放页照旧用，锁屏另备一份系统
+    /// 动态封面（MPMediaItemAnimatedArtwork，iOS 26 起）。
+    /// 系统只认本机文件、不认远程地址，所以后台把视频下到
+    /// 本机，方形（1:1）和竖版（3:4）两版都备：原视频比例
+    /// 对上的直接用，另一版居中裁出来。备好挂到锁屏信息上，
+    /// 锁屏点封面就能沉浸全屏动；没动态封面/老系统照旧静态。
+    private func applyDynamicCover(song: Song, url: String) {
+        dynamicCoverURL = url
+        prepareLockArtwork(song: song, urlString: url)
+    }
+
+    private func clearLockArtwork() {
+        lockArtworkTask?.cancel()
+        lockArtworkTask = nil
+        lockArtworkID = ""
+        lockArtworkInfo = [:]
+        if #available(iOS 26.0, *),
+           var now = MPNowPlayingInfoCenter.default().nowPlayingInfo {
+            now.removeValue(
+                forKey: MPNowPlayingInfoProperty1x1AnimatedArtwork)
+            now.removeValue(
+                forKey: MPNowPlayingInfoProperty3x4AnimatedArtwork)
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = now
+        }
+    }
+
+    private func prepareLockArtwork(song: Song, urlString: String) {
+        let id = song.key + "|" + urlString
+        if lockArtworkID == id, !lockArtworkInfo.isEmpty { return }
+        lockArtworkTask?.cancel()
+        lockArtworkID = id
+        lockArtworkInfo = [:]
+        guard !urlString.isEmpty,
+              let remote = API.webURL(urlString) else { return }
+        guard #available(iOS 26.0, *) else { return }
+        let supported = MPNowPlayingInfoCenter
+            .supportedAnimatedArtworkKeys
+        guard !supported.isEmpty else { return }
+        lockArtworkTask = Task(priority: .utility) { [weak self] in
+            let info = await Self.makeLockArtwork(
+                song: song, remote: remote, supported: supported)
+            guard !Task.isCancelled, !info.isEmpty,
+                  let self, self.current?.key == song.key,
+                  self.lockArtworkID == id,
+                  self.dynamicCoverURL == urlString else { return }
+            self.lockArtworkInfo = info
+            guard var now = MPNowPlayingInfoCenter.default()
+                .nowPlayingInfo else { return }
+            for (k, v) in info { now[k] = v }
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = now
+        }
+    }
+
+    @available(iOS 26.0, *)
+    private nonisolated static func makeLockArtwork(
+        song: Song, remote: URL, supported: [String]
+    ) async -> [String: Any] {
+        let fm = FileManager.default
+        guard let caches = fm.urls(for: .cachesDirectory,
+                                   in: .userDomainMask).first
+        else { return [:] }
+        let dir = caches.appendingPathComponent(
+            "LockAnimatedArtwork", isDirectory: true)
+        try? fm.createDirectory(at: dir,
+                                withIntermediateDirectories: true)
+        let digest = SHA256.hash(
+            data: Data((song.key + "|" + remote.absoluteString).utf8))
+        let hash = digest.map { String(format: "%02x", $0) }
+            .joined().prefix(24)
+        let isHLS = remote.pathExtension.lowercased() == "m3u8"
+        let ext = ["mp4", "mov", "m4v"].contains(
+            remote.pathExtension.lowercased())
+            ? remote.pathExtension.lowercased() : "mp4"
+        let sourceFile = dir.appendingPathComponent(
+            "\(hash)-source.\(ext)")
+        // HLS 不能直接下成一个文件，留远程地址走导出裁切；
+        // mp4 先下到本机，比例对上的那版直接用原文件。
+        let assetURL: URL
+        if isHLS {
+            assetURL = remote
+        } else {
+            guard await downloadLockVideo(remote: remote,
+                                          to: sourceFile)
+            else { return [:] }
+            assetURL = sourceFile
+        }
+        let asset = AVURLAsset(url: assetURL)
+        guard let track = try? await asset.loadTracks(
+                withMediaType: .video).first,
+              let natural = try? await track.load(.naturalSize),
+              natural.width > 0, natural.height > 0,
+              let preferred = try? await track.load(
+                .preferredTransform)
+        else { return [:] }
+        let fps = (try? await track.load(.nominalFrameRate)) ?? 0
+        let duration = (try? await asset.load(.duration)) ?? .zero
+        let hasAudio = !((try? await asset.loadTracks(
+            withMediaType: .audio)) ?? []).isEmpty
+        let shown = CGRect(origin: .zero, size: natural)
+            .applying(preferred)
+        let aspect = abs(shown.width) / max(abs(shown.height), 1)
+        let variants: [(key: String, name: String, size: CGSize)] = [
+            (MPNowPlayingInfoProperty1x1AnimatedArtwork,
+             "square", CGSize(width: 720, height: 720)),
+            (MPNowPlayingInfoProperty3x4AnimatedArtwork,
+             "tall", CGSize(width: 720, height: 960)),
+        ]
+        var info: [String: Any] = [:]
+        for variant in variants where supported.contains(variant.key) {
+            if Task.isCancelled { return [:] }
+            let targetAspect = variant.size.width / variant.size.height
+            // 原文件能直接用的条件：本机文件、比例对上、帧率
+            // 不超 60、没声音轨（动态封面不该带声）
+            let direct = !isHLS && !hasAudio && fps <= 60.5
+                && abs(aspect - targetAspect) < 0.03
+            let file = direct ? sourceFile
+                : dir.appendingPathComponent(
+                    "\(hash)-\(variant.name).mp4")
+            if !direct {
+                let ready = ((try? fm.attributesOfItem(
+                    atPath: file.path)[.size] as? NSNumber)?
+                    .int64Value ?? 0) > 10_000
+                if !ready {
+                    let ok = await exportLockVideo(
+                        asset: asset, track: track, natural: natural,
+                        preferred: preferred, fps: fps,
+                        duration: duration, target: variant.size,
+                        to: file)
+                    if !ok { continue }
+                }
+            }
+            let preview = lockPreviewImage(file: file)
+            info[variant.key] = MPMediaItemAnimatedArtwork(
+                artworkID: song.key + "-" + variant.name,
+                previewImageRequestHandler: { _ in preview },
+                videoAssetFileURLRequestHandler: { _ in file })
+        }
+        pruneLockArtwork(dir: dir, keepPrefix: String(hash))
+        return info
+    }
+
+    private nonisolated static func downloadLockVideo(
+        remote: URL, to file: URL
+    ) async -> Bool {
+        let fm = FileManager.default
+        let size = ((try? fm.attributesOfItem(atPath: file.path)[.size]
+            as? NSNumber)?.int64Value ?? 0)
+        if size > 10_000 { return true }
+        var req = URLRequest(url: remote)
+        req.setValue(API.ua, forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 25
+        guard let (tmp, resp) = try? await URLSession.shared
+                .download(for: req),
+              let http = resp as? HTTPURLResponse,
+              http.statusCode == 200,
+              !(http.mimeType ?? "").contains("text/html"),
+              !(http.mimeType ?? "").contains("json")
+        else { return false }
+        let got = ((try? fm.attributesOfItem(atPath: tmp.path)[.size]
+            as? NSNumber)?.int64Value ?? 0)
+        guard got > 10_000, got < 60_000_000 else { return false }
+        try? fm.removeItem(at: file)
+        return (try? fm.moveItem(at: tmp, to: file)) != nil
+    }
+
+    /// 居中裁成目标比例导出（只留画面、最多 30 秒、最高 30 帧），
+    /// 方形封面裁出 3:4 竖版、竖版裁出方形，锁屏沉浸才有竖版用。
+    private nonisolated static func exportLockVideo(
+        asset: AVURLAsset, track: AVAssetTrack, natural: CGSize,
+        preferred: CGAffineTransform, fps: Float,
+        duration: CMTime, target: CGSize, to file: URL
+    ) async -> Bool {
+        let seconds = duration.seconds
+        let clip = seconds.isFinite && seconds > 0
+            ? min(seconds, 30) : 10
+        let range = CMTimeRange(
+            start: .zero,
+            duration: CMTime(seconds: clip, preferredTimescale: 600))
+        let comp = AVMutableComposition()
+        guard let compTrack = comp.addMutableTrack(
+                withMediaType: .video,
+                preferredTrackID: kCMPersistentTrackID_Invalid),
+              (try? compTrack.insertTimeRange(
+                range, of: track, at: .zero)) != nil
+        else { return false }
+        let shown = CGRect(origin: .zero, size: natural)
+            .applying(preferred)
+        let scale = max(target.width / max(abs(shown.width), 1),
+                        target.height / max(abs(shown.height), 1))
+        let center = CGPoint(x: shown.midX * scale,
+                             y: shown.midY * scale)
+        let transform = preferred
+            .concatenating(CGAffineTransform(
+                scaleX: scale, y: scale))
+            .concatenating(CGAffineTransform(
+                translationX: target.width / 2 - center.x,
+                y: target.height / 2 - center.y))
+        let layer = AVMutableVideoCompositionLayerInstruction(
+            assetTrack: compTrack)
+        layer.setTransform(transform, at: .zero)
+        let instruction = AVMutableVideoCompositionInstruction()
+        instruction.timeRange = range
+        instruction.layerInstructions = [layer]
+        let composition = AVMutableVideoComposition()
+        composition.renderSize = target
+        let rate = fps > 0 ? min(max(Int32(fps.rounded()), 1), 30) : 30
+        composition.frameDuration = CMTime(value: 1, timescale: rate)
+        composition.instructions = [instruction]
+        guard let session = AVAssetExportSession(
+                asset: comp,
+                presetName: AVAssetExportPresetHighestQuality)
+        else { return false }
+        let tmp = file.appendingPathExtension("tmp.mp4")
+        try? FileManager.default.removeItem(at: tmp)
+        session.videoComposition = composition
+        session.outputURL = tmp
+        session.outputFileType = .mp4
+        await withCheckedContinuation { cont in
+            session.exportAsynchronously { cont.resume() }
+        }
+        let fm = FileManager.default
+        let size = ((try? fm.attributesOfItem(atPath: tmp.path)[.size]
+            as? NSNumber)?.int64Value ?? 0)
+        guard session.status == .completed, size > 10_000 else {
+            try? fm.removeItem(at: tmp)
+            return false
+        }
+        try? fm.removeItem(at: file)
+        return (try? fm.moveItem(at: tmp, to: file)) != nil
+    }
+
+    /// 预览图用视频第一帧，系统加载视频/低电量时先摆这张。
+    private nonisolated static func lockPreviewImage(
+        file: URL
+    ) -> UIImage? {
+        let generator = AVAssetImageGenerator(
+            asset: AVURLAsset(url: file))
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 720, height: 960)
+        guard let cg = try? generator.copyCGImage(
+            at: .zero, actualTime: nil) else { return nil }
+        return UIImage(cgImage: cg)
+    }
+
+    /// 锁屏动态封面缓存别越攒越大：当前这首留着，
+    /// 其余按最近用的留、总量封顶 150MB，旧的删。
+    private nonisolated static func pruneLockArtwork(
+        dir: URL, keepPrefix: String
+    ) {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: [
+                .fileSizeKey, .contentModificationDateKey])
+        else { return }
+        let sorted = files.sorted {
+            let a = (try? $0.resourceValues(
+                forKeys: [.contentModificationDateKey]))?
+                .contentModificationDate ?? .distantPast
+            let b = (try? $1.resourceValues(
+                forKeys: [.contentModificationDateKey]))?
+                .contentModificationDate ?? .distantPast
+            return a > b
+        }
+        var total: Int64 = 0
+        for f in sorted {
+            let size = Int64((try? f.resourceValues(
+                forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+            if f.lastPathComponent.hasPrefix(keepPrefix) {
+                total += size
+                continue
+            }
+            total += size
+            if total > 150_000_000 { try? fm.removeItem(at: f) }
         }
     }
 
