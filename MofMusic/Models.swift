@@ -2199,6 +2199,9 @@ final class Player: ObservableObject {
         set { if abs(clock.duration - newValue) > 0.01 { clock.duration = newValue } }
     }
     @Published var mode: PlayMode = .sequence
+    /// 播放列表摆的顺序变了就 +1（切模式/重新打乱/换队列），
+    /// 播放列表靠它只重摆当前歌附近，不整单一次全画。
+    @Published var queueOrderVersion = 0
     @Published var lyrics: [LyricLine] = []
     /// 当前歌的动态封面视频地址，空就是没有，播放页用静态封面
     @Published var dynamicCoverURL: String = ""
@@ -2331,6 +2334,7 @@ final class Player: ObservableObject {
     func play(song: Song) { play(songs: [song], startAt: 0) }
 
     private func rebuildShuffle() {
+        queueOrderVersion += 1
         shuffleOrder = Array(queue.indices).shuffled()
         // 当前歌放随机单第二位，前面留一首当上一首：
         // 打开播放列表定位当前时，上一首下一首都能看到。
@@ -2353,8 +2357,10 @@ final class Player: ObservableObject {
     /// 直接定播放模式（语音用）：随机就当场打乱一份固定顺序，
     /// 顺序/单曲回默认排序，播放列表跟着变。
     func setMode(_ newMode: PlayMode) {
+        let changed = mode != newMode
         mode = newMode
         if newMode == .shuffle { rebuildShuffle() }
+        else if changed { queueOrderVersion += 1 }
     }
 
     /// 本地缓存文件：有且够大才算数；太小的是坏文件，删掉走网络

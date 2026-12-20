@@ -1262,6 +1262,155 @@ struct SongCardList: View {
     }
 }
 
+/// 播放列表专用：切模式换顺序时不整单一次全画。
+/// 先只摆当前歌附近几十首，马上能上下滑；滑到离已摆
+/// 边缘还十几首时就提前往那个方向补一大段，滚动跟得上；
+/// 同时后台静默一小段一小段往两边补，直到整单摆完。
+/// 没摆到的地方用等高空位顶着（每首固定 68 + 分隔线 1），
+/// 总高度从一开始就是整单高度，补行时空位同步缩掉，
+/// 列表不跳、滚动位置不漂，定位当前歌一次就准。
+struct QueueWindowList: View {
+    @EnvironmentObject var state: AppState
+    @EnvironmentObject var player: Player
+    /// 原队列的歌，order 是摆的顺序（存原下标）
+    let songs: [Song]
+    let order: [Int]
+    /// 当前歌在摆的顺序里的位置
+    let currentPos: Int
+    /// 顺序版本：变了就只重摆当前歌附近
+    let version: Int
+    var onTapIndex: (Int) -> Void
+    /// 顺序变了、附近重摆好之后回调，父层再定位当前歌
+    var onOrderReset: () -> Void = {}
+
+    /// 先摆当前歌上下各多少首
+    private static let nearRadius = 28
+    /// 滑到离边缘剩多少首就提前补
+    private static let scrollLead = 16
+    /// 滚动时一次往那个方向补多少首
+    private static let scrollChunk = 64
+    /// 静默补：每隔多久往两边各补多少首
+    private static let silentChunk = 20
+
+    @State private var low: Int
+    @State private var high: Int
+    @State private var seenVersion: Int
+
+    init(songs: [Song], order: [Int], currentPos: Int, version: Int,
+         onTapIndex: @escaping (Int) -> Void,
+         onOrderReset: @escaping () -> Void = {}) {
+        self.songs = songs
+        self.order = order
+        self.currentPos = currentPos
+        self.version = version
+        self.onTapIndex = onTapIndex
+        self.onOrderReset = onOrderReset
+        let count = order.count
+        let pos = min(max(0, currentPos), max(0, count - 1))
+        _low = State(initialValue: max(0, pos - Self.nearRadius))
+        _high = State(initialValue: min(count, pos + Self.nearRadius + 1))
+        _seenVersion = State(initialValue: version)
+    }
+
+    private var count: Int { order.count }
+
+    private func songAt(_ i: Int) -> Song? {
+        guard order.indices.contains(i),
+              songs.indices.contains(order[i]) else { return nil }
+        return songs[order[i]]
+    }
+
+    var body: some View {
+        LazyVStack(spacing: 0) {
+            if low > 0 {
+                Color.clear.frame(height: CGFloat(low) * 69)
+            }
+            ForEach(low..<high, id: \.self) { i in
+                if let song = songAt(i) {
+                    SongRow(song: song)
+                        .frame(height: 68)
+                        .id(i)
+                        .onTapGesture { onTapIndex(i) }
+                        .onAppear {
+                            API.warmVisible(song)
+                            expandForScroll(visible: i)
+                        }
+                        .contextMenu {
+                            Button(state.isFavorite(song)
+                                   ? "取消收藏" : "收藏到歌单") {
+                                state.toggleFavorite(song)
+                            }
+                            ForEach(Array(state.localPlaylists
+                                        .enumerated()),
+                                    id: \.offset) { _, pl in
+                                Button("添加到 \(pl.name)") {
+                                    state.addToLocalPlaylist(pl.id,
+                                                             song: song)
+                                }
+                            }
+                        }
+                    if i < count - 1 {
+                        Rectangle().fill(G.line)
+                            .frame(height: 1)
+                            .padding(.leading, 76)
+                    }
+                }
+            }
+            if high < count {
+                Color.clear.frame(
+                    height: CGFloat(count - high) * 69 - 1)
+            }
+        }
+        .padding(.vertical, 6).padding(.horizontal, 4)
+        .background(G.card)
+        .overlay {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(G.line, lineWidth: 1)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 20,
+                                    style: .continuous))
+        .onAppear {
+            // 关掉期间换了顺序/当前歌跑出已摆范围，打开先摆附近
+            if seenVersion != version
+                || !(low <= currentPos && currentPos < high) {
+                resetWindow()
+            }
+        }
+        .onChange(of: version) { _ in
+            resetWindow()
+            DispatchQueue.main.async { onOrderReset() }
+        }
+        // 静默依次补完整个列表：一小段一小段，不抢滚动
+        .task(id: version) {
+            while low > 0 || high < count {
+                try? await Task.sleep(
+                    nanoseconds: 100_000_000)
+                if Task.isCancelled { return }
+                low = max(0, low - Self.silentChunk)
+                high = min(count, high + Self.silentChunk)
+            }
+        }
+    }
+
+    private func resetWindow() {
+        seenVersion = version
+        let pos = min(max(0, currentPos), max(0, count - 1))
+        low = max(0, pos - Self.nearRadius)
+        high = min(count, pos + Self.nearRadius + 1)
+    }
+
+    /// 滚动提前补：看见的行离已摆边缘还剩十几首，
+    /// 就往那个方向先补一大段，手指滑到之前行已摆好。
+    private func expandForScroll(visible i: Int) {
+        if i < low + Self.scrollLead, low > 0 {
+            low = max(0, low - Self.scrollChunk)
+        }
+        if i >= high - Self.scrollLead, high < count {
+            high = min(count, high + Self.scrollChunk)
+        }
+    }
+}
+
 struct SectionHead: View {
     let title: String
     var count: String = ""
@@ -4715,16 +4864,25 @@ struct PlayerView: View {
                 ScrollViewReader { proxy in
                 ScrollView {
                     // 随机播放列表摆打乱顺序，顺序播放回默认排序；
-                    // 点歌按打乱顺序对应的原下标跳
-                    SongCardList(songs: player.displayQueue,
-                                 showPlayer: .constant(false),
-                                 onTapIndex: { i in
-                                     let order = player.queueOrder
-                                     if order.indices.contains(i) {
-                                         player.jump(to: order[i])
-                                     }
-                                     showQueue = false
-                                 })
+                    // 点歌按打乱顺序对应的原下标跳。切模式不整单
+                    // 一次全画：先摆当前歌附近，滚动提前补，
+                    // 后台静默依次补完（见 QueueWindowList）。
+                    QueueWindowList(
+                        songs: player.queue,
+                        order: player.queueOrder,
+                        currentPos: player.queueOrder
+                            .firstIndex(of: player.index) ?? 0,
+                        version: player.queueOrderVersion,
+                        onTapIndex: { i in
+                            let order = player.queueOrder
+                            if order.indices.contains(i) {
+                                player.jump(to: order[i])
+                            }
+                            showQueue = false
+                        },
+                        onOrderReset: {
+                            scrollQueueToCurrent(proxy)
+                        })
                         .padding(.horizontal, 16).padding(.top, 12)
                         .padding(.bottom, 84)
                 }
@@ -4733,9 +4891,9 @@ struct PlayerView: View {
                     // 播放模式在播放列表底部悬浮（照网页位置），
                     // 系统真玻璃，播放页控件栏不放模式键
                     Button {
-                        withAnimation(.easeInOut(duration: 0.25)) {
-                            player.cycleMode()
-                        }
+                        // 不带动画切：顺序一换只重摆附近几十首，
+                        // 带动画会让整列跟着动、更卡
+                        player.cycleMode()
                     } label: {
                         Text(player.mode.rawValue)
                             .font(.system(size: 15, weight: .semibold))
@@ -4747,10 +4905,12 @@ struct PlayerView: View {
                 }
                 .navigationTitle("播放列表").navigationBarTitleDisplayMode(.inline)
                 // 打开定位当前歌居中，上一首下一首都能看到；
-                // 切模式列表顺序变了，再定位一次当前歌
-                .onAppear { scrollQueueToCurrent(proxy, animated: false) }
-                .onChange(of: player.mode) { _ in
-                    scrollQueueToCurrent(proxy, animated: true)
+                // 切模式顺序变了，由列表重摆好附近后回调定位
+                .onAppear {
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 0.08) {
+                        scrollQueueToCurrent(proxy)
+                    }
                 }
                 }
             }
@@ -4763,27 +4923,15 @@ struct PlayerView: View {
 
 
     /// 播放列表定位当前歌：按当前摆的顺序找位置，滚到居中，
-    /// 上一首下一首都能看到。等列表画出来再滚，懒加载远处行
-    /// 第一次滚不准，再补滚一次定住。
-    private func scrollQueueToCurrent(_ proxy: ScrollViewProxy,
-                                      animated: Bool) {
+    /// 上一首下一首都能看到。没摆到的地方有等高空位顶着，
+    /// 总高度一开始就准，一次滚到位，不再补滚抢用户滑动。
+    private func scrollQueueToCurrent(_ proxy: ScrollViewProxy) {
         let order = player.queueOrder
         guard let pos = order.firstIndex(of: player.index) else { return }
-        for delay in [0.08, 0.35] {
-            DispatchQueue.main.asyncAfter(
-                deadline: .now() + delay) {
-                if animated && delay < 0.2 {
-                    withAnimation(.easeInOut(duration: 0.25)) {
-                        proxy.scrollTo(pos, anchor: .center)
-                    }
-                } else {
-                    var transaction = Transaction()
-                    transaction.animation = nil
-                    withTransaction(transaction) {
-                        proxy.scrollTo(pos, anchor: .center)
-                    }
-                }
-            }
+        var transaction = Transaction()
+        transaction.animation = nil
+        withTransaction(transaction) {
+            proxy.scrollTo(pos, anchor: .center)
         }
     }
 
