@@ -853,12 +853,12 @@ struct MiniPlayer: View {
                 }
                 .id(song.key)
                 .offset(x: infoDragX)
-                .opacity(1 - min(abs(infoDragX) / 220, 0.45))
+                .opacity(Double(1 - min(abs(infoDragX) / 220, 0.45)))
                 .transition(.asymmetric(
                     insertion: .move(edge: swipeDirection < 0
-                        ? .trailing : .leading).combined(with: .opacity),
+                        ? Edge.trailing : Edge.leading).combined(with: .opacity),
                     removal: .move(edge: swipeDirection < 0
-                        ? .leading : .trailing).combined(with: .opacity)))
+                        ? Edge.leading : Edge.trailing).combined(with: .opacity)))
                 Spacer()
                 Button { player.toggle() } label: {
                     PlayPauseIcon(isPlaying: player.isPlaying, size: 20)

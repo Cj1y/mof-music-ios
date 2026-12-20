@@ -128,7 +128,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             }
         default:
             completionHandler(
-                INIntentResponse(code: .failure, userActivity: nil))
+                INIntentResponse(code: .unspecified, userActivity: nil))
         }
     }
 
