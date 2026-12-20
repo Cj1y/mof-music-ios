@@ -7247,6 +7247,6 @@ private struct VoiceIslandView: View {
         }
         return [0, anchor, 0.45, 0.55, 0.65, 0.75, 0.855, 1]
             .map { .init(color: .black.opacity(opacity(at: $0)),
-                         location: $0) }
+                         location: CGFloat($0)) }
     }
 }
