@@ -2686,8 +2686,10 @@ final class Player: ObservableObject {
 
     func toggle() {
         guard let song = current else { return }
-        if isPlaying, avPlayer?.currentItem == nil
-            || avPlayer?.currentItem?.status == .failed {
+        // 手动暂停/恢复了，摘耳机记的那笔作废，
+        // 不许戴上时又自己响/自己停
+        pausedByHeadphoneRemoval = false
+        if avPlayer?.currentItem?.status == .failed {
             retriedKeys.remove(song.key)
             startCurrent()
             return
@@ -2695,6 +2697,12 @@ final class Player: ObservableObject {
         if isPlaying {
             avPlayer?.pause()
             isPlaying = false
+        } else if avPlayer?.currentItem == nil {
+            // 暂停时播放项没了/坏了（摘耳机、后台被清）：
+            // 重新挂这首播，不能对着空播放器按播放没反应
+            retriedKeys.remove(song.key)
+            startCurrent()
+            return
         } else {
             try? AVAudioSession.sharedInstance().setActive(true)
             avPlayer?.play()
@@ -2766,6 +2774,18 @@ final class Player: ObservableObject {
 
     private func setupRemoteCommands() {
         let center = MPRemoteCommandCenter.shared()
+        // 耳机单击发的是 togglePlayPause，不是 play/pause：
+        // 以前没接这个，耳机按一下暂停/恢复都没反应。
+        center.togglePlayPauseCommand.isEnabled = true
+        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.toggle() }
+            return .success
+        }
+        center.playCommand.isEnabled = true
+        center.pauseCommand.isEnabled = true
+        center.nextTrackCommand.isEnabled = true
+        center.previousTrackCommand.isEnabled = true
+        center.changePlaybackPositionCommand.isEnabled = true
         center.playCommand.addTarget { [weak self] _ in
             Task { @MainActor in if self?.isPlaying == false { self?.toggle() } }
             return .success
@@ -2801,6 +2821,9 @@ final class Player: ObservableObject {
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
         ]
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        // 告诉系统现在在播，耳机单击才知道该发暂停还是恢复
+        MPNowPlayingInfoCenter.default().playbackState =
+            isPlaying ? .playing : .paused
         QuickAction.refresh(isPlaying: isPlaying, hasCurrent: true)
         if !song.cover.isEmpty,
            let url = API.webURL(CoverMemory.largeURL(song.cover,
@@ -2838,6 +2861,8 @@ final class Player: ObservableObject {
         info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
         info[MPMediaItemPropertyPlaybackDuration] = duration
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        MPNowPlayingInfoCenter.default().playbackState =
+            isPlaying ? .playing : .paused
         // 暂停/继续/拖进度同步长按菜单标题
         QuickAction.refresh(isPlaying: isPlaying, hasCurrent: current != nil)
     }
