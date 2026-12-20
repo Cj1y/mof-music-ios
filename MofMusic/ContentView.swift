@@ -2432,6 +2432,95 @@ struct PlaylistsView: View {
     @State private var showNew = false
     @State private var showImport = false
     @State private var showExportAll = false
+    // 右上「选择」多选歌单折叠：选中的收进页面最下面的
+    // 「已折叠」，默认折叠，点开才展示；折叠名单存本机，
+    // 关掉 App 再打开还是折着。已折叠的也能多选展开回来。
+    @State private var selecting = false
+    @State private var selectedKeys: Set<String> = []
+    @State private var foldedExpanded = false
+    @AppStorage("foldedPlaylistKeys") private var foldedRaw = ""
+
+    private enum PlaylistDestination {
+        case remote(PlaylistInfo)
+        case local(LocalPlaylist)
+    }
+    private struct PlaylistEntryItem: Identifiable {
+        let key: String
+        let cover: String
+        var localCoverId: String? = nil
+        let name: String
+        let sub: String
+        let destination: PlaylistDestination
+        var id: String { key }
+    }
+    private struct PlaylistGroup: Identifiable {
+        let title: String
+        let items: [PlaylistEntryItem]
+        var id: String { title }
+    }
+
+    private var foldedKeys: Set<String> {
+        Set(foldedRaw.split(separator: "\n").map(String.init))
+    }
+    private func remoteKey(_ pl: PlaylistInfo) -> String {
+        "remote|\(pl.source ?? "netease")|\(pl.remoteId ?? String(pl.id))"
+    }
+    private var allGroups: [PlaylistGroup] {
+        var groups: [PlaylistGroup] = []
+        if let account = state.activeAccount, !state.accountPlaylists.isEmpty {
+            groups.append(PlaylistGroup(
+                title: "\(MusicSource.name(account.platform)) · \(account.nickname)",
+                items: state.accountPlaylists.map { pl in
+                    PlaylistEntryItem(
+                        key: remoteKey(pl), cover: pl.cover,
+                        name: pl.liked ? "我喜欢的音乐" : pl.name,
+                        sub: "\(pl.subtitle ?? MusicSource.name(account.platform)) · \(pl.count) 首",
+                        destination: .remote(pl))
+                }))
+        }
+        if state.isSynced {
+            let pls = state.syncedPlaylists.filter { state.syncEnabled[String($0.id)] ?? true }
+            if !pls.isEmpty {
+                groups.append(PlaylistGroup(
+                    title: "网易云同步",
+                    items: pls.map { pl in
+                        PlaylistEntryItem(
+                            key: remoteKey(pl), cover: pl.cover,
+                            name: pl.liked ? "我喜欢的音乐" : pl.name,
+                            sub: "网易云导入 · \(pl.count) 首",
+                            destination: .remote(pl))
+                    }))
+            }
+        }
+        groups.append(PlaylistGroup(
+            title: "Mof歌单",
+            items: state.localPlaylists.map { pl in
+                PlaylistEntryItem(
+                    key: "local|\(pl.id)",
+                    cover: pl.songs.first?.cover ?? "",
+                    localCoverId: pl.id, name: pl.name,
+                    sub: "\(state.isSynced ? "已同步" : "未同步") · \(pl.songs.count) 首",
+                    destination: .local(pl))
+            }))
+        return groups
+    }
+    private var visibleGroups: [PlaylistGroup] {
+        allGroups.compactMap { group in
+            let items = group.items.filter { !foldedKeys.contains($0.key) }
+            return items.isEmpty ? nil : PlaylistGroup(title: group.title, items: items)
+        }
+    }
+    private var foldedItems: [PlaylistEntryItem] {
+        var seen: Set<String> = []
+        return allGroups.flatMap(\.items).filter {
+            foldedKeys.contains($0.key) && seen.insert($0.key).inserted
+        }
+    }
+    private var selectedAllFolded: Bool {
+        !selectedKeys.isEmpty && selectedKeys.isSubset(of: foldedKeys)
+    }
+    private var foldActionTitle: String { selectedAllFolded ? "展开" : "折叠" }
+
     var body: some View {
         NavigationStack {
             ScrollViewReader { proxy in
@@ -2442,72 +2531,114 @@ struct PlaylistsView: View {
                         PageTitleRow(title: "歌单") {
                             withAnimation { proxy.scrollTo("top", anchor: .top) }
                         } menu: {
-                            GlassCircleMenu {
-                                Button { showNew = true } label: {
-                                    Label("新建歌单", systemImage: "plus")
-                                }
-                                Button { showImport = true } label: {
-                                    Label("导入歌单", systemImage: "square.and.arrow.down")
-                                }
-                                Button { showExportAll = true } label: {
-                                    Label("导出全部歌单", systemImage: "square.and.arrow.up")
+                            HStack(spacing: 8) {
+                                if selecting {
+                                    Button {
+                                        selecting = false
+                                        selectedKeys = []
+                                    } label: {
+                                        Text("取消")
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundStyle(G.ink)
+                                            .padding(.horizontal, 14)
+                                            .frame(height: 40)
+                                            .glassCapsule()
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("取消选择")
+                                    Button { finishSelection() } label: {
+                                        Text(selectedKeys.isEmpty
+                                             ? foldActionTitle
+                                             : "\(foldActionTitle) \(selectedKeys.count)")
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundStyle(G.bg)
+                                            .padding(.horizontal, 14)
+                                            .frame(height: 40)
+                                            .glassCapsule(tint: G.ink)
+                                            .opacity(selectedKeys.isEmpty ? 0.45 : 1)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(selectedKeys.isEmpty)
+                                    .accessibilityLabel(foldActionTitle)
+                                } else {
+                                    Button {
+                                        selecting = true
+                                        selectedKeys = []
+                                    } label: {
+                                        Text("选择")
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundStyle(G.ink)
+                                            .padding(.horizontal, 14)
+                                            .frame(height: 40)
+                                            .glassCapsule()
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("选择歌单")
+                                    GlassCircleMenu {
+                                        Button { showNew = true } label: {
+                                            Label("新建歌单", systemImage: "plus")
+                                        }
+                                        Button { showImport = true } label: {
+                                            Label("导入歌单", systemImage: "square.and.arrow.down")
+                                        }
+                                        Button { showExportAll = true } label: {
+                                            Label("导出全部歌单", systemImage: "square.and.arrow.up")
+                                        }
+                                    }
                                 }
                             }
                         }
                         .id("top")
-                        if let account = state.activeAccount,
-                           !state.accountPlaylists.isEmpty {
-                            groupHead("\(MusicSource.name(account.platform)) · \(account.nickname)")
+                        ForEach(visibleGroups) { group in
+                            groupHead(group.title)
                             groupCard {
-                                let pls = state.accountPlaylists
-                                ForEach(Array(pls.enumerated()), id: \.offset) { i, pl in
-                                    NavigationLink {
-                                        RemotePlaylistView(playlist: pl, showPlayer: $showPlayer)
-                                    } label: {
-                                        playlistRow(cover: pl.cover,
-                                                    name: pl.liked ? "我喜欢的音乐" : pl.name,
-                                                    sub: "\(pl.subtitle ?? MusicSource.name(account.platform)) · \(pl.count) 首")
-                                    }
-                                    .buttonStyle(.plain)
-                                    if i < pls.count - 1 { rowDivider }
+                                ForEach(Array(group.items.enumerated()), id: \.offset) { i, item in
+                                    playlistEntry(item)
+                                    if i < group.items.count - 1 { rowDivider }
                                 }
                             }
                         }
-                        if state.isSynced {
-                            groupHead("网易云同步")
+                        if !foldedItems.isEmpty {
+                            // 最下面的折叠区：默认折叠，点这一行才展开
                             groupCard {
-                                let pls = state.syncedPlaylists.filter { state.syncEnabled[String($0.id)] ?? true }
-                                ForEach(Array(pls.enumerated()), id: \.offset) { i, pl in
-                                    NavigationLink {
-                                        RemotePlaylistView(playlist: pl, showPlayer: $showPlayer)
-                                    } label: {
-                                        playlistRow(cover: pl.cover,
-                                                    name: pl.liked ? "我喜欢的音乐" : pl.name,
-                                                    sub: "网易云导入 · \(pl.count) 首")
+                                Button {
+                                    withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
+                                        foldedExpanded.toggle()
                                     }
-                                    .buttonStyle(.plain)
-                                    if i < pls.count - 1 { rowDivider }
-                                }
-                            }
-                        }
-                        groupHead("Mof歌单")
-                        groupCard {
-                            ForEach(Array(state.localPlaylists.enumerated()), id: \.offset) { i, pl in
-                                NavigationLink {
-                                    LocalPlaylistDetailView(playlistId: pl.id,
-                                                            showPlayer: $showPlayer)
                                 } label: {
-                                    playlistRow(cover: pl.songs.first?.cover ?? "",
-                                                localCoverId: pl.id,
-                                                name: pl.name,
-                                                sub: "\(state.isSynced ? "已同步" : "未同步") · \(pl.songs.count) 首")
+                                    HStack(spacing: 12) {
+                                        Image(systemName: "folder")
+                                            .font(.system(size: 22))
+                                            .foregroundStyle(G.inkSoft)
+                                            .frame(width: 52, height: 52)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("已折叠")
+                                                .font(.system(size: 15, weight: .medium))
+                                                .foregroundStyle(G.ink).lineLimit(1)
+                                            Text("\(foldedItems.count) 个歌单")
+                                                .font(.system(size: 13)).foregroundStyle(G.inkSoft)
+                                        }
+                                        Spacer()
+                                        Image(systemName: "chevron.down")
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(G.inkFaint)
+                                            .rotationEffect(.degrees(
+                                                (foldedExpanded || selecting) ? 180 : 0))
+                                    }
+                                    .padding(.horizontal, 12).padding(.vertical, 9)
+                                    .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
-                                .contextMenu {
-                                    Button("删除歌单", role: .destructive) { deleteLocal(pl) }
+                                .accessibilityLabel(foldedExpanded ? "收起已折叠歌单" : "展开已折叠歌单")
+                                if foldedExpanded || selecting {
+                                    rowDivider
+                                    ForEach(Array(foldedItems.enumerated()), id: \.offset) { i, item in
+                                        playlistEntry(item)
+                                        if i < foldedItems.count - 1 { rowDivider }
+                                    }
                                 }
-                                if i < state.localPlaylists.count - 1 { rowDivider }
                             }
+                            .padding(.top, 22)
                         }
                         Color.clear.frame(height: 56)
                     }
@@ -2527,12 +2658,73 @@ struct PlaylistsView: View {
             }
         }
     }
+    @ViewBuilder
+    private func playlistEntry(_ item: PlaylistEntryItem) -> some View {
+        if selecting {
+            Button {
+                if selectedKeys.contains(item.key) {
+                    selectedKeys.remove(item.key)
+                } else {
+                    selectedKeys.insert(item.key)
+                }
+            } label: {
+                playlistRow(cover: item.cover, localCoverId: item.localCoverId,
+                            name: item.name, sub: item.sub,
+                            selecting: true,
+                            selected: selectedKeys.contains(item.key))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(item.name)，\(selectedKeys.contains(item.key) ? "已选" : "未选")")
+        } else {
+            switch item.destination {
+            case .remote(let pl):
+                NavigationLink {
+                    RemotePlaylistView(playlist: pl, showPlayer: $showPlayer)
+                } label: {
+                    playlistRow(cover: item.cover, localCoverId: item.localCoverId,
+                                name: item.name, sub: item.sub)
+                }
+                .buttonStyle(.plain)
+            case .local(let pl):
+                NavigationLink {
+                    LocalPlaylistDetailView(playlistId: pl.id,
+                                            showPlayer: $showPlayer)
+                } label: {
+                    playlistRow(cover: item.cover, localCoverId: item.localCoverId,
+                                name: item.name, sub: item.sub)
+                }
+                .buttonStyle(.plain)
+                .contextMenu {
+                    Button("删除歌单", role: .destructive) { deleteLocal(pl) }
+                }
+            }
+        }
+    }
+    private func finishSelection() {
+        guard !selectedKeys.isEmpty else { return }
+        var next = foldedKeys
+        if selectedAllFolded {
+            next.subtract(selectedKeys)
+        } else {
+            next.formUnion(selectedKeys)
+        }
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
+            foldedRaw = next.sorted().joined(separator: "\n")
+            selecting = false
+            selectedKeys = []
+            // 折完回到默认折叠样子，点最下面那行才展开
+            foldedExpanded = false
+        }
+    }
     private func deleteLocal(_ pl: LocalPlaylist) {
         PlaylistCoverStore.remove(for: pl.id)
         state.localPlaylists.removeAll { $0.id == pl.id }
         if state.localPlaylists.isEmpty {
             state.localPlaylists = [LocalPlaylist(id: "mof-default", name: "Mof歌单", songs: [])]
         }
+        var next = foldedKeys
+        next.remove("local|\(pl.id)")
+        foldedRaw = next.sorted().joined(separator: "\n")
         state.persist(); state.pushCloud()
     }
     private func groupHead(_ title: String) -> some View {
@@ -2554,8 +2746,15 @@ struct PlaylistsView: View {
         Divider().overlay(G.line).padding(.leading, 76)
     }
     private func playlistRow(cover: String, localCoverId: String? = nil,
-                             name: String, sub: String) -> some View {
+                             name: String, sub: String,
+                             selecting: Bool = false,
+                             selected: Bool = false) -> some View {
         HStack(spacing: 12) {
+            if selecting {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 22))
+                    .foregroundStyle(selected ? G.blue : G.inkFaint)
+            }
             if let localCoverId {
                 LocalCoverImage(playlistId: localCoverId, fallbackURL: cover, size: 52)
             } else {
@@ -2569,8 +2768,10 @@ struct PlaylistsView: View {
                     .font(.system(size: 13)).foregroundStyle(G.inkSoft)
             }
             Spacer()
-            Image(systemName: "chevron.right")
-                .font(.system(size: 13, weight: .semibold)).foregroundStyle(G.inkFaint)
+            if !selecting {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .semibold)).foregroundStyle(G.inkFaint)
+            }
         }
         .padding(.horizontal, 12).padding(.vertical, 9)
         .contentShape(Rectangle())
