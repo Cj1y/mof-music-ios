@@ -4169,18 +4169,30 @@ private struct MorphPageModifier: AnimatableModifier {
 
     func body(content: Content) -> some View {
         let opacity: Double
-        var scale: CGFloat = 1
+        var scaleX: CGFloat = 1
+        var scaleY: CGFloat = 1
         var offsetY: CGFloat = 0
         switch mode {
         case .page:
             if flyVisible, !bottomSlide {
+                // 照 Apple 控件形变逐帧学：控件组不是整块
+                // 一起淡没，是先被压向底部胶囊形状（横向
+                // 压得比纵向多、锚点在底边），透明度晚
+                // 一截才跟上，打开时反过来从胶囊里长出来；
+                // 封面克隆层和背景不吃这套，各走各的。
                 opacity = landscape ? 1
                     : (minimal || flyOpening)
-                        ? 1 - smoothstep(p)
+                        ? 1 - smoothstep((p - 0.15) / 0.85)
                         : 1 - smoothstep((p - 0.5) / 0.5)
-                if !landscape, !minimal, !flyOpening {
-                    scale = 1 - 0.03 * CGFloat(clamp(p))
-                    offsetY = CGFloat(p) * max(screenHeight, 1) * 0.58
+                if !landscape {
+                    let t = CGFloat(smoothstep(p))
+                    scaleX = 1 - 0.06 * t
+                    scaleY = 1 - 0.035 * t
+                    if minimal || flyOpening {
+                        offsetY = 36 * t
+                    } else {
+                        offsetY = CGFloat(p) * max(screenHeight, 1) * 0.58
+                    }
                 }
             } else {
                 opacity = pageOpacity
@@ -4202,7 +4214,7 @@ private struct MorphPageModifier: AnimatableModifier {
                 ? 1 - smoothstep((p - 0.30) / 0.45) : 1
         }
         return content
-            .scaleEffect(scale, anchor: .bottom)
+            .scaleEffect(x: scaleX, y: scaleY, anchor: .bottom)
             .offset(y: offsetY)
             .opacity(opacity)
     }
