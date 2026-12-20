@@ -6876,6 +6876,9 @@ enum VoiceCommand {
 /// 字号 clamp(31, 屏宽 8.6%, 43)，800 粗，字距 -1.5%。
 struct VoiceOverlay: View {
     @ObservedObject var voice = VoiceInput.shared
+    /// 松手后岛先缩回真岛大小再消失，照视频开关闭画
+    @State private var shown = false
+    @State private var closing = false
 
     /// 照小样分词：英文按词、中文按词段；词之间的空格标点
     /// 跟在前一个词后面，识别什么显示什么，不丢字。
@@ -6916,7 +6919,8 @@ struct VoiceOverlay: View {
     }
 
     var body: some View {
-        if voice.active {
+        Group {
+        if shown {
             GeometryReader { geo in
                 ZStack {
                     // 背景不变黑，岛下半玻璃直接透出底下内容
@@ -6926,7 +6930,8 @@ struct VoiceOverlay: View {
                         // 不再在屏幕下方另摆一套
                         VoiceIslandView(
                             tokens: tokens,
-                            maxWidth: geo.size.width - 16)
+                            maxWidth: geo.size.width - 16,
+                            closing: closing)
                             .padding(.top, 11)
                             // 按机型适配岛位置：灵动岛机型
                             // （安全区约 59）顶对准真岛屏顶 11
@@ -6938,8 +6943,23 @@ struct VoiceOverlay: View {
                     }
                 }
             }
-            .transition(.opacity)
             .allowsHitTesting(false)
+        }
+        }
+        .onChange(of: voice.active) { active in
+            if active {
+                closing = false
+                shown = true
+            } else if shown {
+                closing = true
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.44) {
+                    if !voice.active {
+                        shown = false
+                        closing = false
+                    }
+                }
+            }
         }
     }
 }
@@ -7037,6 +7057,7 @@ private struct VoiceIslandView: View {
     @ObservedObject var voice = VoiceInput.shared
     var tokens: [String] = []
     var maxWidth: CGFloat = 370
+    var closing = false
     @State private var expanded = false
 
     /// 展开高照系统音乐岛
@@ -7116,6 +7137,10 @@ private struct VoiceIslandView: View {
         .padding(.horizontal, 20)
         .padding(.top, 6)
         .padding(.bottom, 14)
+        // 内容在展开中段淡入、收起时先淡出，照视频
+        .opacity(expanded ? 1 : 0)
+        .animation(.easeOut(duration: 0.28).delay(expanded ? 0.1 : 0),
+                   value: expanded)
         .frame(width: maxWidth, height: expandedHeight,
                alignment: .topLeading)
         .frame(width: expanded ? maxWidth : 126,
@@ -7134,10 +7159,22 @@ private struct VoiceIslandView: View {
                         lineWidth: 0.8)
         }
         .shadow(color: .black.opacity(0.45), radius: 24, y: 10)
+        // 展开时边缘一圈细光晕，照视频
+        .shadow(color: Color(red: 0.35, green: 0.55, blue: 1)
+                    .opacity(expanded ? 0.28 : 0),
+                radius: 16, y: 4)
         .onAppear {
-            withAnimation(.spring(response: 0.46,
-                                  dampingFraction: 0.82)) {
+            withAnimation(.spring(response: 0.5,
+                                  dampingFraction: 0.76)) {
                 expanded = true
+            }
+        }
+        .onChange(of: closing) { closing in
+            if closing {
+                withAnimation(.spring(response: 0.4,
+                                      dampingFraction: 0.86)) {
+                    expanded = false
+                }
             }
         }
         .animation(.linear(duration: 0.08), value: voice.levels)
