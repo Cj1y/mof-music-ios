@@ -689,7 +689,7 @@ struct ContentView: View {
             }
         }
         .overlay(alignment: .top) { toastView }
-        .overlay { EmptyView() }
+        .overlay { VoiceOverlay() }
     }
 
     @ViewBuilder
@@ -6817,7 +6817,6 @@ enum VoiceCommand {
     }
 }
 
-#if false
 /// 语音文字照小样：左对齐大字，词一个个从模糊到清晰、
 /// 从下面 8pt 浮上来，0.55 秒；已出的词不动，新词才动。
 /// 字号 clamp(31, 屏宽 8.6%, 43)，800 粗，字距 -1.5%。
@@ -7197,4 +7196,3 @@ private struct VoiceIslandView: View {
                          location: CGFloat($0)) }
     }
 }
-#endif
