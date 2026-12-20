@@ -522,7 +522,7 @@ else { return nil}
 let cookies = HTTPCookie.cookies(
 withResponseHeaderFields: ["Set-Cookie": setCookie], for: u)
 guard let cookie = cookies.first(
-where: { $0.name == "MUSIC_A" &&!$0.value.isEmpty})
+where: { $0.name == "MUSIC_A" && !$0.value.isEmpty})
 else { return nil}
 return (cookie.value,
 cookie.expiresDate ?? Date().addingTimeInterval(150 * 86_400))
@@ -537,7 +537,7 @@ var albumMid = qqAlbumMid(fromCover: match.cover)
 if albumMid.isEmpty {
 albumMid = await qqAlbumMid(songMid: match.remoteId)
 }
-guard!albumMid.isEmpty,
+guard !albumMid.isEmpty,
 let vid = await qqDynamicCoverVid(albumMid: albumMid),
 !vid.isEmpty
 else { return ""}
@@ -553,7 +553,7 @@ return mid.count >= 10 ? String(mid) : ""
 }
 
 private static func qqAlbumMid(songMid: String) async -> String {
-guard!songMid.isEmpty else { return ""}
+guard !songMid.isEmpty else { return ""}
 let d = await externalJSON(
 "https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg"
 + "?songmid=\(enc(songMid))&format=json"
@@ -602,7 +602,7 @@ var byType: [Int: String] = [:]
 for f in files {
 guard let type = (f["filetype"] as? NSNumber)?.intValue,
 let raw = (f["freeflow_url"] as? [String])?.first,
-webURL(raw)!= nil
+webURL(raw) != nil
 else { continue}
 byType[type] = raw.hasPrefix("http://") ? "https://" + raw.dropFirst(7) : raw
 }
