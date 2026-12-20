@@ -8103,7 +8103,7 @@ final class AppState: ObservableObject {
         }
     }
     func switchAccount(_ account: MusicAccount) {
-        AccountStore.setActive(account.id)
+        AccountStore.setActive(id: account.id)
         accountPlaylists = []
         accountLikedKeys = []
         // 搜索默认跟随当前账号平台
@@ -8115,7 +8115,7 @@ final class AppState: ObservableObject {
     }
     func addAccount(_ account: MusicAccount) {
         AccountStore.upsert(account)
-        AccountStore.setActive(account.id)
+        AccountStore.setActive(id: account.id)
         if !selectedSources.contains(account.platform) {
             setSource(account.platform, enabled: true)
         }
@@ -8123,7 +8123,7 @@ final class AppState: ObservableObject {
         showToast("登录成功")
     }
     func removeAccount(_ account: MusicAccount) {
-        AccountStore.remove(account.id)
+        AccountStore.remove(id: account.id)
         if activeAccountId == account.id {
             accountPlaylists = []; accountLikedKeys = []
         }
