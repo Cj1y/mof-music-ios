@@ -8185,7 +8185,6 @@ private struct VoiceWaveformView: View {
 
 struct AccountsView: View {
     @EnvironmentObject var state: AppState
-    @Environment(\.dismiss) var dismiss
     @State private var loginPlatform: String? = nil
     @State private var removeTarget: MusicAccount? = nil
     @State private var showSync = false
@@ -8275,11 +8274,6 @@ struct AccountsView: View {
             .background { G.groupedBg.ignoresSafeArea() }
             .navigationTitle("账号")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("完成") { dismiss() }
-                }
-            }
             .sheet(item: Binding(
                 get: { loginPlatform.map { LoginTarget(platform: $0) } },
                 set: { loginPlatform = $0?.platform })) { target in
