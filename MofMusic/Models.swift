@@ -2434,7 +2434,7 @@ final class Player: ObservableObject {
         QuickAction.refresh(isPlaying: true, hasCurrent: true)
         if !retrying {
             onSongPlayed?(song)
-            donatePlayIntent(song: song)
+            // donatePlayIntent(song: song)
             loadingTask?.cancel()
             loadingTask = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
