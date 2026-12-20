@@ -6995,16 +6995,33 @@ enum VoiceCommand {
 
     private static func rankedArtistSongs(_ songs: [Song],
                                           want: String) -> [Song] {
-        songs.enumerated().compactMap { item -> (Int, Int, Song)? in
-            guard let rank = artistRank(item.element, want: want)
-            else { return nil }
-            return (rank, item.offset, item.element)
-        }.sorted { ($0.0, $0.1) < ($1.0, $1.1) }.map { $0.2 }
+        // 不优先 Live：非 Live 先，主唱再排合作前面，
+        // 同一档里保持原来的热门顺序
+        func liveRank(_ song: Song) -> Int {
+            let title = song.title.lowercased()
+            return title.contains("live") || title.contains("演唱会")
+                || title.contains("现场") || title.contains("demo")
+                ? 1 : 0
+        }
+        return songs.enumerated()
+            .compactMap { item -> (Int, Int, Int, Song)? in
+                guard let rank = artistRank(item.element, want: want)
+                else { return nil }
+                return (liveRank(item.element), rank,
+                        item.offset, item.element)
+            }
+            .sorted { ($0.0, $0.1, $0.2) < ($1.0, $1.1, $1.2) }
+            .map { $0.3 }
     }
 
-    /// 「播放xxx的歌」优先知名歌手：先认艺人，同名/别名对上的
-    /// 里挑歌最多、最知名的那个，播他的热门歌；认不到再她歌单，
-    /// 再搜酷我、网易云、QQ，主唱排前面。
+    /// 「播放xxx的歌」酷我热门优先：酷我搜歌手回来的顺序
+    /// 就是热门顺序（周杰伦发如雪、晴天在前），认准歌手
+    /// 整名对上（艾志恒Asen 这种名字尾巴对上也算）就播，
+    /// 主唱排前面、合作排后面，热门顺序不打乱。
+    /// 以前先认网易云艺人：Asen 只认整名对上的那个小号，
+    /// 艾志恒Asen 被漏掉，播出来是别人的歌。
+    /// 酷我认不到再认艺人（整名/尾巴/别名对上里挑歌最多
+    /// 的）、再她歌单、再网易云、QQ。
     private static func searchArtistAndPlay(_ rawArtist: String,
                                             wasPlaying: Bool) {
         let state = AppState.shared
@@ -7012,9 +7029,18 @@ enum VoiceCommand {
             .trimmingCharacters(in: .whitespaces)
         let want = API.normalizeName(artist)
         Task { @MainActor in
+            let kuwoHits = await API.search(artist, source: "kuwo",
+                                            timeout: 6)
+            let kuwoSongs = rankedArtistSongs(kuwoHits, want: want)
+            if !kuwoSongs.isEmpty {
+                state.player.play(songs: kuwoSongs, startAt: 0)
+                return
+            }
             let artists = await API.searchArtists(artist)
             let exact = artists.enumerated().filter {
-                API.normalizeName($0.element.name) == want
+                let name = API.normalizeName($0.element.name)
+                return name == want
+                    || (want.count >= 3 && name.hasSuffix(want))
                     || API.normalizeName($0.element.alias) == want
             }
             if let match = exact.max(by: {
@@ -7038,7 +7064,7 @@ enum VoiceCommand {
                 state.player.play(songs: mine, startAt: 0)
                 return
             }
-            for source in ["kuwo", "netease", "qq"] {
+            for source in ["netease", "qq"] {
                 let hits = await API.search(artist, source: source,
                                             timeout: 6)
                 let songs = rankedArtistSongs(hits, want: want)
