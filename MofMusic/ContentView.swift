@@ -799,6 +799,7 @@ struct DockView: View {
     }
 }
 
+#if false
 /// 迷你控件左右滑切歌：系统槽位里 SwiftUI 的 DragGesture
 /// 被系统玻璃/底栏手势吞掉，滑了没反应。改在窗口上挂
 /// UIKit 平移手势，只认落在迷你胶囊框里的触摸，横向滑
@@ -890,6 +891,8 @@ struct MiniSwipeInstaller: UIViewRepresentable {
         window.addGestureRecognizer(pan)
     }
 }
+
+#endif
 
 struct MiniPlayer: View {
     @EnvironmentObject var state: AppState
@@ -986,30 +989,7 @@ struct MiniPlayer: View {
                         }
                 }
             }
-            // 左右滑播放控件切歌：左滑下一首、右滑上一首，
-            // 信息跟手拖，封面留在原位只换图。手势走窗口
-            // UIKit 平移，系统槽位里 SwiftUI 拖拽会被吞。
-            .background {
-                MiniSwipeInstaller(
-                    onDrag: { dx in
-                        infoDragX = max(-90, min(90, dx * 0.55))
-                    },
-                    onEnd: { dx in
-                        if dx < -44 {
-                            swipeDirection = -1
-                            withAnimation(.spring(
-                                response: 0.32, dampingFraction: 0.86)) {
-                                infoDragX = 0
-                                player.next()
-                            }
-                        } else if dx > 44 {
-                            swipeDirection = 1
-                            withAnimation(.spring(
-                                response: 0.32, dampingFraction: 0.86)) {
-                                infoDragX = 0
-                                player.previous(force: true)
-                            }
-                        } else {
+        } else {
                             withAnimation(.spring(
                                 response: 0.32, dampingFraction: 0.86)) {
                                 infoDragX = 0
@@ -7209,7 +7189,7 @@ private struct VoiceIslandView: View {
         } else {
 #if compiler(>=6.2)
             if #available(iOS 26.0, *) {
-                Color.clear.glassEffect(.clear, in: shape)
+                shape.fill(.ultraThinMaterial)
             } else {
                 shape.fill(.ultraThinMaterial)
             }
