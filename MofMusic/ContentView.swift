@@ -5963,6 +5963,20 @@ struct PlayerView: View {
                         .padding(.bottom, 84)
                 }
                 .background(G.bg)
+                .overlay(alignment: .bottomTrailing) {
+                    // 定位小圆：滚远了点一下回正在播那首
+                    LocateCurrentButton {
+                        let order = player.queueOrder
+                        if let pos = order.firstIndex(
+                            of: player.index) {
+                            withAnimation(.easeInOut(duration: 0.35)) {
+                                proxy.scrollTo(pos, anchor: .center)
+                            }
+                        }
+                    }
+                    .padding(.trailing, 16)
+                    .padding(.bottom, 70)
+                }
                 .overlay(alignment: .bottom) {
                     // 播放模式在播放列表底部悬浮（照网页位置），
                     // 系统真玻璃，播放页控件栏不放模式键
