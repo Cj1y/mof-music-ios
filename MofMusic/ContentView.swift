@@ -7130,6 +7130,9 @@ final class VoiceInput: ObservableObject {
     private var stopping = false
     private var wakeListening = false
     private var wakeSilenceTask: Task<Void, Never>?
+    /// 这次语音是唤醒开的（不是长按）：一字不执行靠它分
+    private var wakeSession = false
+    private var wakeExtendCount = 0
     /// 同步歌单（我喜欢等）的歌，后台备好做语音词表，
     /// 长按时不等它，备好了下一次就用上
     private(set) var cachedSyncedSongs: [Song] = []
@@ -7169,9 +7172,11 @@ final class VoiceInput: ObservableObject {
         }
     }
 
-    /// 喊「Mof Mof」唤醒岛语音：前台常听，听到就开岛，
-    /// 说完停 2.2 秒自动执行，不用按住。
+    /// 唤醒已取消：不再前台常听喊「Mof Mof」，
+    /// 只留长按搜索的语音。入口留着，各处调用自动空转。
     func startWakeListening() {
+        // 取消唤醒：直接返回，不开常听
+        guard false else { return }
         if active || wakeListening { return }
         SFSpeechRecognizer.requestAuthorization { [weak self] status in
             guard status == .authorized else { return }
@@ -7189,6 +7194,8 @@ final class VoiceInput: ObservableObject {
 
     func start() {
         if active { return }
+        wakeSession = false
+        wakeExtendCount = 0
         if wakeListening { wakeListening = false; teardown() }
         // 词表刷新挪到岛展开落稳后，不抢长按那几帧
         Task { @MainActor [weak self] in
@@ -7256,8 +7263,8 @@ final class VoiceInput: ObservableObject {
         // 常听唤醒时把唤醒词放词表最前，不然识别器
         // 根本不会把「莫夫莫夫」写出来，唤醒就是无效
         req.contextualStrings = wakeListening
-            ? ["Mof Mof", "moff moff", "莫夫莫夫", "摸夫摸夫",
-               "莫福莫福"] + cachedHints
+            ? ["冒附冒附", "ma fu ma fu", "Mof Mof", "moff moff",
+               "莫夫莫夫", "摸夫摸夫", "莫福莫福"] + cachedHints
             : cachedHints
         request = req
         let input = engine.inputNode
@@ -7310,7 +7317,10 @@ final class VoiceInput: ObservableObject {
                 if self.wakeListening {
                     let flat = heard.lowercased()
                         .replacingOccurrences(of: " ", with: "")
-                    let wakeDoubled = ["mofmof", "moffmoff",
+                    let wakeDoubled = ["冒附冒附", "冒付冒付",
+                                       "毛附毛附", "猫附猫附",
+                                       "冒夫冒夫", "mafumafu",
+                                       "mofmof", "moffmoff",
                                        "莫夫莫夫", "摸夫摸夫",
                                        "莫福莫福", "摸福摸福",
                                        "魔夫魔夫", "末夫末夫",
@@ -7322,10 +7332,13 @@ final class VoiceInput: ObservableObject {
                         UIImpactFeedbackGenerator(style: .medium)
                             .impactOccurred()
                         self.start()
-                        // 唤醒后没人按住：停说 2.2 秒自动执行
+                        self.wakeSession = true
+                        self.wakeExtendCount = 0
+                        // 唤醒后没人按住：先等 10 秒开口，
+                        // 说话后停 4 秒才执行，听久一点
                         self.wakeSilenceTask?.cancel()
                         self.wakeSilenceTask = Task { @MainActor [weak self] in
-                            try? await Task.sleep(nanoseconds: 6_000_000_000)
+                            try? await Task.sleep(nanoseconds: 10_000_000_000)
                             guard let self = self, self.active else { return }
                             self.stopAndRun()
                         }
@@ -7335,11 +7348,11 @@ final class VoiceInput: ObservableObject {
                 if self.active {
                     self.text = VoiceCommand.corrected(
                         heard, songs: VoiceCommand.playlistSongs())
-                    // 唤醒模式下每次有新字就续 2.2 秒静默计时
+                    // 唤醒模式下每次有新字就续 4 秒静默计时
                     if self.wakeSilenceTask != nil {
                         self.wakeSilenceTask?.cancel()
                         self.wakeSilenceTask = Task { @MainActor [weak self] in
-                            try? await Task.sleep(nanoseconds: 2_200_000_000)
+                            try? await Task.sleep(nanoseconds: 4_000_000_000)
                             guard let self = self, self.active else { return }
                             self.wakeSilenceTask = nil
                             self.stopAndRun()
@@ -7378,8 +7391,30 @@ final class VoiceInput: ObservableObject {
 
     func stopAndRun() {
         if !active { return }
+        // 唤醒后只听出一个字别执行：继续听，
+        // 续两次还是一个字就按没听懂关岛
+        let rawHeard = text.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        let heardChars = rawHeard.filter {
+            !$0.isWhitespace && !$0.isPunctuation
+        }
+        if wakeSession && heardChars.count == 1 {
+            if wakeExtendCount < 2 {
+                wakeExtendCount += 1
+                wakeSilenceTask?.cancel()
+                wakeSilenceTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 4_000_000_000)
+                    guard let self = self, self.active else { return }
+                    self.stopAndRun()
+                }
+                return
+            }
+        }
         stopping = true
-        let heard = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let heard = (wakeSession && heardChars.count <= 1)
+            ? "" : rawHeard
+        wakeSession = false
+        wakeExtendCount = 0
         teardown()
         cancelArmed = false
         if heard.isEmpty || heard.hasPrefix("没有") || heard.hasSuffix("不可用")
