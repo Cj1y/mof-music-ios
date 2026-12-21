@@ -7413,6 +7413,7 @@ final class VoiceInput: ObservableObject {
         stopping = true
         let heard = (wakeSession && heardChars.count <= 1)
             ? "" : rawHeard
+        let manualRun = !wakeSession
         wakeSession = false
         wakeExtendCount = 0
         teardown()
@@ -7476,6 +7477,12 @@ final class VoiceInput: ObservableObject {
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
             guard !Task.isCancelled else { return }
+            // 手动执行后停留：反馈字多停 2.5 秒再关岛，
+            // 看清执行了什么；唤醒自动执行照旧
+            if didLoad && manualRun {
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                guard !Task.isCancelled else { return }
+            }
             if !didLoad && self.phase != "confused" {
                 // 等满还没出声：断网是网络错误动作，
                 // 有网是加载失败动作，各停 1.3 秒再关岛
