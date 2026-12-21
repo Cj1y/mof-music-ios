@@ -6688,6 +6688,9 @@ struct CoverLyrics: View {
         .padding(.horizontal, 22)
         // 底边对齐：内容不满 96 时也贴歌名，不在歌词下留空
         .frame(minHeight: 96, alignment: .bottom)
+        // 换句不套动画：拉进度大跳时新旧两句一起动会
+        // 交叉重叠闪一下，直接换字落位
+        .animation(nil, value: idx)
     }
     @ViewBuilder
     private func lineView(_ line: LyricLine, active: Bool) -> some View {
@@ -6715,6 +6718,9 @@ struct CoverLyrics: View {
                 }
             })
         }
+        // 身份按行号：当前句变下一句时还是它自己往上挪，
+        // 不和新当前句共用一个位置叠字
+        .id(line.id)
     }
 }
 
@@ -6728,6 +6734,10 @@ struct ImmersiveLyrics: View {
     @EnvironmentObject var player: Player
     @EnvironmentObject var clock: PlaybackClock
     var onInteract: () -> Void = {}
+    /// 上一句行号和上次跳转号：正常唱到下一句才上滚动画，
+    /// 拉进度大跳直接落位，不然九行在路上交叉重叠
+    @State private var lastIdx: Int?
+    @State private var lastSeekSerial: Int?
     /// 短句的最小占位高；长句按量出来的折行高长高。
     private let rowH: CGFloat = 56
     var body: some View {
@@ -6775,7 +6785,19 @@ struct ImmersiveLyrics: View {
                     }
                 }
             }
-            .animation(.easeInOut(duration: 0.45), value: idx)
+            .animation(lastIdx != nil
+                       && abs(idx - (lastIdx ?? idx)) <= 1
+                       && lastSeekSerial == clock.seekSerial
+                       ? .easeInOut(duration: 0.45) : nil,
+                       value: idx)
+            .onChange(of: idx) { newIdx in
+                lastIdx = newIdx
+                lastSeekSerial = clock.seekSerial
+            }
+            .onAppear {
+                lastIdx = idx
+                lastSeekSerial = clock.seekSerial
+            }
             .frame(maxWidth: 340)
             .frame(maxWidth: .infinity, maxHeight: .infinity,
                    alignment: .top)
@@ -6899,6 +6921,9 @@ struct LyricsView: View {
     var onBlankTap: () -> Void = {}
     @State private var lastInteract = Date.distantPast
     @State private var viewportHeight: CGFloat = 0
+    /// 上次见过的跳转号：变了说明刚拉进度/点歌词，
+    /// 歌词直接定位不滚过去，免得整列飞过重叠闪烁
+    @State private var lastSeekSerial: Int?
     var body: some View {
         if player.lyrics.isEmpty {
             VStack { Spacer(); Text("暂无歌词").foregroundStyle(.white.opacity(0.62)); Spacer() }
@@ -7019,6 +7044,7 @@ struct LyricsView: View {
                         }
                 )
                 .onAppear {
+                    lastSeekSerial = clock.seekSerial
                     // 前奏还没唱到第一句也先滚到第一句，
                     // 不停在顶部空白像卡住
                     if let id = currentLineId ?? player.lyrics.first?.id {
@@ -7026,7 +7052,26 @@ struct LyricsView: View {
                     }
                 }
                 .onChange(of: currentLineId) { id in
-                    if let id {
+                    guard let id else { return }
+                    if lastSeekSerial != clock.seekSerial {
+                        // 拉进度大跳：直接定位，不带动画整列飞，
+                        // 也不让字号变大那帧和滚动叠在一起闪。
+                        // 懒加载行落稳后再补定位一次，锚点不漂
+                        lastSeekSerial = clock.seekSerial
+                        var tx = Transaction()
+                        tx.disablesAnimations = true
+                        withTransaction(tx) {
+                            proxy.scrollTo(id, anchor: UnitPoint(x: 0.5, y: anchorY))
+                        }
+                        DispatchQueue.main.async {
+                            guard currentLineId == id else { return }
+                            var tx2 = Transaction()
+                            tx2.disablesAnimations = true
+                            withTransaction(tx2) {
+                                proxy.scrollTo(id, anchor: UnitPoint(x: 0.5, y: anchorY))
+                            }
+                        }
+                    } else {
                         withAnimation(.easeInOut(duration: 0.4)) {
                             proxy.scrollTo(id, anchor: UnitPoint(x: 0.5, y: anchorY))
                         }

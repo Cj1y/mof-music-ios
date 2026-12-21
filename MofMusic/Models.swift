@@ -6813,6 +6813,10 @@ enum PlayMode: String, CaseIterable {
 final class PlaybackClock: ObservableObject {
     @Published var time: Double = 0
     @Published var duration: Double = 0
+    /// 拉进度/点歌词跳转就 +1：歌词靠它分清是正常唱到下一句
+    /// 还是大跳过去的，大跳直接落位、不做滚动动画，
+    /// 不然几行歌词在路上交叉重叠、闪一下。
+    @Published var seekSerial: Int = 0
 }
 
 
@@ -6903,6 +6907,11 @@ final class Player: ObservableObject {
     private var endObserver: NSObjectProtocol?
     private var shuffleOrder: [Int] = []
     private var playToken = 0
+    /// 刚拉完进度还没落稳的目标秒数：AVPlayer 跳转是异步的，
+    /// 落稳前周期回调还会报旧时间，不拦住歌词就先跳过去
+    /// 又闪回旧句、再跳回来。报的时间离目标近了才放行。
+    private var pendingSeekTarget: Double?
+    private var pendingSeekUntil = Date.distantPast
     private var cacheTask: Task<Void, Never>?
     private var watchdogTask: Task<Void, Never>?
     private var loadingTask: Task<Void, Never>?
@@ -7128,6 +7137,7 @@ final class Player: ObservableObject {
         // 5 秒还不出声才显示。loading 只管这行字。
         loading = false
         message = ""
+        pendingSeekTarget = nil
         currentTime = 0
         duration = Double(song.durationMs) / 1000
         isPlaying = true
@@ -7382,7 +7392,18 @@ final class Player: ObservableObject {
         timeObserver = p.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] t in
             guard let self else { return }
             Task { @MainActor in
-                self.currentTime = t.seconds.isFinite ? t.seconds : 0
+                let reported = t.seconds.isFinite ? t.seconds : 0
+                if let target = self.pendingSeekTarget {
+                    if abs(reported - target) <= 1.2
+                        || Date() > self.pendingSeekUntil {
+                        self.pendingSeekTarget = nil
+                        self.currentTime = reported
+                    }
+                    // 还在报跳转前的旧时间：不写时钟，
+                    // 歌词停在目标句，不闪回旧句
+                } else {
+                    self.currentTime = reported
+                }
                 if let d = self.avPlayer?.currentItem?.duration.seconds, d.isFinite, d > 0 {
                     self.duration = d
                 }
@@ -7504,7 +7525,17 @@ final class Player: ObservableObject {
 
     func seek(to seconds: Double) {
         let target = seconds.isFinite ? min(max(0, seconds), max(duration, 0)) : 0
-        avPlayer?.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+        pendingSeekTarget = target
+        pendingSeekUntil = Date().addingTimeInterval(2.5)
+        clock.seekSerial += 1
+        avPlayer?.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                       toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+            Task { @MainActor in
+                guard let self, finished,
+                      self.pendingSeekTarget == target else { return }
+                self.pendingSeekTarget = nil
+            }
+        }
         currentTime = target
         updateNowPlayingState()
     }
