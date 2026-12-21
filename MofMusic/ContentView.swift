@@ -6464,17 +6464,22 @@ struct ProgressBarView: View {
     let bottomPad: CGFloat
     let onSeek: (Double) -> Void
     @State private var scrubbing: Double? = nil
+    @State private var pull: CGFloat = 0
+    @State private var stretch: CGFloat = 0
     var body: some View {
         GeometryReader { g in
             let upper = max(clock.duration.isFinite ? clock.duration : 0, 1)
             let value = min(max(scrubbing ?? clock.time, 0), upper)
             let frac = CGFloat(value / upper)
+            let thick = line + stretch * 5
             ZStack(alignment: .leading) {
                 Capsule().fill(.white.opacity(0.30))
-                    .frame(height: line)
+                    .frame(height: thick)
                 Capsule().fill(.white.opacity(0.92))
-                    .frame(width: max(g.size.width * frac, line), height: line)
+                    .frame(width: max(g.size.width * frac, thick),
+                           height: thick)
             }
+            .offset(y: pull)
             .frame(maxHeight: .infinity, alignment: .bottom)
             .padding(.bottom, bottomPad)
             .allowsHitTesting(false)
@@ -6489,9 +6494,23 @@ struct ProgressBarView: View {
                             .onChanged { v in
                                 let f = min(max(v.location.x / max(g.size.width, 1), 0), 1)
                                 scrubbing = Double(f) * upper
+                                // 弹性：手指上下拉，条跟着弯、变粗，
+                                // 拉得越远越费劲（橡皮筋），松手弹回
+                                let dy = v.translation.height
+                                let resisted = dy / (1 + abs(dy) / 60)
+                                withAnimation(.spring(response: 0.28,
+                                                      dampingFraction: 0.72)) {
+                                    pull = max(-14, min(6, resisted * 0.45))
+                                    stretch = min(1, abs(resisted) / 36 + 0.35)
+                                }
                             }
                             .onEnded { _ in
                                 if let s = scrubbing { onSeek(s); scrubbing = nil }
+                                withAnimation(.spring(response: 0.42,
+                                                      dampingFraction: 0.55)) {
+                                    pull = 0
+                                    stretch = 0
+                                }
                             }
                     )
             }
@@ -7275,7 +7294,7 @@ final class VoiceInput: ObservableObject {
             var didLoad = self.feedback == "已暂停" || self.feedback.hasPrefix("搜索")
             // 最多等 6 秒：搜不到/加载太久也不把岛挂死
             for _ in 0..<51 {
-                guard let self = self, !Task.isCancelled else { return }
+                guard !Task.isCancelled else { return }
                 let player = AppState.shared.player
                 if self.feedback == "已暂停" { break }
                 if player.currentTime < 0.3
@@ -7288,7 +7307,7 @@ final class VoiceInput: ObservableObject {
                 if loaded { didLoad = true; break }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
-            guard let self = self, !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return }
             if !didLoad && self.phase != "confused" {
                 // 等满还没出声：断网是网络错误动作，
                 // 有网是加载失败动作，各停 1.3 秒再关岛
@@ -7587,11 +7606,87 @@ enum VoiceCommand {
             state.player.previous(force: true)
             return
         }
-        if cmd.contains("我喜欢") {
+        if cmd.contains("我喜欢") && !cmd.hasPrefix("搜索")
+            && !cmd.hasPrefix("搜") {
             playLiked()
             return
         }
-        var query = cmd
+        // 指定音源搜索：「用QQ搜索xxx」「在酷狗搜xxx」
+        for lead in ["用", "在", ""] {
+            var done = false
+            for (alias, source) in [("网易云音乐", "netease"),
+                                    ("网易云", "netease"),
+                                    ("QQ音乐", "qq"), ("QQ", "qq"),
+                                    ("酷狗音乐", "kugou"), ("酷狗", "kugou"),
+                                    ("汽水音乐", "qishui"), ("汽水", "qishui"),
+                                    ("波点音乐", "bodian"), ("波点", "bodian"),
+                                    ("酷我音乐", "kuwo"), ("酷我", "kuwo")]
+            where cmd.hasPrefix(lead + alias) {
+                var rest = String(cmd.dropFirst(lead.count + alias.count))
+                    .trimmingCharacters(in: .whitespaces)
+                for prefix in ["搜索一下", "搜一下", "查找", "搜索", "搜"]
+                where rest.hasPrefix(prefix) {
+                    rest = String(rest.dropFirst(prefix.count))
+                        .trimmingCharacters(in: .whitespaces)
+                    if !state.selectedSources.contains(source) {
+                        state.selectedSources.append(source)
+                        state.persist()
+                    }
+                    state.pendingSearchSource = source
+                    state.pendingSearchQuery = rest.isEmpty ? nil : rest
+                    state.pendingTab = 3
+                    if wasPlaying && !state.player.isPlaying {
+                        state.player.toggle()
+                    }
+                    done = true
+                    break
+                }
+                break
+            }
+            if done { return }
+        }
+        // 「搜索xxx」：唤醒搜索页并直接出结果，不自动播放
+        for prefix in ["搜索一下", "搜一下", "查找", "搜索", "搜"] {
+            if cmd.hasPrefix(prefix) {
+                let q = String(cmd.dropFirst(prefix.count))
+                    .trimmingCharacters(in: .whitespaces)
+                state.pendingSearchQuery = q.isEmpty ? nil : q
+                state.pendingTab = 3
+                if wasPlaying && !state.player.isPlaying {
+                    state.player.toggle()
+                }
+                return
+            }
+        }
+        // 指定音源：「用QQ音乐播放xxx」「在酷狗放xxx」
+        // 「网易云播放xxx」，只去那个源找，不改设置里的音源
+        var onlySource: String? = nil
+        let sourceAliases: [(String, String)] = [
+            ("网易云音乐", "netease"), ("网易云", "netease"),
+            ("QQ音乐", "qq"), ("qq音乐", "qq"), ("QQ", "qq"),
+            ("酷狗音乐", "kugou"), ("酷狗", "kugou"),
+            ("汽水音乐", "qishui"), ("汽水", "qishui"),
+            ("波点音乐", "bodian"), ("波点", "bodian"),
+            ("酷我音乐", "kuwo"), ("酷我", "kuwo")]
+        var cmdBody = cmd
+        for lead in ["用", "在", ""] {
+            var matched = false
+            for (alias, source) in sourceAliases
+            where cmdBody.hasPrefix(lead + alias) {
+                let rest = String(cmdBody.dropFirst(
+                    lead.count + alias.count))
+                    .trimmingCharacters(in: .whitespaces)
+                if rest.hasPrefix("播放") || rest.hasPrefix("放")
+                    || rest.hasPrefix("听") {
+                    onlySource = source
+                    cmdBody = rest
+                    matched = true
+                }
+                break
+            }
+            if matched { break }
+        }
+        var query = cmdBody
         let prefixes = ["请播放一下", "我想听一下", "播放一下", "请播放",
                         "我想听", "听一下", "播放歌曲", "播放歌", "点歌",
                         "来一首", "放一首", "来点", "放点", "播放", "放", "听"]
@@ -7618,10 +7713,10 @@ enum VoiceCommand {
         }
         // 播放Asen的歌：按歌手播他的歌，不把「歌」当歌名搜
         if let artist = artistOnlyName(query) {
-            searchArtistAndPlay(artist, wasPlaying: wasPlaying)
+            searchArtistAndPlay(artist, wasPlaying: wasPlaying, onlySource: onlySource)
             return
         }
-        searchAndPlay(query)
+        searchAndPlay(query, onlySource: onlySource)
     }
 
 #if false
@@ -7830,12 +7925,25 @@ enum VoiceCommand {
     /// 酷我认不到再认艺人（整名/尾巴/别名对上里挑歌最多
     /// 的）、再她歌单、再网易云、QQ。
     private static func searchArtistAndPlay(_ rawArtist: String,
-                                            wasPlaying: Bool) {
+                                            wasPlaying: Bool,
+                                            onlySource: String? = nil) {
         let state = AppState.shared
         let artist = corrected(rawArtist)
             .trimmingCharacters(in: .whitespaces)
         let want = API.normalizeName(artist)
         Task { @MainActor in
+            if let onlySource {
+                let hits = await API.search(artist, source: onlySource,
+                                            timeout: 6)
+                let songs = rankedArtistSongs(hits, want: want)
+                if !songs.isEmpty {
+                    state.player.play(songs: songs, startAt: 0)
+                    return
+                }
+                state.showToast("没找到" + artist + "的歌")
+                VoiceInput.shared.markConfused("没找到")
+                return
+            }
             let kuwoHits = await API.search(artist, source: "kuwo",
                                             timeout: 6)
             let kuwoSongs = rankedArtistSongs(kuwoHits, want: want)
@@ -7881,6 +7989,7 @@ enum VoiceCommand {
                 }
             }
             state.showToast("没找到" + artist + "的歌")
+            VoiceInput.shared.markConfused("没找到")
             if wasPlaying && state.player.current != nil
                 && !state.player.isPlaying {
                 state.player.toggle()
@@ -7898,6 +8007,7 @@ enum VoiceCommand {
             }
             if songs.isEmpty {
                 state.showToast("先同步我喜欢的音乐")
+                VoiceInput.shared.markConfused("没找到")
                 return
             }
             state.player.play(songs: songs, startAt: 0)
@@ -7909,7 +8019,7 @@ enum VoiceCommand {
     /// 罗言《红》都栽在这：酷我先回来一首同名别人的，
     /// 旧逻辑歌名满分就停、不再查别的源）。
     /// 先她歌单、再艺人曲库、再三源，都只认歌手整名对上。
-    private static func searchAndPlay(_ query: String) {
+    private static func searchAndPlay(_ query: String, onlySource: String? = nil) {
         let state = AppState.shared
         var artist = ""
         var title = query
@@ -7959,7 +8069,7 @@ enum VoiceCommand {
             return artistRank(song, want: wantArtist) != nil
         }
         Task { @MainActor in
-            if !artist.isEmpty {
+            if !artist.isEmpty && onlySource == nil {
                 // 先她自己的歌单：歌手歌名都对上就是那首
                 let mine = rankedArtistSongs(playlistSongs(),
                                              want: wantArtist)
@@ -7998,7 +8108,7 @@ enum VoiceCommand {
             var bestHits: [Song] = []
             var bestIndex = 0
             var bestScore = -1
-            for source in ["kuwo", "netease", "qq"] {
+            for source in (onlySource.map { [$0] } ?? ["kuwo", "netease", "qq"]) {
                 // 先「歌手 歌名」搜，没认准的再只搜歌名过滤歌手
                 let queries = artist.isEmpty
                     ? [title] : [artist + " " + title, title]
@@ -8035,6 +8145,7 @@ enum VoiceCommand {
             }
             // 认不到这个歌手的这首就不播别人的
             state.showToast("没找到" + artist + "的" + title)
+            VoiceInput.shared.markConfused("没找到")
         }
     }
 }
@@ -8051,6 +8162,7 @@ struct VoiceOverlay: View {
     /// 照小样分词：英文按词、中文按词段；词之间的空格标点
     /// 跟在前一个词后面，识别什么显示什么，不丢字。
     private var tokens: [String] {
+        if voice.cancelArmed { return ["松手取消"] }
         let text = voice.text
         if text.isEmpty { return [] }
         let tokenizer = NLTokenizer(unit: .word)
@@ -8114,6 +8226,7 @@ struct VoiceOverlay: View {
             .allowsHitTesting(false)
         }
         }
+        .transaction { $0.disablesAnimations = false }
         .onChange(of: voice.active) { _ in updateShown() }
         .onChange(of: voice.feedback) { _ in updateShown() }
     }
@@ -8312,6 +8425,11 @@ private struct VoiceIslandView: View {
                 .frame(width: maxWidth, height: 174)
                 .opacity(contentShown ? 1 : 0)
                 .offset(y: contentShown ? 0 : 6)
+            // Logo 眼睛连贯进岛：缩着时是真岛里一对小眼，
+            // 展开时跟着岛长大上移；倾听随声、思考看向一侧
+            // 带三点、执行点头。关岛缩回小眼再消失。
+            LogoEyesView(expanded: expanded, closing: closing,
+                             maxWidth: maxWidth)
         }
         .frame(width: width, height: height)
         .clipShape(RoundedRectangle(cornerRadius: corner,
@@ -8354,8 +8472,8 @@ private struct VoiceIslandView: View {
     }
 
     private var content: some View {
-        // 岛里只留语音字和底部中间一条白波纹：
-        // 不要麦克风图标，不要右上角蓝色波纹
+        // 岛里 Logo 眼睛在上（overlay），语音字在中，
+        // 底部中间一条白波纹；不要麦克风/右上波纹
         VStack(alignment: .center, spacing: 10) {
             VoiceFlowLayout(lineSpacing: 6) {
                 ForEach(Array(tokens.enumerated()), id: \.offset) {
@@ -8369,7 +8487,7 @@ private struct VoiceIslandView: View {
             // 不加 clipped：加了左边下边会被框切出直边，
             // 模糊和放大要能自然散出框外
             .frame(maxWidth: .infinity)
-            .frame(height: 74, alignment: .bottom)
+            .frame(height: 58, alignment: .bottom)
             Spacer(minLength: 0)
             ZStack {
                 // 白波纹在底部正中间，随声音动，120 帧走
@@ -8378,8 +8496,113 @@ private struct VoiceIslandView: View {
             .frame(maxWidth: .infinity)
         }
         .padding(.horizontal, 18)
-        .padding(.vertical, 16)
+        .padding(.top, 46)
+        .padding(.bottom, 14)
         .shadow(color: .black.opacity(0.32), radius: 2, x: 0, y: 0.5)
+    }
+}
+
+
+/// Logo 两只白椭圆眼：倾听时随音量胀、会眨眼；
+/// 思考时看向右上、三点依次亮；执行时压扁点头。
+/// 位置大小跟着岛展开/缩回同一根弹簧，连贯进出岛。
+private struct LogoEyesView: View {
+    let expanded: Bool
+    let closing: Bool
+    let maxWidth: CGFloat
+    @ObservedObject var voice = VoiceInput.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+            let t = ctx.date.timeIntervalSinceReferenceDate
+            let phase = voice.cancelArmed ? "cancel" : voice.phase
+            let level = voice.levels.last ?? 0.08
+            // 眨眼：每 3.4 秒压扁 0.12 秒（思考/执行不眨）
+            let blinkCycle = t.truncatingRemainder(dividingBy: 3.4)
+            let blinking = phase == "listening" && blinkCycle < 0.12
+            let eyeW: CGFloat = expanded ? 17 : 7
+            let eyeH: CGFloat = expanded ? 27 : 11
+            let gap: CGFloat = expanded ? 30 : 14
+            let scaleY: CGFloat = blinking ? 0.12
+                : phase == "executing" ? 0.62
+                : phase == "network" ? 0.38
+                : phase == "loadFailed" ? 0.5
+                : phase == "cancel" ? 0.45 : 1
+            let swell: CGFloat = phase == "listening"
+                ? 1 + level * 0.16 : 1
+            // 思考看右上左右瞟；执行点头上下弹
+            let lookX: CGFloat = !expanded ? 0
+                : phase == "thinking" ? CGFloat(sin(t * 2.4)) * 7
+                : phase == "confused" ? CGFloat(sin(t * 9)) * 5
+                : phase == "loadFailed" ? CGFloat(sin(t * 6)) * 3
+                : phase == "cancel" ? CGFloat(sin(t * 10)) * 5 : 0
+            let nodY: CGFloat = !expanded ? 0
+                : phase == "executing"
+                    ? CGFloat(abs(sin(t * 5.2))) * -5
+                : phase == "network" || phase == "loadFailed" ? 5 : 0
+            // 困惑两眼反向歪、加载失败两眼交叉，网络错误垂眼
+            let tilt: Double = phase == "confused" && expanded ? 18 : 0
+            ZStack {
+                HStack(spacing: gap) {
+                    Ellipse().fill(.white)
+                        .frame(width: eyeW, height: eyeH)
+                        .rotationEffect(.degrees(tilt))
+                    Ellipse().fill(.white)
+                        .frame(width: eyeW, height: eyeH)
+                        .rotationEffect(.degrees(-tilt))
+                }
+                .scaleEffect(x: swell, y: scaleY * swell,
+                             anchor: .center)
+                if phase == "thinking" && expanded {
+                    HStack(spacing: 4) {
+                        ForEach(0..<3, id: \.self) { i in
+                            Circle().fill(.white)
+                                .frame(width: 5, height: 5)
+                                .opacity(0.25 + 0.75 * max(0,
+                                    sin(t * 4.2 - Double(i) * 0.9)))
+                        }
+                    }
+                    .offset(x: 52, y: -14)
+                }
+                if expanded && phase == "cancel" {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(.white)
+                        .offset(x: 50, y: -14)
+                }
+                if expanded && phase == "confused" {
+                    Text("?")
+                        .font(.system(size: 22, weight: .heavy))
+                        .foregroundStyle(.white)
+                        .offset(x: 50, y: -16)
+                        .rotationEffect(.degrees(sin(t * 6) * 10))
+                }
+                if expanded && phase == "network" {
+                    Image(systemName: "wifi.slash")
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundStyle(.white)
+                        .offset(x: 54, y: -12)
+                        .opacity(0.55 + 0.45 * abs(sin(t * 3.4)))
+                }
+                if expanded && phase == "loadFailed" {
+                    Text("!")
+                        .font(.system(size: 22, weight: .heavy))
+                        .foregroundStyle(.white)
+                        .offset(x: 50, y: -16)
+                }
+            }
+            // 展开后 Logo 在岛左侧，缩着时在真岛正中，
+            // 跟着岛展开连贯滑到左边
+            .offset(x: (expanded ? -maxWidth / 2 + 58 : 0) + lookX,
+                    y: (expanded ? -62 : 0) + nodY)
+            .opacity(closing && !expanded ? 0.9 : 1)
+            .animation(reduceMotion ? nil
+                       : .spring(response: 0.54,
+                                 dampingFraction: 0.78),
+                       value: expanded)
+        }
+        .allowsHitTesting(false)
     }
 }
 

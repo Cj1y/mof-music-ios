@@ -2942,7 +2942,7 @@ struct LocalPlaylistDetailView: View {
                     Label("播放全部", systemImage: "play.fill")
                 }
                 Button {
-                    if player.mode != .shuffle { player.mode = .shuffle }
+                    if player.mode != .shuffle { player.setMode(.shuffle) }
                     player.play(songs: songs, startAt: 0); showPlayer = true
                 } label: { Label("随机播放", systemImage: "shuffle") }
                 Menu {
@@ -3214,7 +3214,7 @@ final class SiriMediaHandler: NSObject,
         Task { @MainActor in
             let state = AppState.shared
             if shuffle == true {
-                state.player.mode = .shuffle
+                state.player.setMode(.shuffle)
             } else if repeatMode == .one {
                 state.player.setMode(.single)
             } else if repeatMode == .all {
