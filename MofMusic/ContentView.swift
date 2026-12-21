@@ -5,7 +5,6 @@ import AVFoundation
 import Speech
 import NaturalLanguage
 import WebKit
-import Network
 import CoreImage.CIFilterBuiltins
 
 // MARK: - 网页液态玻璃配色（照真站 theme-glass 变量）
@@ -7032,25 +7031,7 @@ final class VoiceInput: ObservableObject {
     /// 网络通不通（系统路径监听）：加载不出来时分清
     /// 是网络错误还是加载失败，Logo 动作不一样
     private(set) var networkOK = true
-    private let pathMonitor = NWPathMonitor()
-
-    init() {
-        pathMonitor.pathUpdateHandler = { [weak self] path in
-            Task { @MainActor in
-                self?.networkOK = path.status == .satisfied
-            }
-        }
-        pathMonitor.start(queue: DispatchQueue(label: "mof.voice.path"))
-        refreshVocabulary()
-    }
-
-    /// 听不懂/没找到：岛里 Logo 做困惑动作，字换成原因
-    func markConfused(_ message: String = "没听懂") {
-        guard phase == "thinking" || phase == "executing" else { return }
-        phase = "confused"
-        feedback = message
-        text = message
-    }
+    init() { refreshVocabulary() }
 
     private let engine = AVAudioEngine()
     private var recognizer: SFSpeechRecognizer?
@@ -7316,6 +7297,20 @@ final class VoiceInput: ObservableObject {
             return "下一首"
         }
         if heard.contains("上一") { return "上一首" }
+        for (alias, name) in [("网易云", "网易云"), ("QQ音乐", "QQ音乐"),
+                              ("酷狗", "酷狗"), ("汽水", "汽水"),
+                              ("波点", "波点"), ("酷我", "酷我")]
+        where heard.contains(alias)
+            && (heard.contains("播放") || heard.contains("放")) {
+            return name + "播放"
+        }
+        for prefix in ["搜索一下", "搜一下", "查找", "搜索", "搜"] {
+            if heard.hasPrefix(prefix) {
+                let q = String(heard.dropFirst(prefix.count))
+                    .trimmingCharacters(in: .whitespaces)
+                return q.isEmpty ? "打开搜索" : "搜索" + q
+            }
+        }
         return "开始播放"
     }
 
@@ -7908,7 +7903,7 @@ enum VoiceCommand {
                     return
                 }
                 state.showToast("没找到" + artist + "的歌")
-                    return
+                return
             }
             let kuwoHits = await API.search(artist, source: "kuwo",
                                             timeout: 6)
@@ -7972,7 +7967,7 @@ enum VoiceCommand {
             }
             if songs.isEmpty {
                 state.showToast("先同步我喜欢的音乐")
-                    return
+                return
             }
             state.player.play(songs: songs, startAt: 0)
         }
