@@ -7095,8 +7095,9 @@ final class VoiceInput: ObservableObject {
     /// 松手后的反馈字（如「开始播放」）：非空时岛停留不关，
     /// 歌加载出声了才清掉关岛
     @Published var feedback = ""
-    /// Logo 岛内三段：listening 倾听 / thinking 思考 /
-    /// executing 执行动作，空就是岛关着
+    /// Logo 岛内动作：listening 倾听 / waitingOK 回 OK
+    /// 等加载出声 / thinking 思考 / executing 执行，
+    /// 空就是岛关着
     @Published var phase = ""
     private var feedbackTask: Task<Void, Never>?
     /// 网络通不通（系统路径监听）：加载不出来时分清
@@ -7116,7 +7117,8 @@ final class VoiceInput: ObservableObject {
 
     /// 听不懂/没找到：岛里 Logo 做困惑动作，字换成原因
     func markConfused(_ message: String = "没听懂") {
-        guard phase == "thinking" || phase == "executing" else { return }
+        guard phase == "thinking" || phase == "executing"
+            || phase == "waitingOK" else { return }
         phase = "confused"
         feedback = message
         text = message
@@ -7446,28 +7448,36 @@ final class VoiceInput: ObservableObject {
         let startKey = player.current?.key
         let startTime = player.currentTime
         feedback = Self.feedbackText(heard)
-        phase = "thinking"
-        // 识别完先停留显示识别到的话，等出声了
-        // 再换「开始播放」，停一下消失
-        text = feedback == "开始播放" ? heard : feedback
+        // 要等歌加载的，先回「OK」在岛里等，
+        // 不再做思考三点和点头；真出声了再换「开始播放」
+        let waitsForSound = feedback == "开始播放"
+            || feedback == "下一首" || feedback == "上一首"
+            || feedback.hasSuffix("播放")
+        phase = waitsForSound ? "waitingOK" : "thinking"
+        text = waitsForSound ? "OK" : feedback
         levels = Array(repeating: 0.08, count: 28)
         active = false
         VoiceCommand.run(heard, wasPlaying: wasPlaying)
         feedbackTask?.cancel()
         feedbackTask = Task { @MainActor [weak self] in
-            // 思考一小拍就进入执行动作（Logo 点头），
-            // 再停留看清反馈、等加载出声
-            try? await Task.sleep(nanoseconds: 750_000_000)
             guard let self = self, !Task.isCancelled else { return }
-            if self.phase == "thinking" { self.phase = "executing" }
-            try? await Task.sleep(nanoseconds: 450_000_000)
+            if !waitsForSound {
+                // 不等加载的反馈照旧：思考一小拍进入执行动作
+                try? await Task.sleep(nanoseconds: 750_000_000)
+                guard !Task.isCancelled else { return }
+                if self.phase == "thinking" { self.phase = "executing" }
+                try? await Task.sleep(nanoseconds: 450_000_000)
+            }
             var sawReset = startTime <= 0.3
             var didLoad = self.feedback == "已暂停" || self.feedback.hasPrefix("搜索")
-            // 最多等 6 秒：搜不到/加载太久也不把岛挂死
-            for _ in 0..<51 {
+            // OK 最多等约 6 秒出声：加载太久也不把岛挂死，
+            // 超时走网络错误/加载失败动作
+            for _ in 0..<(waitsForSound ? 63 : 51) {
                 guard !Task.isCancelled else { return }
                 let player = AppState.shared.player
                 if self.feedback == "已暂停" { break }
+                // 没找到已换困惑动作：别再挂着 OK 等满
+                if self.phase == "confused" { break }
                 if player.currentTime < 0.3
                     || player.currentTime < startTime - 0.5 {
                     sawReset = true
@@ -7479,13 +7489,18 @@ final class VoiceInput: ObservableObject {
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
             guard !Task.isCancelled else { return }
-            // 出声了显示「开始播放」就消失，别停着等；
-            // 手动执行的其他反馈停 1.2 秒看清
-            if didLoad && self.feedback == "开始播放" {
+            // 等到真出声才从「OK」换「开始播放」，
+            // 停一下就消失；其他手动反馈停 1.2 秒看清
+            if didLoad && waitsForSound {
+                self.phase = "executing"
                 self.text = "开始播放"
                 try? await Task.sleep(nanoseconds: 600_000_000)
                 guard !Task.isCancelled else { return }
             } else if didLoad && manualRun {
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                guard !Task.isCancelled else { return }
+            }
+            if !didLoad && self.phase == "confused" {
                 try? await Task.sleep(nanoseconds: 1_200_000_000)
                 guard !Task.isCancelled else { return }
             }
@@ -8760,6 +8775,7 @@ private struct VoiceIslandView: View {
 
 
 /// Logo 两只白椭圆眼：倾听时随音量胀、会眨眼；
+/// 等加载回 OK 时右眼眨一下带对勾、轻轻浮动等出声；
 /// 思考时看向右上、三点依次亮；执行时压扁点头。
 /// 位置大小跟着岛展开/缩回同一根弹簧，连贯进出岛。
 private struct LogoEyesView: View {
@@ -8796,7 +8812,13 @@ private struct LogoEyesView: View {
             let nodY: CGFloat = !expanded ? 0
                 : phase == "executing"
                     ? CGFloat(abs(sin(t * 5.2))) * -5
+                : phase == "waitingOK"
+                    ? CGFloat(sin(t * 2.6)) * 1.6
                 : phase == "network" || phase == "loadFailed" ? 5 : 0
+            // 等加载的 OK 动作：右眼每 1.6 秒眨一下，
+            // 左眼睁着，不再左右瞟、不点头
+            let okWink = phase == "waitingOK"
+                && t.truncatingRemainder(dividingBy: 1.6) < 0.16
             // 困惑两眼反向歪、加载失败两眼交叉，网络错误垂眼
             let tilt: Double = phase == "confused" && expanded ? 18 : 0
             ZStack {
@@ -8806,10 +8828,18 @@ private struct LogoEyesView: View {
                         .rotationEffect(.degrees(tilt))
                     Ellipse().fill(.white)
                         .frame(width: eyeW, height: eyeH)
+                        .scaleEffect(x: 1, y: okWink ? 0.16 : 1,
+                                     anchor: .center)
                         .rotationEffect(.degrees(-tilt))
                 }
                 .scaleEffect(x: swell, y: scaleY * swell,
                              anchor: .center)
+                if phase == "waitingOK" && expanded {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 16, weight: .heavy))
+                        .foregroundStyle(.white)
+                        .offset(x: 50, y: -14)
+                }
                 if phase == "thinking" && expanded {
                     HStack(spacing: 4) {
                         ForEach(0..<3, id: \.self) { i in
