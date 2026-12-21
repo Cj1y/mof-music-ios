@@ -8445,7 +8445,9 @@ private struct VoiceIslandView: View {
 
     var body: some View {
         ZStack {
-            glassBase
+            // 不用真玻璃打底：展开动画每帧都要对身后整面
+            // 瀑布墙做折射采样，墙一动就掉帧卡顿。
+            // 渐变本身就是上实黑下透的样，肉眼一样。
             RoundedRectangle(cornerRadius: corner, style: .continuous)
                 .fill(LinearGradient(
                     stops: [
@@ -8469,8 +8471,6 @@ private struct VoiceIslandView: View {
         .frame(width: width, height: height)
         .clipShape(RoundedRectangle(cornerRadius: corner,
                                     style: .continuous))
-        .shadow(color: .black.opacity(expanded ? 0.18 : 0),
-                radius: 18, x: 0, y: 6)
         .onAppear {
             if reduceMotion {
                 expanded = true
