@@ -8250,6 +8250,7 @@ final class AppState: ObservableObject {
     @Published var pendingTab: Int? = nil
     /// 语音「搜索xxx」：切到搜索页后 SearchView 消费并出结果
     @Published var pendingSearchQuery: String? = nil
+    @Published var pendingSearchSource: String? = nil
     // 图标长按菜单待执行项：冷启动先记下，ContentView 上屏就真执行；
     // 后台点进来 ContentView 还在，onChange 立刻执行。不再只打开 App。
     @Published var pendingQuickAction: String? = nil

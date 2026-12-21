@@ -1948,6 +1948,10 @@ struct HomeView: View {
                     .onChange(of: state.pendingSearchQuery) { q in
                     if let q {
                         state.pendingSearchQuery = nil
+                        if let src = state.pendingSearchSource {
+                            state.pendingSearchSource = nil
+                            source = src
+                        }
                         query = q
                         Task { await doSearch(reset: true, q: q) }
                     }
@@ -3293,6 +3297,10 @@ struct SearchView: View {
                 .task {
                     if let q = state.pendingSearchQuery {
                         state.pendingSearchQuery = nil
+                        if let src = state.pendingSearchSource {
+                            state.pendingSearchSource = nil
+                            source = src
+                        }
                         query = q
                         await doSearch(reset: true, q: q)
                     }
@@ -7583,6 +7591,40 @@ enum VoiceCommand {
             && !cmd.hasPrefix("搜") {
             playLiked()
             return
+        }
+        // 指定音源搜索：「用QQ搜索xxx」「在酷狗搜xxx」
+        for lead in ["用", "在", ""] {
+            var done = false
+            for (alias, source) in [("网易云音乐", "netease"),
+                                    ("网易云", "netease"),
+                                    ("QQ音乐", "qq"), ("QQ", "qq"),
+                                    ("酷狗音乐", "kugou"), ("酷狗", "kugou"),
+                                    ("汽水音乐", "qishui"), ("汽水", "qishui"),
+                                    ("波点音乐", "bodian"), ("波点", "bodian"),
+                                    ("酷我音乐", "kuwo"), ("酷我", "kuwo")]
+            where cmd.hasPrefix(lead + alias) {
+                var rest = String(cmd.dropFirst(lead.count + alias.count))
+                    .trimmingCharacters(in: .whitespaces)
+                for prefix in ["搜索一下", "搜一下", "查找", "搜索", "搜"]
+                where rest.hasPrefix(prefix) {
+                    rest = String(rest.dropFirst(prefix.count))
+                        .trimmingCharacters(in: .whitespaces)
+                    if !state.selectedSources.contains(source) {
+                        state.selectedSources.append(source)
+                        state.persist()
+                    }
+                    state.pendingSearchSource = source
+                    state.pendingSearchQuery = rest.isEmpty ? nil : rest
+                    state.pendingTab = 3
+                    if wasPlaying && !state.player.isPlaying {
+                        state.player.toggle()
+                    }
+                    done = true
+                    break
+                }
+                break
+            }
+            if done { return }
         }
         // 「搜索xxx」：唤醒搜索页并直接出结果，不自动播放
         for prefix in ["搜索一下", "搜一下", "查找", "搜索", "搜"] {
