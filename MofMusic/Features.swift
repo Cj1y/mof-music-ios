@@ -2843,6 +2843,7 @@ struct LocalPlaylistDetailView: View {
     @State private var confirmDelete = false
     @State private var showEdit = false
     @State private var showExport = false
+    @State private var query = ""
 
     private var playlist: LocalPlaylist? {
         state.localPlaylists.first { $0.id == playlistId }
@@ -2878,7 +2879,17 @@ struct LocalPlaylistDetailView: View {
                     }
                     Spacer()
                 }
-                .padding(.top, 14).padding(.bottom, 14)
+                .padding(.top, 14).padding(.bottom, 6)
+                if !songs.isEmpty {
+                    SystemSearchBar(text: $query,
+                                    placeholder: "搜索歌单内歌曲",
+                                    onSubmit: { query = $0 },
+                                    onClear: { query = "" })
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 52)
+                        .padding(.horizontal, -8)
+                        .padding(.bottom, 8)
+                }
 
                 if selecting {
                     HStack(spacing: 14) {
@@ -2902,8 +2913,10 @@ struct LocalPlaylistDetailView: View {
                         .font(.subheadline).foregroundStyle(G.inkSoft)
                         .frame(maxWidth: .infinity).padding(.vertical, 28)
                 } else if selecting {
+                    let found = playlistFiltered(songs, query: query)
                     LazyVStack(spacing: 0) {
-                        ForEach(Array(songs.enumerated()), id: \.offset) { i, song in
+                        ForEach(Array(found.enumerated()), id: \.offset) { i, pair in
+                            let song = pair.1
                             HStack(spacing: 12) {
                                 Image(systemName: picked.contains(song.key)
                                       ? "checkmark.circle.fill" : "circle")
@@ -2916,7 +2929,7 @@ struct LocalPlaylistDetailView: View {
                                 if picked.contains(song.key) { picked.remove(song.key) }
                                 else { picked.insert(song.key) }
                             }
-                            if i < songs.count - 1 {
+                            if i < found.count - 1 {
                                 Divider().overlay(G.line).padding(.leading, 76)
                             }
                         }
@@ -2929,7 +2942,22 @@ struct LocalPlaylistDetailView: View {
                     }
                     .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                 } else {
-                    SongCardList(songs: songs, showPlayer: $showPlayer)
+                    let found = playlistFiltered(songs, query: query)
+                    if found.isEmpty {
+                        Text("歌单里没找到")
+                            .font(.subheadline).foregroundStyle(G.inkSoft)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 28)
+                    } else {
+                        SongCardList(
+                            songs: found.map(\.1),
+                            showPlayer: $showPlayer,
+                            onTapIndex: { i in
+                                player.play(songs: songs,
+                                            startAt: found[i].0)
+                                showPlayer = true
+                            })
+                    }
                 }
                 Color.clear.frame(height: 56)
             }

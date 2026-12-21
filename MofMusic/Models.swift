@@ -7621,6 +7621,8 @@ final class Player: ObservableObject {
         info[MPNowPlayingInfoPropertyPlaybackRate] =
             isPlaying ? 1.0 : 0.0
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        MPNowPlayingInfoCenter.default().playbackState =
+            isPlaying ? .playing : .paused
     }
 
     private func updateNowPlaying(song: Song) {
@@ -7632,6 +7634,11 @@ final class Player: ObservableObject {
             MPMediaItemPropertyPlaybackDuration: duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+            // 标明是音频：系统岛认准这是本 App 的播放，
+            // 点岛/封面才跳回 App，不标会被当普通信息摆着
+            MPNowPlayingInfoPropertyMediaType:
+                MPNowPlayingInfoMediaType.audio.rawValue,
         ]
         // 锁屏 3:4 全屏封面先挂上；这函数会被封面匹配等事
         // 反复调，不带上会被这次重写冲掉。

@@ -2406,9 +2406,21 @@ struct LocalCoverImage: View {
     }
 }
 
+/// 歌单内搜索：歌名/歌手都认，不分大小写
+func playlistFiltered(_ songs: [Song], query: String)
+    -> [(Int, Song)] {
+    let q = query.trimmingCharacters(in: .whitespaces)
+    if q.isEmpty { return Array(songs.enumerated()) }
+    return songs.enumerated().filter { _, song in
+        song.title.localizedStandardContains(q)
+            || song.artist.localizedStandardContains(q)
+    }
+}
+
 struct SongListView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
+    @State private var query = ""
     let title: String
     let cover: String
     var localCoverId: String? = nil
@@ -2446,9 +2458,35 @@ struct SongListView: View {
                     }
                     Spacer()
                 }
-                .padding(.top, 14).padding(.bottom, 14)
+                .padding(.top, 14).padding(.bottom, 6)
                 if !songs.isEmpty {
-                    SongCardList(songs: songs, numbered: numbered, showPlayer: $showPlayer)
+                    SystemSearchBar(text: $query,
+                                    placeholder: "搜索歌单内歌曲",
+                                    onSubmit: { query = $0 },
+                                    onClear: { query = "" })
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 52)
+                        .padding(.horizontal, -8)
+                        .padding(.bottom, 8)
+                }
+                if !songs.isEmpty {
+                    let found = playlistFiltered(songs, query: query)
+                    if found.isEmpty {
+                        Text("歌单里没找到")
+                            .font(.subheadline).foregroundStyle(G.inkSoft)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 28)
+                    } else {
+                        SongCardList(
+                            songs: found.map(\.1), numbered: numbered,
+                            showPlayer: $showPlayer,
+                            onTapIndex: { i in
+                                // 队列还是整张歌单，从点中那首播
+                                player.play(songs: songs,
+                                            startAt: found[i].0)
+                                showPlayer = true
+                            })
+                    }
                 } else if loading {
                     // 还没拿到歌先摆骨架行，页头头像名字已经在，不整页空转圈
                     VStack(spacing: 0) {
