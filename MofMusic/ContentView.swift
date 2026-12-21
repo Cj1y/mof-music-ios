@@ -7447,7 +7447,9 @@ final class VoiceInput: ObservableObject {
         let startTime = player.currentTime
         feedback = Self.feedbackText(heard)
         phase = "thinking"
-        text = feedback
+        // 识别完先停留显示识别到的话，等出声了
+        // 再换「开始播放」，停一下消失
+        text = feedback == "开始播放" ? heard : feedback
         levels = Array(repeating: 0.08, count: 28)
         active = false
         VoiceCommand.run(heard, wasPlaying: wasPlaying)
@@ -7477,9 +7479,13 @@ final class VoiceInput: ObservableObject {
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
             guard !Task.isCancelled else { return }
-            // 手动执行后停留：反馈字多停 2.5 秒再关岛，
-            // 看清执行了什么；唤醒自动执行照旧
-            if didLoad && manualRun {
+            // 出声了显示「开始播放」，停 1.5 秒消失；
+            // 手动执行的其他反馈多停 2.5 秒看清
+            if didLoad && self.feedback == "开始播放" {
+                self.text = "开始播放"
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard !Task.isCancelled else { return }
+            } else if didLoad && manualRun {
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
                 guard !Task.isCancelled else { return }
             }
