@@ -7,7 +7,8 @@ import NaturalLanguage
 import WebKit
 import Network
 import CoreImage.CIFilterBuiltins
-import MusicKit
+import MediaPlayer
+import StoreKit
 
 // MARK: - 网页液态玻璃配色（照真站 theme-glass 变量）
 enum G {
@@ -3860,7 +3861,7 @@ struct SettingsView: View {
                     .disabled(appleBusy)
                     rowDivider
                     Button("停止") {
-                        ApplicationMusicPlayer.shared.pause()
+                        MPMusicPlayerController.systemMusicPlayer.pause()
                         if !appleStatus.isEmpty {
                             appleStatus += "\n播放：已停止"
                         }
@@ -3973,10 +3974,12 @@ struct SettingsView: View {
         .iosGlassBack()
     }
 
-    /// Apple Music 试播：授权 → 会员 → 按当前歌搜 → 真播放。
-    /// 每一步结果都写进状态行；哪步失败就停在哪步并摆错误原文，
-    /// 不拿试听片段冒充完整播放。MusicKit 是苹果后台按包名开的
-    /// 服务，免费自签能不能开只能真机验，这里不预设结论。
+    /// Apple Music 试播（老路）：授权 → 会员 → 读资料库歌单 →
+    /// 公开搜歌拿编号 → 系统播放器按编号真播放。
+    /// 不走 MusicKit：那条要付费开发者后台按包名开通，
+    /// 免费自签开不了。这条只靠她自己的会员和授权，
+    /// 能不能通只能真机验。每一步结果都写进状态行，
+    /// 卡在哪步、错误原文是什么，一眼能看。
     @MainActor
     private func appleTrial() async {
         appleBusy = true
@@ -3985,7 +3988,11 @@ struct SettingsView: View {
         func show() { appleStatus = lines.joined(separator: "\n") }
 
         lines.append("授权：请求中"); show()
-        let auth = await MusicAuthorization.request()
+        let auth = await withCheckedContinuation { cont in
+            SKCloudServiceController.requestAuthorization {
+                cont.resume(returning: $0)
+            }
+        }
         let authText: String
         switch auth {
         case .authorized: authText = "已允许"
@@ -3997,39 +4004,91 @@ struct SettingsView: View {
         lines[0] = "授权：\(authText)"; show()
         guard auth == .authorized else { return }
 
-        do {
-            let sub = try await MusicSubscription.current
-            lines.append("会员：\(sub.canPlayCatalogContent ? "可播完整歌曲" : "不能播完整歌曲")")
-            lines.append("云资料库：\(sub.hasCloudLibraryEnabled ? "开" : "关")")
-        } catch {
-            lines.append("会员：失败")
-            lines.append("错误：\(error.localizedDescription)")
+        let controller = SKCloudServiceController()
+        let (caps, capsError) = await withCheckedContinuation {
+            (cont: CheckedContinuation<(SKCloudServiceCapability, Error?), Never>) in
+            controller.requestCapabilities { caps, error in
+                cont.resume(returning: (caps, error))
+            }
         }
+        withExtendedLifetime(controller) {}
+        if let capsError {
+            lines.append("会员：失败")
+            lines.append("错误：\(capsError.localizedDescription)")
+        } else {
+            lines.append("会员：\(caps.contains(.musicCatalogPlayback) ? "可播完整歌曲" : "不能播完整歌曲")")
+            lines.append("云资料库：\(caps.contains(.addToCloudMusicLibrary) ? "开" : "关")")
+        }
+        show()
+
+        let playlists = MPMediaQuery.playlists().collections ?? []
+        let names = playlists.prefix(3).compactMap {
+            ($0 as? MPMediaPlaylist)?.name
+        }
+        lines.append("资料库歌单：\(playlists.count) 个"
+                     + (names.isEmpty ? "" : "（\(names.joined(separator: "、"))）"))
         show()
 
         let term = player.current.map { "\($0.title) \($0.artist)" }
             ?? "晴天 周杰伦"
+        // 先按她账号的地区搜，搜不到再换港/台/美，
+        // 状态行写明最后用的哪个地区
+        let accountRegion = await withCheckedContinuation {
+            (cont: CheckedContinuation<String?, Never>) in
+            controller.requestStorefrontCountryCode { code, _ in
+                cont.resume(returning: code)
+            }
+        }
+        withExtendedLifetime(controller) {}
+        var regions: [String] = []
+        for r in [accountRegion, Locale.current.region?.identifier,
+                  "HK", "TW", "US"] {
+            if let r, !r.isEmpty, !regions.contains(r) { regions.append(r) }
+        }
         lines.append("搜歌：\(term)"); show()
         do {
-            var request = MusicCatalogSearchRequest(
-                term: term, types: [MusicKit.Song.self])
-            request.limit = 10
-            let songs = try await request.response().songs
-            guard let first = songs.first else {
+            var results: [[String: Any]] = []
+            for region in regions {
+                var comps = URLComponents(
+                    string: "https://itunes.apple.com/search")!
+                comps.queryItems = [
+                    URLQueryItem(name: "term", value: term),
+                    URLQueryItem(name: "media", value: "music"),
+                    URLQueryItem(name: "entity", value: "song"),
+                    URLQueryItem(name: "limit", value: "10"),
+                    URLQueryItem(name: "country", value: region),
+                ]
+                let (data, _) = try await URLSession.shared
+                    .data(from: comps.url!)
+                let obj = try JSONSerialization.jsonObject(with: data)
+                    as? [String: Any]
+                results = obj?["results"] as? [[String: Any]] ?? []
+                if !results.isEmpty {
+                    lines[lines.count - 1] = "搜歌：\(term)（\(region)）"
+                    show()
+                    break
+                }
+            }
+            let picked = results.first {
+                ($0["trackName"] as? String) == player.current?.title
+            } ?? results.first
+            guard let picked,
+                  let trackId = (picked["trackId"] as? NSNumber)?.stringValue
+            else {
                 lines.append("搜歌：没搜到"); show(); return
             }
-            // 认准同名那首，没有同名才用第一首并摆明歌名歌手
-            let song = songs.first {
-                $0.title == player.current?.title
-            } ?? first
-            lines.append("歌曲：\(song.title) - \(song.artistName)"); show()
+            let name = picked["trackName"] as? String ?? ""
+            let artist = picked["artistName"] as? String ?? ""
+            lines.append("歌曲：\(name) - \(artist)"); show()
 
             if player.isPlaying { player.toggle() }
-            ApplicationMusicPlayer.shared.queue = [song]
+            let system = MPMusicPlayerController.systemMusicPlayer
+            system.setQueue(with: [trackId])
             lines.append("播放：加载中"); show()
-            try await ApplicationMusicPlayer.shared.play()
+            system.play()
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
             let statusText: String
-            switch ApplicationMusicPlayer.shared.state.playbackStatus {
+            switch system.playbackState {
             case .playing: statusText = "正在播放"
             case .paused: statusText = "已暂停"
             case .stopped: statusText = "已停止"
@@ -4037,14 +4096,17 @@ struct SettingsView: View {
             case .seekingForward, .seekingBackward: statusText = "快进快退中"
             @unknown default: statusText = "未知"
             }
-            lines[lines.count - 1] = "播放：\(statusText)"; show()
+            lines[lines.count - 1] = "播放：\(statusText)"
+            if let now = system.nowPlayingItem {
+                lines.append("系统正在播：\(now.title ?? "") - \(now.artist ?? "")")
+            }
+            show()
         } catch {
             lines.append("错误：\(error.localizedDescription)")
             lines.append("\(error)")
             show()
         }
     }
-
     private var rowDivider: some View {
         Divider().overlay(G.line).padding(.leading, 20)
     }
