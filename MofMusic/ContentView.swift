@@ -7272,8 +7272,10 @@ final class VoiceInput: ObservableObject {
                 if self.wakeListening {
                     let flat = heard.lowercased()
                         .replacingOccurrences(of: " ", with: "")
-                    if flat.contains("mofmof") || flat.contains("莫夫莫夫")
-                        || flat.contains("摸夫摸夫")
+                    if flat.contains("mofmof") || flat.contains("moffmoff")
+                        || flat.contains("莫夫莫夫") || flat.contains("摸夫摸夫")
+                        || flat.contains("mo腐mo腐") || flat.contains("莫腐莫腐")
+                        || flat.contains("摸腐摸腐") || flat.contains("末夫末夫")
                         || flat.contains("moremore") {
                         self.wakeListening = false
                         self.teardown()
@@ -8364,7 +8366,7 @@ private struct VoiceWordView: View {
     private var tierScale: CGFloat {
         if uniform { return 1 }
         let back = total - 1 - index
-        if back <= 0 { return 1.14 }
+        if back <= 0 { return 1.05 }
         if back == 1 { return 1.0 }
         if back == 2 { return 0.92 }
         return 0.85
@@ -8586,7 +8588,7 @@ private struct VoiceIslandView: View {
             // 不加 clipped：加了左边下边会被框切出直边，
             // 模糊和放大要能自然散出框外
             .frame(maxWidth: .infinity)
-            .frame(height: 58, alignment: .bottom)
+            .frame(height: 46, alignment: .bottom)
             Spacer(minLength: 0)
             ZStack {
                 // 白波纹在底部正中间，随声音动，120 帧走
@@ -8595,7 +8597,7 @@ private struct VoiceIslandView: View {
             .frame(maxWidth: .infinity)
         }
         .padding(.horizontal, 18)
-        .padding(.top, 46)
+        .padding(.top, 60)
         .padding(.bottom, 14)
         .shadow(color: .black.opacity(0.32), radius: 2, x: 0, y: 0.5)
     }
