@@ -2399,15 +2399,16 @@ struct LocalCoverImage: View {
     let playlistId: String
     let fallbackURL: String
     var size: CGFloat = 52
+    var cornerRadius: CGFloat? = nil
     @State private var image: UIImage?
     var body: some View {
         Group {
             if let image {
                 Image(uiImage: image).resizable().scaledToFill()
                     .frame(width: size, height: size)
-                    .clipShape(RoundedRectangle(cornerRadius: size * 0.16, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius ?? size * 0.16, style: .continuous))
             } else {
-                CoverImage(url: fallbackURL, size: size)
+                CoverImage(url: fallbackURL, size: size, cornerRadius: cornerRadius)
             }
         }
         .task(id: "\(playlistId)|\(state.playlistCoverVersion)") {
@@ -2590,15 +2591,6 @@ struct SongListView: View {
                     if player.mode != .shuffle { player.setMode(.shuffle) }
                     player.play(songs: sortedSongs, startAt: 0); showPlayer = true
                 } label: { Label("随机播放", systemImage: "shuffle") }
-                Menu {
-                    ForEach(["添加顺序", "歌名", "歌手", "时长"], id: \.self) { mode in
-                        Button { sortMode = mode } label: {
-                            if sortMode == mode {
-                                Label(mode, systemImage: "checkmark")
-                            } else { Text(mode) }
-                        }
-                    }
-                } label: { Label("排列", systemImage: "arrow.up.arrow.down") }
             } label: {
                 Image(systemName: "ellipsis")
                     .foregroundStyle(G.ink)
@@ -2770,6 +2762,9 @@ struct PlaylistsView: View {
     @State private var selectedKeys: Set<String> = []
     @State private var foldedExpanded = false
     @AppStorage("foldedPlaylistKeys") private var foldedRaw = ""
+    // 排列：歌单列表页切两列大图（横屏四列），歌单名在图下，
+    // 照专辑展示页样子；选择记本机，下次打开还是这个排列
+    @AppStorage("playlistGridLayout") private var gridLayout = false
 
     private enum PlaylistDestination {
         case remote(PlaylistInfo)
@@ -2854,6 +2849,12 @@ struct PlaylistsView: View {
 
     var body: some View {
         NavigationStack {
+          GeometryReader { geo in
+            let landscape = geo.size.width > geo.size.height
+            let cols = landscape ? 4 : 2
+            let gap: CGFloat = 16
+            let cell = (geo.size.width - 32 - gap * CGFloat(cols - 1))
+                / CGFloat(cols)
             ScrollViewReader { proxy in
                 // 和主页/搜索/我的一样用 ScrollView，不用 List：
                 // List 自带顶部留白，会把大标题往下推，和其他页不在同一高度。
@@ -2899,6 +2900,15 @@ struct PlaylistsView: View {
                                         } label: {
                                             Label("选择", systemImage: "checkmark.circle")
                                         }
+                                        Button {
+                                            withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
+                                                gridLayout.toggle()
+                                            }
+                                        } label: {
+                                            Label("排列", systemImage: gridLayout
+                                                  ? "checkmark"
+                                                  : "square.grid.2x2")
+                                        }
                                         Button { showNew = true } label: {
                                             Label("新建歌单", systemImage: "plus")
                                         }
@@ -2915,10 +2925,14 @@ struct PlaylistsView: View {
                         .id("top")
                         ForEach(visibleGroups) { group in
                             groupHead(group.title)
-                            groupCard {
-                                ForEach(Array(group.items.enumerated()), id: \.offset) { i, item in
-                                    playlistEntry(item)
-                                    if i < group.items.count - 1 { rowDivider }
+                            if gridLayout {
+                                playlistGrid(group.items, cell: cell, cols: cols)
+                            } else {
+                                groupCard {
+                                    ForEach(Array(group.items.enumerated()), id: \.offset) { i, item in
+                                        playlistEntry(item)
+                                        if i < group.items.count - 1 { rowDivider }
+                                    }
                                 }
                             }
                         }
@@ -2955,10 +2969,18 @@ struct PlaylistsView: View {
                                 .buttonStyle(.plain)
                                 .accessibilityLabel(foldedExpanded ? "收起已折叠歌单" : "展开已折叠歌单")
                                 if foldedExpanded || selecting {
-                                    rowDivider
-                                    ForEach(Array(foldedItems.enumerated()), id: \.offset) { i, item in
-                                        playlistEntry(item)
-                                        if i < foldedItems.count - 1 { rowDivider }
+                                    if gridLayout {
+                                        playlistGrid(foldedItems,
+                                                     cell: cell - 24 / CGFloat(cols),
+                                                     cols: cols)
+                                            .padding(.horizontal, 12)
+                                            .padding(.bottom, 12)
+                                    } else {
+                                        rowDivider
+                                        ForEach(Array(foldedItems.enumerated()), id: \.offset) { i, item in
+                                            playlistEntry(item)
+                                            if i < foldedItems.count - 1 { rowDivider }
+                                        }
                                     }
                                 }
                             }
@@ -2980,10 +3002,12 @@ struct PlaylistsView: View {
                     ExportSheet(text: state.exportText(), title: "全部歌单")
                 }
             }
+          }
         }
     }
     @ViewBuilder
-    private func playlistEntry(_ item: PlaylistEntryItem) -> some View {
+    private func playlistEntry(_ item: PlaylistEntryItem,
+                               gridCell: CGFloat? = nil) -> some View {
         if selecting {
             Button {
                 if selectedKeys.contains(item.key) {
@@ -2992,10 +3016,7 @@ struct PlaylistsView: View {
                     selectedKeys.insert(item.key)
                 }
             } label: {
-                playlistRow(cover: item.cover, localCoverId: item.localCoverId,
-                            name: item.name, sub: item.sub,
-                            selecting: true,
-                            selected: selectedKeys.contains(item.key))
+                playlistEntryLabel(item, gridCell: gridCell, selecting: true)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("\(item.name)，\(selectedKeys.contains(item.key) ? "已选" : "未选")")
@@ -3005,8 +3026,7 @@ struct PlaylistsView: View {
                 NavigationLink {
                     RemotePlaylistView(playlist: pl, showPlayer: $showPlayer)
                 } label: {
-                    playlistRow(cover: item.cover, localCoverId: item.localCoverId,
-                                name: item.name, sub: item.sub)
+                    playlistEntryLabel(item, gridCell: gridCell)
                 }
                 .buttonStyle(.plain)
             case .local(let pl):
@@ -3014,8 +3034,7 @@ struct PlaylistsView: View {
                     LocalPlaylistDetailView(playlistId: pl.id,
                                             showPlayer: $showPlayer)
                 } label: {
-                    playlistRow(cover: item.cover, localCoverId: item.localCoverId,
-                                name: item.name, sub: item.sub)
+                    playlistEntryLabel(item, gridCell: gridCell)
                 }
                 .buttonStyle(.plain)
                 .contextMenu {
@@ -3023,6 +3042,66 @@ struct PlaylistsView: View {
                 }
             }
         }
+    }
+    @ViewBuilder
+    private func playlistEntryLabel(_ item: PlaylistEntryItem,
+                                    gridCell: CGFloat?,
+                                    selecting: Bool = false) -> some View {
+        if let gridCell {
+            playlistGridCell(item, cell: gridCell, selecting: selecting)
+        } else {
+            playlistRow(cover: item.cover, localCoverId: item.localCoverId,
+                        name: item.name, sub: item.sub,
+                        selecting: selecting,
+                        selected: selectedKeys.contains(item.key))
+        }
+    }
+    /// 排列大图：两列大封面，歌单名在图下，照专辑展示页
+    private func playlistGrid(_ items: [PlaylistEntryItem],
+                              cell: CGFloat, cols: Int) -> some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.fixed(cell), spacing: 16),
+                                 count: cols),
+                  alignment: .leading, spacing: 20) {
+            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                playlistEntry(item, gridCell: cell)
+            }
+        }
+    }
+    private func playlistGridCell(_ item: PlaylistEntryItem, cell: CGFloat,
+                                  selecting: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            ZStack(alignment: .topLeading) {
+                if let localCoverId = item.localCoverId {
+                    LocalCoverImage(playlistId: localCoverId,
+                                    fallbackURL: item.cover, size: cell,
+                                    cornerRadius: cell * 0.09)
+                } else {
+                    CoverImage(url: item.cover, size: cell,
+                               cornerRadius: cell * 0.09)
+                }
+                if selecting {
+                    Image(systemName: selectedKeys.contains(item.key)
+                          ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 24))
+                        .foregroundStyle(selectedKeys.contains(item.key)
+                                         ? G.blue : G.inkFaint)
+                        .background(Circle().fill(G.bg.opacity(0.85)))
+                        .padding(8)
+                }
+            }
+            Text(item.name)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(G.ink)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .frame(width: cell, height: 38, alignment: .topLeading)
+            Text(item.sub)
+                .font(.system(size: 12))
+                .foregroundStyle(G.inkFaint)
+                .lineLimit(1)
+                .frame(width: cell, alignment: .leading)
+        }
+        .contentShape(Rectangle())
     }
     private func finishSelection() {
         guard !selectedKeys.isEmpty else { return }
@@ -6009,7 +6088,9 @@ struct PlayerView: View {
                         }
                     }
                     .padding(.trailing, 16)
-                    .padding(.bottom, 70)
+                    // 高一点，和下面模式按钮留开，不重叠；
+                    // 右边和模式按钮右边缘对齐
+                    .padding(.bottom, 84)
                 }
                 .overlay(alignment: .bottom) {
                     // 播放模式在播放列表底部悬浮（照网页位置），

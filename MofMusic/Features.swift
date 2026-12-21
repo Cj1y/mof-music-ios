@@ -3003,7 +3003,7 @@ struct LocalPlaylistDetailView: View {
                             } else { Text(mode) }
                         }
                     }
-                } label: { Label("排列", systemImage: "arrow.up.arrow.down") }
+                } label: { Label("分类", systemImage: "arrow.up.arrow.down") }
                 Button { selecting = true; picked = [] } label: {
                     Label("批量删除", systemImage: "trash")
                 }
