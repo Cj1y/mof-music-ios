@@ -6934,10 +6934,14 @@ final class Player: ObservableObject {
     private var lockSquareBox: LockArtworkBox?
     /// 锁屏控件当前显示的歌词句，换句才重写系统信息
     private var lockLyricLine: String = ""
+    /// 上次补发系统播放信息的时间：补发最多几秒一次，
+    /// 不每半秒重写一遍把岛刷闪。
+    private var lastNowPlayingHeal = Date.distantPast
 
     init() {
         setupRemoteCommands()
         setupHeadphoneRoute()
+        setupNowPlayingRecovery()
         // 冷启动先把播放器建好：第一首点下去只换播放项，
         // 不在点歌那一下才建 AVPlayer/挂观察者/热解码器。
         // 不 setActive，不抢别的 App 的声音。
@@ -6996,6 +7000,104 @@ final class Player: ObservableObject {
                 }
             }
         }
+    }
+
+    /// 退出应用音频不上灵动岛的根子：系统播放信息只在挂歌
+    /// 那一下发一次，之后换歌词句、暂停继续都先读现有的
+    /// 再改，读不到就直接放弃。信息一旦被系统清掉（退后台、
+    /// 来电/别的 App 抢音频、语音切过音频类别），就再也
+    /// 没人补发，歌还在响、岛上却没有。这里三路补：
+    /// 退后台前确认一遍、打断结束恢复时补发、播放中每半秒
+    /// 巡检发现信息没了/状态不对/时长是 0 就补发。
+    private func setupNowPlayingRecovery() {
+        let center = NotificationCenter.default
+        for name in [UIApplication.willResignActiveNotification,
+                     UIApplication.didEnterBackgroundNotification] {
+            center.addObserver(forName: name, object: nil,
+                               queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.republishNowPlaying()
+                }
+            }
+        }
+        center.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil, queue: .main) { [weak self] note in
+            guard let raw = note.userInfo?[
+                    AVAudioSessionInterruptionTypeKey] as? UInt,
+                  AVAudioSession.InterruptionType(rawValue: raw)
+                    == .ended else { return }
+            let options = (note.userInfo?[
+                AVAudioSessionInterruptionOptionKey] as? UInt)
+                .map { AVAudioSession.InterruptionOptions(
+                    rawValue: $0) } ?? []
+            Task { @MainActor in
+                guard let self, self.isPlaying,
+                      self.current != nil else { return }
+                self.ensurePlaybackSession()
+                if options.contains(.shouldResume) {
+                    self.avPlayer?.play()
+                }
+                self.republishNowPlaying()
+            }
+        }
+    }
+
+    /// 音频类别必须是播放类并激活，系统才把这路音频
+    /// 当正在播放的音乐摆上灵动岛。语音用完切回播放类
+    /// 那一步若漏了/失败了，这里兜底切回来。
+    private func ensurePlaybackSession() {
+        let session = AVAudioSession.sharedInstance()
+        if session.category != .playback {
+            try? session.setCategory(.playback, mode: .default,
+                                     options: [])
+        }
+        try? session.setActive(true)
+    }
+
+    /// 整份重发系统播放信息（歌名歌手时长进度封面都在），
+    /// 远程控制开关也顺手确认开着。
+    private func republishNowPlaying() {
+        guard isPlaying, let song = current else { return }
+        ensurePlaybackSession()
+        let remote = MPRemoteCommandCenter.shared()
+        remote.togglePlayPauseCommand.isEnabled = true
+        remote.playCommand.isEnabled = true
+        remote.pauseCommand.isEnabled = true
+        remote.nextTrackCommand.isEnabled = true
+        remote.previousTrackCommand.isEnabled = true
+        remote.changePlaybackPositionCommand.isEnabled = true
+        lastNowPlayingHeal = Date()
+        updateNowPlaying(song: song)
+    }
+
+    /// 播放中巡检（周期回调每半秒调）：信息没了、系统
+    /// 状态不是正在播、速率写的是 0、时长还是 0（有些歌
+    /// 拿来时没时长，真时长后到却没人补写），任一成立
+    /// 就补发。几秒最多补一次，不刷岛。
+    private func healNowPlaying() {
+        guard isPlaying, current != nil else { return }
+        let center = MPNowPlayingInfoCenter.default()
+        guard let info = center.nowPlayingInfo else {
+            if Date().timeIntervalSince(lastNowPlayingHeal) > 2 {
+                republishNowPlaying()
+            }
+            return
+        }
+        let rate = (info[MPNowPlayingInfoPropertyPlaybackRate]
+            as? NSNumber)?.doubleValue ?? 0
+        let publishedDuration =
+            (info[MPMediaItemPropertyPlaybackDuration]
+                as? NSNumber)?.doubleValue ?? 0
+        let durationStale = duration > 0
+            && abs(publishedDuration - duration) > 2
+        guard center.playbackState != .playing || rate == 0
+                || durationStale else { return }
+        guard Date().timeIntervalSince(lastNowPlayingHeal) > 3
+        else { return }
+        lastNowPlayingHeal = Date()
+        ensurePlaybackSession()
+        updateNowPlayingState()
     }
 
 #if false
@@ -7179,6 +7281,11 @@ final class Player: ObservableObject {
             cacheCompanions(song: song)
             return
         }
+        // 地址还没拿到就先把这首发给系统：拿地址这几秒里
+        // 退出应用，岛上也得是这首，不能空着/还挂上一首。
+        // 挂上音频时 mount 会再发一遍对齐进度。
+        ensurePlaybackSession()
+        updateNowPlaying(song: song)
         Task {
             // 酷我/其他源竞速拿地址，提前备过的直接命中
             let url = await API.resolveURL(song: song, force: retrying)
@@ -7383,7 +7490,7 @@ final class Player: ObservableObject {
             addObservers()
         }
         avPlayer?.automaticallyWaitsToMinimizeStalling = false
-        try? AVAudioSession.sharedInstance().setActive(true)
+        ensurePlaybackSession()
         avPlayer?.playImmediately(atRate: 1)
         isPlaying = true
         updateNowPlaying(song: song)
@@ -7414,6 +7521,7 @@ final class Player: ObservableObject {
                 // 真暂停走 toggle，播完走 handleEnded
                 if (self.avPlayer?.rate ?? 0) > 0 { self.isPlaying = true }
                 self.updateLockLyric()
+                self.healNowPlaying()
             }
         }
         endObserver = NotificationCenter.default.addObserver(
@@ -7473,7 +7581,7 @@ final class Player: ObservableObject {
             startCurrent()
             return
         } else {
-            try? AVAudioSession.sharedInstance().setActive(true)
+            ensurePlaybackSession()
             avPlayer?.play()
             isPlaying = true
         }
@@ -7613,10 +7721,18 @@ final class Player: ObservableObject {
         guard lyric != lockLyricLine else { return }
         lockLyricLine = lyric
         guard var info = MPNowPlayingInfoCenter.default()
-            .nowPlayingInfo else { return }
+            .nowPlayingInfo else {
+            // 信息被系统清了：整份补发，不许直接放弃，
+            // 不然歌在响岛上没这首
+            if isPlaying { republishNowPlaying() }
+            return
+        }
         let (title, artist) = lockTitleArtist(song: song)
         info[MPMediaItemPropertyTitle] = title
         info[MPMediaItemPropertyArtist] = artist
+        if duration > 0 {
+            info[MPMediaItemPropertyPlaybackDuration] = duration
+        }
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentTime
         info[MPNowPlayingInfoPropertyPlaybackRate] =
             isPlaying ? 1.0 : 0.0
@@ -7735,7 +7851,10 @@ final class Player: ObservableObject {
 
     private func publishLockArtwork() {
         guard var now = MPNowPlayingInfoCenter.default()
-            .nowPlayingInfo else { return }
+            .nowPlayingInfo else {
+            if isPlaying { republishNowPlaying() }
+            return
+        }
         for (k, v) in lockArtworkInfo { now[k] = v }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = now
     }
@@ -8328,7 +8447,14 @@ final class Player: ObservableObject {
     }
 
     private func updateNowPlayingState() {
-        guard var info = MPNowPlayingInfoCenter.default().nowPlayingInfo else { return }
+        guard var info = MPNowPlayingInfoCenter.default().nowPlayingInfo else {
+            // 信息没了就整份补发（暂停状态也补，岛上摆暂停），
+            // 以前直接放弃，暂停再继续也上不了岛
+            if let song = current {
+                updateNowPlaying(song: song)
+            }
+            return
+        }
         if let song = current {
             let (title, artist) = lockTitleArtist(song: song)
             info[MPMediaItemPropertyTitle] = title
