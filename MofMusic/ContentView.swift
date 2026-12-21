@@ -7316,20 +7316,6 @@ final class VoiceInput: ObservableObject {
             return "下一首"
         }
         if heard.contains("上一") { return "上一首" }
-        for (alias, name) in [("网易云", "网易云"), ("QQ音乐", "QQ音乐"),
-                              ("酷狗", "酷狗"), ("汽水", "汽水"),
-                              ("波点", "波点"), ("酷我", "酷我")]
-        where heard.contains(alias)
-            && (heard.contains("播放") || heard.contains("放")) {
-            return name + "播放"
-        }
-        for prefix in ["搜索一下", "搜一下", "查找", "搜索", "搜"] {
-            if heard.hasPrefix(prefix) {
-                let q = String(heard.dropFirst(prefix.count))
-                    .trimmingCharacters(in: .whitespaces)
-                return q.isEmpty ? "打开搜索" : "搜索" + q
-            }
-        }
         return "开始播放"
     }
 
@@ -7922,8 +7908,7 @@ enum VoiceCommand {
                     return
                 }
                 state.showToast("没找到" + artist + "的歌")
-                VoiceInput.shared.markConfused("没找到")
-                return
+                    return
             }
             let kuwoHits = await API.search(artist, source: "kuwo",
                                             timeout: 6)
@@ -7970,7 +7955,6 @@ enum VoiceCommand {
                 }
             }
             state.showToast("没找到" + artist + "的歌")
-            VoiceInput.shared.markConfused("没找到")
             if wasPlaying && state.player.current != nil
                 && !state.player.isPlaying {
                 state.player.toggle()
@@ -7988,8 +7972,7 @@ enum VoiceCommand {
             }
             if songs.isEmpty {
                 state.showToast("先同步我喜欢的音乐")
-                VoiceInput.shared.markConfused("没找到")
-                return
+                    return
             }
             state.player.play(songs: songs, startAt: 0)
         }
@@ -8126,7 +8109,6 @@ enum VoiceCommand {
             }
             // 认不到这个歌手的这首就不播别人的
             state.showToast("没找到" + artist + "的" + title)
-            VoiceInput.shared.markConfused("没找到")
         }
     }
 }
@@ -8143,6 +8125,7 @@ struct VoiceOverlay: View {
     /// 照小样分词：英文按词、中文按词段；词之间的空格标点
     /// 跟在前一个词后面，识别什么显示什么，不丢字。
     private var tokens: [String] {
+        if voice.cancelArmed { return ["松手取消"] }
         let text = voice.text
         if text.isEmpty { return [] }
         let tokenizer = NLTokenizer(unit: .word)
@@ -8407,7 +8390,8 @@ private struct VoiceIslandView: View {
             // Logo 眼睛连贯进岛：缩着时是真岛里一对小眼，
             // 展开时跟着岛长大上移；倾听随声、思考看向一侧
             // 带三点、执行点头。关岛缩回小眼再消失。
-            EmptyView()
+            LogoEyesView(expanded: expanded, closing: closing,
+                             maxWidth: maxWidth)
         }
         .frame(width: width, height: height)
         .clipShape(RoundedRectangle(cornerRadius: corner,
@@ -8465,7 +8449,7 @@ private struct VoiceIslandView: View {
             // 不加 clipped：加了左边下边会被框切出直边，
             // 模糊和放大要能自然散出框外
             .frame(maxWidth: .infinity)
-            .frame(height: 74, alignment: .bottom)
+            .frame(height: 58, alignment: .bottom)
             Spacer(minLength: 0)
             ZStack {
                 // 白波纹在底部正中间，随声音动，120 帧走
@@ -8474,7 +8458,8 @@ private struct VoiceIslandView: View {
             .frame(maxWidth: .infinity)
         }
         .padding(.horizontal, 18)
-        .padding(.vertical, 16)
+        .padding(.top, 46)
+        .padding(.bottom, 14)
         .shadow(color: .black.opacity(0.32), radius: 2, x: 0, y: 0.5)
     }
 }
@@ -8483,7 +8468,6 @@ private struct VoiceIslandView: View {
 /// Logo 两只白椭圆眼：倾听时随音量胀、会眨眼；
 /// 思考时看向右上、三点依次亮；执行时压扁点头。
 /// 位置大小跟着岛展开/缩回同一根弹簧，连贯进出岛。
-#if false
 private struct LogoEyesView: View {
     let expanded: Bool
     let closing: Bool
@@ -8583,8 +8567,6 @@ private struct LogoEyesView: View {
         .allowsHitTesting(false)
     }
 }
-
-#endif
 
 /// 岛底白波纹 120 帧驱动：录音回调一秒只来四十多次，
 /// 波纹直接跟着它跳就是四十多帧、看着一顿一顿。
