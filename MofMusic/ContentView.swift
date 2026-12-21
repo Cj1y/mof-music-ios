@@ -7025,7 +7025,32 @@ final class VoiceInput: ObservableObject {
     /// 松手后的反馈字（如「开始播放」）：非空时岛停留不关，
     /// 歌加载出声了才清掉关岛
     @Published var feedback = ""
+    /// Logo 岛内三段：listening 倾听 / thinking 思考 /
+    /// executing 执行动作，空就是岛关着
+    @Published var phase = ""
     private var feedbackTask: Task<Void, Never>?
+    /// 网络通不通（系统路径监听）：加载不出来时分清
+    /// 是网络错误还是加载失败，Logo 动作不一样
+    private(set) var networkOK = true
+    private let pathMonitor = NWPathMonitor()
+
+    init() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            Task { @MainActor in
+                self?.networkOK = path.status == .satisfied
+            }
+        }
+        pathMonitor.start(queue: DispatchQueue(label: "mof.voice.path"))
+        refreshVocabulary()
+    }
+
+    /// 听不懂/没找到：岛里 Logo 做困惑动作，字换成原因
+    func markConfused(_ message: String = "没听懂") {
+        guard phase == "thinking" || phase == "executing" else { return }
+        phase = "confused"
+        feedback = message
+        text = message
+    }
 
     private let engine = AVAudioEngine()
     private var recognizer: SFSpeechRecognizer?
@@ -7038,9 +7063,6 @@ final class VoiceInput: ObservableObject {
     private(set) var cachedSyncedSongs: [Song] = []
     private var refreshingVocabulary = false
 
-    init() {
-        refreshVocabulary()
-    }
 
     /// 歌单歌手歌名做词表：同步歌单先读本机缓存，
     /// 没缓存后台拿一次存下来，不堵长按唤醒
@@ -7077,6 +7099,7 @@ final class VoiceInput: ObservableObject {
         feedbackTask?.cancel()
         feedbackTask = nil
         active = true
+        phase = "listening"
         feedback = ""
         stopping = false
         cancelArmed = false
@@ -7182,13 +7205,22 @@ final class VoiceInput: ObservableObject {
         stopping = true
         teardown()
         feedbackTask?.cancel()
-        feedbackTask = nil
-        feedback = ""
+        // 上滑取消也要反馈：Logo 摇头打叉「已取消」停 0.9 秒再关
+        feedback = "已取消"
+        phase = "cancel"
         active = false
         cancelArmed = false
-        text = ""
+        text = "已取消"
         if wasPlaying && !AppState.shared.player.isPlaying {
             AppState.shared.player.toggle()
+        }
+        feedbackTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            guard let self = self, !Task.isCancelled,
+                  self.phase == "cancel" else { return }
+            self.feedback = ""
+            self.phase = ""
+            self.text = ""
         }
     }
 
@@ -7200,11 +7232,22 @@ final class VoiceInput: ObservableObject {
         cancelArmed = false
         if heard.isEmpty || heard.hasPrefix("没有") || heard.hasSuffix("不可用")
             || heard.hasSuffix("打不开") {
-            feedback = ""
+            // 没听清不直接关岛：Logo 困惑动作停 1.2 秒再关
+            feedback = "没听懂"
+            phase = "confused"
             active = false
-            text = ""
+            text = "没听懂"
             if wasPlaying && !AppState.shared.player.isPlaying {
                 AppState.shared.player.toggle()
+            }
+            feedbackTask?.cancel()
+            feedbackTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                guard let self = self, !Task.isCancelled,
+                      self.phase == "confused" else { return }
+                self.feedback = ""
+                self.phase = ""
+                self.text = ""
             }
             return
         }
@@ -7215,15 +7258,21 @@ final class VoiceInput: ObservableObject {
         let startKey = player.current?.key
         let startTime = player.currentTime
         feedback = Self.feedbackText(heard)
+        phase = "thinking"
         text = feedback
         levels = Array(repeating: 0.08, count: 28)
         active = false
         VoiceCommand.run(heard, wasPlaying: wasPlaying)
         feedbackTask?.cancel()
         feedbackTask = Task { @MainActor [weak self] in
-            // 先停留 0.9 秒看清反馈，再等加载
-            try? await Task.sleep(nanoseconds: 900_000_000)
+            // 思考一小拍就进入执行动作（Logo 点头），
+            // 再停留看清反馈、等加载出声
+            try? await Task.sleep(nanoseconds: 750_000_000)
+            guard let self = self, !Task.isCancelled else { return }
+            if self.phase == "thinking" { self.phase = "executing" }
+            try? await Task.sleep(nanoseconds: 450_000_000)
             var sawReset = startTime <= 0.3
+            var didLoad = self.feedback == "已暂停" || self.feedback.hasPrefix("搜索")
             // 最多等 6 秒：搜不到/加载太久也不把岛挂死
             for _ in 0..<51 {
                 guard let self = self, !Task.isCancelled else { return }
@@ -7236,11 +7285,22 @@ final class VoiceInput: ObservableObject {
                 let loaded = player.isPlaying
                     && player.currentTime > 0.3
                     && (player.current?.key != startKey || sawReset)
-                if loaded { break }
+                if loaded { didLoad = true; break }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
             guard let self = self, !Task.isCancelled else { return }
+            if !didLoad && self.phase != "confused" {
+                // 等满还没出声：断网是网络错误动作，
+                // 有网是加载失败动作，各停 1.3 秒再关岛
+                let offline = !self.networkOK
+                self.phase = offline ? "network" : "loadFailed"
+                self.feedback = offline ? "网络错误" : "加载失败"
+                self.text = self.feedback
+                try? await Task.sleep(nanoseconds: 1_300_000_000)
+                guard !Task.isCancelled else { return }
+            }
             self.feedback = ""
+            self.phase = ""
             self.text = ""
         }
     }
@@ -7256,6 +7316,20 @@ final class VoiceInput: ObservableObject {
             return "下一首"
         }
         if heard.contains("上一") { return "上一首" }
+        for (alias, name) in [("网易云", "网易云"), ("QQ音乐", "QQ音乐"),
+                              ("酷狗", "酷狗"), ("汽水", "汽水"),
+                              ("波点", "波点"), ("酷我", "酷我")]
+        where heard.contains(alias)
+            && (heard.contains("播放") || heard.contains("放")) {
+            return name + "播放"
+        }
+        for prefix in ["搜索一下", "搜一下", "查找", "搜索", "搜"] {
+            if heard.hasPrefix(prefix) {
+                let q = String(heard.dropFirst(prefix.count))
+                    .trimmingCharacters(in: .whitespaces)
+                return q.isEmpty ? "打开搜索" : "搜索" + q
+            }
+        }
         return "开始播放"
     }
 
