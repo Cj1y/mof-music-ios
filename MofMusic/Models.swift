@@ -6870,11 +6870,7 @@ final class Player: ObservableObject {
     /// player.mode = .shuffle）和 setMode/cycleMode 都走这里存。
     @Published var mode: PlayMode =
         PlayMode(rawValue: UserDefaults.standard
-            .string(forKey: "playMode") ?? "") ?? .sequence {
-        didSet {
-            UserDefaults.standard.set(mode.rawValue, forKey: "playMode")
-        }
-    }
+            .string(forKey: "playMode") ?? "") ?? .sequence
     /// 播放列表摆的顺序变了就 +1（切模式/重新打乱/换队列），
     /// 播放列表靠它只重摆当前歌附近，不整单一次全画。
     @Published var queueOrderVersion = 0
@@ -7079,6 +7075,7 @@ final class Player: ObservableObject {
     func setMode(_ newMode: PlayMode) {
         let changed = mode != newMode
         mode = newMode
+        UserDefaults.standard.set(mode.rawValue, forKey: "playMode")
         if newMode == .shuffle { rebuildShuffle() }
         else if changed { queueOrderVersion += 1 }
     }

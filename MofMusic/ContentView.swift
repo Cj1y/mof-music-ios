@@ -2496,7 +2496,7 @@ struct SongListView: View {
                     Label("播放全部", systemImage: "play.fill")
                 }
                 Button {
-                    if player.mode != .shuffle { player.mode = .shuffle }
+                    if player.mode != .shuffle { player.setMode(.shuffle) }
                     player.play(songs: songs, startAt: 0); showPlayer = true
                 } label: { Label("随机播放", systemImage: "shuffle") }
             } label: {
