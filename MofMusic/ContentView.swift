@@ -6476,10 +6476,11 @@ struct ProgressBarView: View {
             Canvas { ctx, size in
                 let y = baseY - 6 * lift
                 let strokeW = 2 + 2.5 * lift
-                // 两头小半圆：线端往里收半个线宽，圆帽完整
-                // 露在条内，不被画布边缘裁成方头。
-                let cap = strokeW / 2
-                let trackW = max(size.width - strokeW, 1)
+                // 两头小半圆：线端往里收，圆帽和圆钮光晕都
+                // 留在画布内，不被遮罩/边缘切掉。固定内收
+                // 12，抬升变粗时轨道长度不跳。
+                let cap: CGFloat = 12
+                let trackW = max(size.width - cap * 2, 1)
                 let x = cap + trackW * frac
                 let bump = 7 * bulge
                 var path = Path()
@@ -6518,8 +6519,8 @@ struct ProgressBarView: View {
                 let cy = y - bump
                 if lift > 0.01 {
                     ctx.fill(Path(ellipseIn: CGRect(
-                        x: x - r * 2.2, y: cy - r * 2.2,
-                        width: r * 4.4, height: r * 4.4)),
+                        x: x - r * 1.5, y: cy - r * 1.5,
+                        width: r * 3, height: r * 3)),
                         with: .color(.white.opacity(lift * 0.18)))
                 }
                 ctx.fill(Path(ellipseIn: CGRect(
@@ -6553,7 +6554,7 @@ struct ProgressBarView: View {
                                         bulge = 1
                                     }
                                 }
-                                let f = min(max(v.location.x / max(g.size.width, 1), 0), 1)
+                                let f = min(max((v.location.x - 12) / max(g.size.width - 24, 1), 0), 1)
                                 scrubbing = Double(f) * upper
                                 // 直接跟手，不套弹簧追赶，拉动不抽搐
                                 shownFrac = CGFloat(f)
