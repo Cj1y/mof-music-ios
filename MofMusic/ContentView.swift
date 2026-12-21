@@ -7232,22 +7232,11 @@ final class VoiceInput: ObservableObject {
         cancelArmed = false
         if heard.isEmpty || heard.hasPrefix("没有") || heard.hasSuffix("不可用")
             || heard.hasSuffix("打不开") {
-            // 没听清不直接关岛：Logo 困惑动作停 1.2 秒再关
-            feedback = "没听懂"
-            phase = "confused"
+            feedback = ""
             active = false
-            text = "没听懂"
+            text = ""
             if wasPlaying && !AppState.shared.player.isPlaying {
                 AppState.shared.player.toggle()
-            }
-            feedbackTask?.cancel()
-            feedbackTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
-                guard let self = self, !Task.isCancelled,
-                      self.phase == "confused" else { return }
-                self.feedback = ""
-                self.phase = ""
-                self.text = ""
             }
             return
         }
@@ -7258,21 +7247,15 @@ final class VoiceInput: ObservableObject {
         let startKey = player.current?.key
         let startTime = player.currentTime
         feedback = Self.feedbackText(heard)
-        phase = "thinking"
         text = feedback
         levels = Array(repeating: 0.08, count: 28)
         active = false
         VoiceCommand.run(heard, wasPlaying: wasPlaying)
         feedbackTask?.cancel()
         feedbackTask = Task { @MainActor [weak self] in
-            // 思考一小拍就进入执行动作（Logo 点头），
-            // 再停留看清反馈、等加载出声
-            try? await Task.sleep(nanoseconds: 750_000_000)
-            guard let self = self, !Task.isCancelled else { return }
-            if self.phase == "thinking" { self.phase = "executing" }
-            try? await Task.sleep(nanoseconds: 450_000_000)
+            // 先停留 0.9 秒看清反馈，再等加载
+            try? await Task.sleep(nanoseconds: 900_000_000)
             var sawReset = startTime <= 0.3
-            var didLoad = self.feedback == "已暂停" || self.feedback.hasPrefix("搜索")
             // 最多等 6 秒：搜不到/加载太久也不把岛挂死
             for _ in 0..<51 {
                 guard let self = self, !Task.isCancelled else { return }
@@ -7285,22 +7268,11 @@ final class VoiceInput: ObservableObject {
                 let loaded = player.isPlaying
                     && player.currentTime > 0.3
                     && (player.current?.key != startKey || sawReset)
-                if loaded { didLoad = true; break }
+                if loaded { break }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
             guard let self = self, !Task.isCancelled else { return }
-            if !didLoad && self.phase != "confused" {
-                // 等满还没出声：断网是网络错误动作，
-                // 有网是加载失败动作，各停 1.3 秒再关岛
-                let offline = !self.networkOK
-                self.phase = offline ? "network" : "loadFailed"
-                self.feedback = offline ? "网络错误" : "加载失败"
-                self.text = self.feedback
-                try? await Task.sleep(nanoseconds: 1_300_000_000)
-                guard !Task.isCancelled else { return }
-            }
             self.feedback = ""
-            self.phase = ""
             self.text = ""
         }
     }
@@ -7316,20 +7288,6 @@ final class VoiceInput: ObservableObject {
             return "下一首"
         }
         if heard.contains("上一") { return "上一首" }
-        for (alias, name) in [("网易云", "网易云"), ("QQ音乐", "QQ音乐"),
-                              ("酷狗", "酷狗"), ("汽水", "汽水"),
-                              ("波点", "波点"), ("酷我", "酷我")]
-        where heard.contains(alias)
-            && (heard.contains("播放") || heard.contains("放")) {
-            return name + "播放"
-        }
-        for prefix in ["搜索一下", "搜一下", "查找", "搜索", "搜"] {
-            if heard.hasPrefix(prefix) {
-                let q = String(heard.dropFirst(prefix.count))
-                    .trimmingCharacters(in: .whitespaces)
-                return q.isEmpty ? "打开搜索" : "搜索" + q
-            }
-        }
         return "开始播放"
     }
 
