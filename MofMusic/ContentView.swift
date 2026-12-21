@@ -8511,19 +8511,34 @@ private struct VoiceIslandView: View {
 
     var body: some View {
         ZStack {
-            // 不用真玻璃打底：展开动画每帧都要对身后整面
-            // 瀑布墙做折射采样，墙一动就掉帧卡顿。
-            // 渐变本身就是上实黑下透的样，肉眼一样。
+            // 真液态玻璃打底：下半透明、边缘折射身后内容；
+            // 上半叠实黑贴硬件，往下羽化到全透，
+            // 中间没有分割线、没有白边。
+            glassBase
+                .frame(width: width, height: height)
             RoundedRectangle(cornerRadius: corner, style: .continuous)
                 .fill(LinearGradient(
                     stops: [
                         .init(color: .black, location: 0),
-                        .init(color: .black, location: 0.369),
-                        .init(color: .black.opacity(0.82), location: 0.55),
-                        .init(color: .black.opacity(0.48), location: 0.72),
-                        .init(color: .black.opacity(0.18), location: 1),
+                        .init(color: .black, location: 0.34),
+                        .init(color: .black.opacity(0.78), location: 0.52),
+                        .init(color: .black.opacity(0.34), location: 0.68),
+                        .init(color: .black.opacity(0.08), location: 0.84),
+                        .init(color: .clear, location: 1),
                     ],
                     startPoint: .top, endPoint: .bottom))
+            // 玻璃边缘高光：只在下半和两侧亮，
+            // 折射感靠真玻璃 + 这圈细高光，不画分割线
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .strokeBorder(LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0),
+                        .init(color: .white.opacity(0.10), location: 0.45),
+                        .init(color: .white.opacity(0.42), location: 0.82),
+                        .init(color: .white.opacity(0.58), location: 1),
+                    ],
+                    startPoint: .top, endPoint: .bottom),
+                    lineWidth: 1)
             content
                 .frame(width: maxWidth, height: 174)
                 .opacity(contentShown ? 1 : 0)
@@ -8572,33 +8587,43 @@ private struct VoiceIslandView: View {
         }
     }
 
+    /// 字多就缩小字号，保证最多两行塞进字区，
+    /// 不往上压 Logo、不往下压波形
+    private var tokenFontSize: CGFloat {
+        let chars = tokens.joined().count
+        if chars > 22 { return 18 }
+        if chars > 14 { return 21 }
+        return 25
+    }
+
     private var content: some View {
-        // 岛里 Logo 眼睛在上（overlay），语音字在中，
-        // 底部中间一条白波纹；不要麦克风/右上波纹
-        VStack(alignment: .center, spacing: 10) {
-            VoiceFlowLayout(lineSpacing: 6) {
+        // 分区不重叠：Logo 眼睛在左上（overlay），
+        // 语音字居中在波形上方独占一区，
+        // 波形底部正中独占一区，中间留空隔开
+        VStack(alignment: .center, spacing: 6) {
+            VoiceFlowLayout(lineSpacing: 4) {
                 ForEach(Array(tokens.enumerated()), id: \.offset) {
                     index, token in
-                    VoiceWordView(token: token, fontSize: 25,
+                    VoiceWordView(token: token,
+                                  fontSize: tokenFontSize,
                                   index: index, total: tokens.count,
                                   uniform: !voice.feedback.isEmpty)
                 }
             }
-            // 识别字在波形上方居中，默认靠下贴近波纹。
-            // 不加 clipped：加了左边下边会被框切出直边，
-            // 模糊和放大要能自然散出框外
+            // 识别字在波形上方居中。不加 clipped：
+            // 加了左边下边会被框切出直边
             .frame(maxWidth: .infinity)
-            .frame(height: 46, alignment: .bottom)
-            Spacer(minLength: 0)
+            .frame(height: 62, alignment: .center)
             ZStack {
                 // 白波纹在底部正中间，随声音动，120 帧走
                 VoiceWaveformView()
             }
             .frame(maxWidth: .infinity)
+            .frame(height: 28, alignment: .center)
         }
-        .padding(.horizontal, 18)
-        .padding(.top, 60)
-        .padding(.bottom, 14)
+        .padding(.horizontal, 24)
+        .padding(.top, 52)
+        .padding(.bottom, 12)
         .shadow(color: .black.opacity(0.32), radius: 2, x: 0, y: 0.5)
     }
 }
