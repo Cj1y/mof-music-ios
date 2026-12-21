@@ -7479,14 +7479,14 @@ final class VoiceInput: ObservableObject {
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
             guard !Task.isCancelled else { return }
-            // 出声了显示「开始播放」，停 1.5 秒消失；
-            // 手动执行的其他反馈多停 2.5 秒看清
+            // 出声了显示「开始播放」就消失，别停着等；
+            // 手动执行的其他反馈停 1.2 秒看清
             if didLoad && self.feedback == "开始播放" {
                 self.text = "开始播放"
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                try? await Task.sleep(nanoseconds: 600_000_000)
                 guard !Task.isCancelled else { return }
             } else if didLoad && manualRun {
-                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
                 guard !Task.isCancelled else { return }
             }
             if !didLoad && self.phase != "confused" {
