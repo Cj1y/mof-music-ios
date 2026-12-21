@@ -642,6 +642,7 @@ struct ContentView: View {
         }
         .background { KeyboardTapDismissInstaller() }
         .background { SearchVoiceLongPressInstaller() }
+        .onAppear { VoiceInput.shared.startWakeListening() }
         .environmentObject(state)
         .environmentObject(state.player)
         .environmentObject(state.player.clock)
@@ -7105,6 +7106,8 @@ final class VoiceInput: ObservableObject {
     private var task: SFSpeechRecognitionTask?
     private var wasPlaying = false
     private var stopping = false
+    private var wakeListening = false
+    private var wakeSilenceTask: Task<Void, Never>?
     /// 同步歌单（我喜欢等）的歌，后台备好做语音词表，
     /// 长按时不等它，备好了下一次就用上
     private(set) var cachedSyncedSongs: [Song] = []
@@ -7140,8 +7143,27 @@ final class VoiceInput: ObservableObject {
         }
     }
 
+    /// 喊「Mof Mof」唤醒岛语音：前台常听，听到就开岛，
+    /// 说完停 2.2 秒自动执行，不用按住。
+    func startWakeListening() {
+        if active || wakeListening { return }
+        SFSpeechRecognizer.requestAuthorization { [weak self] status in
+            guard status == .authorized else { return }
+            AVAudioSession.sharedInstance().requestRecordPermission { ok in
+                guard ok else { return }
+                Task { @MainActor [weak self] in
+                    guard let self = self, !self.active,
+                          !self.wakeListening else { return }
+                    self.wakeListening = true
+                    self.beginListening()
+                }
+            }
+        }
+    }
+
     func start() {
         if active { return }
+        if wakeListening { wakeListening = false; teardown() }
         refreshVocabulary()
         feedbackTask?.cancel()
         feedbackTask = nil
@@ -7231,16 +7253,56 @@ final class VoiceInput: ObservableObject {
             text = "麦克风打不开"
             return
         }
-        task = recognizer.recognitionTask(with: req) { [weak self] result, _ in
+        task = recognizer.recognitionTask(with: req) { [weak self] result, error in
+            if error != nil || result?.isFinal == true {
+                // 常听一轮结束自动续下一轮，唤醒不中断
+                Task { @MainActor [weak self] in
+                    guard let self = self, self.wakeListening else { return }
+                    self.teardown()
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    if self.wakeListening { self.beginListening() }
+                }
+            }
             guard let result = result else { return }
             let heard = result.bestTranscription.formattedString
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 // 显示就按歌单词表纠正：Asen 不写 Eason，
                 // GALI 不写咖喱，歌单里的歌手歌名写回真名
+                if self.wakeListening {
+                    let flat = heard.lowercased()
+                        .replacingOccurrences(of: " ", with: "")
+                    if flat.contains("mofmof") || flat.contains("莫夫莫夫")
+                        || flat.contains("摸夫摸夫")
+                        || flat.contains("moremore") {
+                        self.wakeListening = false
+                        self.teardown()
+                        UIImpactFeedbackGenerator(style: .medium)
+                            .impactOccurred()
+                        self.start()
+                        // 唤醒后没人按住：停说 2.2 秒自动执行
+                        self.wakeSilenceTask?.cancel()
+                        self.wakeSilenceTask = Task { @MainActor [weak self] in
+                            try? await Task.sleep(nanoseconds: 6_000_000_000)
+                            guard let self = self, self.active else { return }
+                            self.stopAndRun()
+                        }
+                    }
+                    return
+                }
                 if self.active {
                     self.text = VoiceCommand.corrected(
                         heard, songs: VoiceCommand.playlistSongs())
+                    // 唤醒模式下每次有新字就续 2.2 秒静默计时
+                    if self.wakeSilenceTask != nil {
+                        self.wakeSilenceTask?.cancel()
+                        self.wakeSilenceTask = Task { @MainActor [weak self] in
+                            try? await Task.sleep(nanoseconds: 2_200_000_000)
+                            guard let self = self, self.active else { return }
+                            self.wakeSilenceTask = nil
+                            self.stopAndRun()
+                        }
+                    }
                 }
             }
         }
@@ -7491,6 +7553,15 @@ enum VoiceCommand {
                     in: out, range: NSRange(out.startIndex..., in: out),
                     withTemplate: name)
             }
+        }
+        // 「才二十三」识别爱写成 123 / 才23，播/搜时写回真名
+        for verb in ["播放", "放", "搜索", "搜"] {
+            out = out.replacingOccurrences(of: verb + "123",
+                                           with: verb + "才二十三")
+                .replacingOccurrences(of: verb + "才23",
+                                      with: verb + "才二十三")
+                .replacingOccurrences(of: verb + "一二三",
+                                      with: verb + "才二十三")
         }
         out = out.replacingOccurrences(of: "咖喱", with: "GALI")
             .replacingOccurrences(of: "咖哩", with: "GALI")
