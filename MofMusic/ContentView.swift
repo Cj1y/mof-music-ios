@@ -1945,7 +1945,14 @@ struct HomeView: View {
                     .toolbar(.hidden, for: .navigationBar)
                     .task { await load() }
                     .onChange(of: state.uid) { _ in Task { await load() } }
-                    .onChange(of: state.activeAccountId) { _ in Task { await load() } }
+                    .onChange(of: state.pendingSearchQuery) { q in
+                    if let q {
+                        state.pendingSearchQuery = nil
+                        query = q
+                        Task { await doSearch(reset: true, q: q) }
+                    }
+                }
+                .onChange(of: state.activeAccountId) { _ in Task { await load() } }
                     .onChange(of: state.homeMode) { _ in Task { await load() } }
             } else {
             ScrollViewReader { proxy in
@@ -3284,6 +3291,11 @@ struct SearchView: View {
                 .scrollDismissesKeyboard(.immediately)
                 .toolbar(.hidden, for: .navigationBar)
                 .task {
+                    if let q = state.pendingSearchQuery {
+                        state.pendingSearchQuery = nil
+                        query = q
+                        await doSearch(reset: true, q: q)
+                    }
                     if let platform = state.activeAccount?.platform,
                        state.selectedSources.contains(platform) {
                         source = platform
@@ -7185,14 +7197,22 @@ final class VoiceInput: ObservableObject {
         stopping = true
         teardown()
         feedbackTask?.cancel()
-        feedbackTask = nil
-        feedback = ""
-        phase = ""
+        // 上滑取消也要反馈：Logo 摇头打叉「已取消」停 0.9 秒再关
+        feedback = "已取消"
+        phase = "cancel"
         active = false
         cancelArmed = false
-        text = ""
+        text = "已取消"
         if wasPlaying && !AppState.shared.player.isPlaying {
             AppState.shared.player.toggle()
+        }
+        feedbackTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            guard let self = self, !Task.isCancelled,
+                  self.phase == "cancel" else { return }
+            self.feedback = ""
+            self.phase = ""
+            self.text = ""
         }
     }
 
@@ -7244,7 +7264,7 @@ final class VoiceInput: ObservableObject {
             if self.phase == "thinking" { self.phase = "executing" }
             try? await Task.sleep(nanoseconds: 450_000_000)
             var sawReset = startTime <= 0.3
-            var didLoad = self.feedback == "已暂停"
+            var didLoad = self.feedback == "已暂停" || self.feedback.hasPrefix("搜索")
             // 最多等 6 秒：搜不到/加载太久也不把岛挂死
             for _ in 0..<51 {
                 guard let self = self, !Task.isCancelled else { return }
@@ -7288,6 +7308,20 @@ final class VoiceInput: ObservableObject {
             return "下一首"
         }
         if heard.contains("上一") { return "上一首" }
+        for (alias, name) in [("网易云", "网易云"), ("QQ音乐", "QQ音乐"),
+                              ("酷狗", "酷狗"), ("汽水", "汽水"),
+                              ("波点", "波点"), ("酷我", "酷我")]
+        where heard.contains(alias)
+            && (heard.contains("播放") || heard.contains("放")) {
+            return name + "播放"
+        }
+        for prefix in ["搜索一下", "搜一下", "查找", "搜索", "搜"] {
+            if heard.hasPrefix(prefix) {
+                let q = String(heard.dropFirst(prefix.count))
+                    .trimmingCharacters(in: .whitespaces)
+                return q.isEmpty ? "打开搜索" : "搜索" + q
+            }
+        }
         return "开始播放"
     }
 
@@ -7545,11 +7579,53 @@ enum VoiceCommand {
             state.player.previous(force: true)
             return
         }
-        if cmd.contains("我喜欢") {
+        if cmd.contains("我喜欢") && !cmd.hasPrefix("搜索")
+            && !cmd.hasPrefix("搜") {
             playLiked()
             return
         }
-        var query = cmd
+        // 「搜索xxx」：唤醒搜索页并直接出结果，不自动播放
+        for prefix in ["搜索一下", "搜一下", "查找", "搜索", "搜"] {
+            if cmd.hasPrefix(prefix) {
+                let q = String(cmd.dropFirst(prefix.count))
+                    .trimmingCharacters(in: .whitespaces)
+                state.pendingSearchQuery = q.isEmpty ? nil : q
+                state.pendingTab = 3
+                if wasPlaying && !state.player.isPlaying {
+                    state.player.toggle()
+                }
+                return
+            }
+        }
+        // 指定音源：「用QQ音乐播放xxx」「在酷狗放xxx」
+        // 「网易云播放xxx」，只去那个源找，不改设置里的音源
+        var onlySource: String? = nil
+        let sourceAliases: [(String, String)] = [
+            ("网易云音乐", "netease"), ("网易云", "netease"),
+            ("QQ音乐", "qq"), ("qq音乐", "qq"), ("QQ", "qq"),
+            ("酷狗音乐", "kugou"), ("酷狗", "kugou"),
+            ("汽水音乐", "qishui"), ("汽水", "qishui"),
+            ("波点音乐", "bodian"), ("波点", "bodian"),
+            ("酷我音乐", "kuwo"), ("酷我", "kuwo")]
+        var cmdBody = cmd
+        for lead in ["用", "在", ""] {
+            var matched = false
+            for (alias, source) in sourceAliases
+            where cmdBody.hasPrefix(lead + alias) {
+                let rest = String(cmdBody.dropFirst(
+                    lead.count + alias.count))
+                    .trimmingCharacters(in: .whitespaces)
+                if rest.hasPrefix("播放") || rest.hasPrefix("放")
+                    || rest.hasPrefix("听") {
+                    onlySource = source
+                    cmdBody = rest
+                    matched = true
+                }
+                break
+            }
+            if matched { break }
+        }
+        var query = cmdBody
         let prefixes = ["请播放一下", "我想听一下", "播放一下", "请播放",
                         "我想听", "听一下", "播放歌曲", "播放歌", "点歌",
                         "来一首", "放一首", "来点", "放点", "播放", "放", "听"]
@@ -7576,10 +7652,10 @@ enum VoiceCommand {
         }
         // 播放Asen的歌：按歌手播他的歌，不把「歌」当歌名搜
         if let artist = artistOnlyName(query) {
-            searchArtistAndPlay(artist, wasPlaying: wasPlaying)
+            searchArtistAndPlay(artist, wasPlaying: wasPlaying, onlySource: onlySource)
             return
         }
-        searchAndPlay(query)
+        searchAndPlay(query, onlySource: onlySource)
     }
 
 #if false
@@ -7788,12 +7864,25 @@ enum VoiceCommand {
     /// 酷我认不到再认艺人（整名/尾巴/别名对上里挑歌最多
     /// 的）、再她歌单、再网易云、QQ。
     private static func searchArtistAndPlay(_ rawArtist: String,
-                                            wasPlaying: Bool) {
+                                            wasPlaying: Bool,
+                                            onlySource: String? = nil) {
         let state = AppState.shared
         let artist = corrected(rawArtist)
             .trimmingCharacters(in: .whitespaces)
         let want = API.normalizeName(artist)
         Task { @MainActor in
+            if let onlySource {
+                let hits = await API.search(artist, source: onlySource,
+                                            timeout: 6)
+                let songs = rankedArtistSongs(hits, want: want)
+                if !songs.isEmpty {
+                    state.player.play(songs: songs, startAt: 0)
+                    return
+                }
+                state.showToast("没找到" + artist + "的歌")
+                VoiceInput.shared.markConfused("没找到")
+                return
+            }
             let kuwoHits = await API.search(artist, source: "kuwo",
                                             timeout: 6)
             let kuwoSongs = rankedArtistSongs(kuwoHits, want: want)
@@ -7869,7 +7958,7 @@ enum VoiceCommand {
     /// 罗言《红》都栽在这：酷我先回来一首同名别人的，
     /// 旧逻辑歌名满分就停、不再查别的源）。
     /// 先她歌单、再艺人曲库、再三源，都只认歌手整名对上。
-    private static func searchAndPlay(_ query: String) {
+    private static func searchAndPlay(_ query: String, onlySource: String? = nil) {
         let state = AppState.shared
         var artist = ""
         var title = query
@@ -7919,7 +8008,7 @@ enum VoiceCommand {
             return artistRank(song, want: wantArtist) != nil
         }
         Task { @MainActor in
-            if !artist.isEmpty {
+            if !artist.isEmpty && onlySource == nil {
                 // 先她自己的歌单：歌手歌名都对上就是那首
                 let mine = rankedArtistSongs(playlistSongs(),
                                              want: wantArtist)
@@ -7958,7 +8047,7 @@ enum VoiceCommand {
             var bestHits: [Song] = []
             var bestIndex = 0
             var bestScore = -1
-            for source in ["kuwo", "netease", "qq"] {
+            for source in (onlySource.map { [$0] } ?? ["kuwo", "netease", "qq"]) {
                 // 先「歌手 歌名」搜，没认准的再只搜歌名过滤歌手
                 let queries = artist.isEmpty
                     ? [title] : [artist + " " + title, title]
