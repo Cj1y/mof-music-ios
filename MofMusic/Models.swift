@@ -6927,9 +6927,11 @@ final class Player: ObservableObject {
     /// 方封面卡片，进不了全屏）。有动态封面用动态的裁 3:4，
     /// 没有就用封面图生成 3:4，对象先挂、资产后喂。
     private var lockArtworkTask: Task<Void, Never>?
+    private var lockDynamicTask: Task<Void, Never>?
     private var lockArtworkID: String = ""
     private var lockArtworkInfo: [String: Any] = [:]
     private var lockArtworkBox: LockArtworkBox?
+    private var lockSquareBox: LockArtworkBox?
     /// 锁屏控件当前显示的歌词句，换句才重写系统信息
     private var lockLyricLine: String = ""
 
@@ -7660,14 +7662,16 @@ final class Player: ObservableObject {
                 }
                 if let data,
                    let img = downsampledImage(data: data, maxPixel: 1024) {
-                    // 静态图也给取色铺满的 3:4，系统控件/状态栏
-                    // 按这张图适配颜色，不再按方封面+黑边算
-                    let shown = Self.lockComposition(
+                    // 静态图给完整方形大图：系统岛/控件中心
+                    // 摆的是方形位，3:4 图在那会被裁掉上下；
+                    // 锁屏全屏走下面 3:4 动态封面，不靠这张
+                    let shown = Self.squareCoverImage(
                         image: img,
-                        size: CGSize(width: 768, height: 1024)) ?? img
+                        size: CGSize(width: 1024, height: 1024)) ?? img
                     let art = MPMediaItemArtwork(boundsSize: shown.size) { _ in shown }
                     await MainActor.run { [weak self] in
-                        guard self?.current?.key == key else { return }
+                        guard let self, self.current?.key == key
+                        else { return }
                         var now = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? info
                         now[MPMediaItemPropertyArtwork] = art
                         MPNowPlayingInfoCenter.default().nowPlayingInfo = now
@@ -7685,32 +7689,46 @@ final class Player: ObservableObject {
     /// 有真动态封面优先裁成 3:4，没有就拿封面图生成 3:4
     /// （虚化底 + 完整封面居中、上下渐隐），每首都能全屏。
     private func registerLockArtwork(song: Song, id: String,
-                                     box: LockArtworkBox) {
+                                     box: LockArtworkBox,
+                                     squareBox: LockArtworkBox) {
         lockArtworkID = id
         lockArtworkBox = box
+        lockSquareBox = squareBox
         lockArtworkInfo = [:]
-        guard #available(iOS 26.0, *),
-              MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
-                .contains(MPNowPlayingInfoProperty3x4AnimatedArtwork)
-        else { return }
-        lockArtworkInfo[MPNowPlayingInfoProperty3x4AnimatedArtwork] =
-            MPMediaItemAnimatedArtwork(
-                artworkID: id,
-                previewImageRequestHandler: { _, completion in
-                    box.requestPreview(completion)
-                },
-                videoAssetFileURLRequestHandler: { _, completion in
-                    box.requestFile(completion)
-                })
+        guard #available(iOS 26.0, *) else { return }
+        let supported = MPNowPlayingInfoCenter
+            .supportedAnimatedArtworkKeys
+        // 两份都挂：锁屏全屏用 3:4，系统岛方形位用 1:1
+        // 完整方形大图，不拿 3:4 去裁、也不拿方形占锁屏
+        if supported.contains(
+            MPNowPlayingInfoProperty3x4AnimatedArtwork) {
+            lockArtworkInfo[MPNowPlayingInfoProperty3x4AnimatedArtwork] =
+                MPMediaItemAnimatedArtwork(
+                    artworkID: id + "|3x4",
+                    previewImageRequestHandler: { _, completion in
+                        box.requestPreview(completion)
+                    },
+                    videoAssetFileURLRequestHandler: { _, completion in
+                        box.requestFile(completion)
+                    })
+        }
+        if supported.contains(
+            MPNowPlayingInfoProperty1x1AnimatedArtwork) {
+            lockArtworkInfo[MPNowPlayingInfoProperty1x1AnimatedArtwork] =
+                MPMediaItemAnimatedArtwork(
+                    artworkID: id + "|1x1",
+                    previewImageRequestHandler: { _, completion in
+                        squareBox.requestPreview(completion)
+                    },
+                    videoAssetFileURLRequestHandler: { _, completion in
+                        squareBox.requestFile(completion)
+                    })
+        }
     }
 
     private func publishLockArtwork() {
         guard var now = MPNowPlayingInfoCenter.default()
             .nowPlayingInfo else { return }
-        if #available(iOS 26.0, *) {
-            now.removeValue(
-                forKey: MPNowPlayingInfoProperty1x1AnimatedArtwork)
-        }
         for (k, v) in lockArtworkInfo { now[k] = v }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = now
     }
@@ -7725,30 +7743,37 @@ final class Player: ObservableObject {
     private func applyDynamicCover(song: Song, url: String) {
         dynamicCoverURL = url
         guard !url.isEmpty, let remote = API.webURL(url) else {
+            lockDynamicTask?.cancel()
             ensureLockArtwork(song: song)
             publishLockArtwork()
             return
         }
         let id = song.key + "|dynamic|" + url
         if lockArtworkID == id { return }
-        lockArtworkTask?.cancel()
-        let box = LockArtworkBox()
-        registerLockArtwork(song: song, id: id, box: box)
+        // 动态视频备好前先挂封面生成的 3:4。以前先把空的
+        // 动态对象挂给系统等下载导出，系统等不到资产就
+        // 退回方形静态卡，锁屏看着就是方封面。
+        ensureLockArtwork(song: song)
         publishLockArtwork()
-        lockArtworkTask = Task(priority: .utility) { [weak self] in
+        lockDynamicTask?.cancel()
+        lockDynamicTask = Task(priority: .utility) { [weak self] in
             let made = await Self.makeLockArtwork(song: song,
                                                   remote: remote)
             guard !Task.isCancelled, let self,
                   self.current?.key == song.key,
-                  self.lockArtworkID == id else { return }
-            if let made {
-                box.setPreview(made.preview)
-                box.setFile(made.file)
-            } else {
-                // 动态的备不出来，退回封面图生成的 3:4，
-                // 不让锁屏掉回方封面
-                await Self.fillGeneratedLockArtwork(song: song, box: box)
-            }
+                  self.dynamicCoverURL == url else { return }
+            // 备不出来就留着生成的 3:4，不换、不掉回方封面
+            guard let made else { return }
+            self.lockArtworkTask?.cancel()
+            let box = LockArtworkBox()
+            box.setPreview(made.preview)
+            box.setFile(made.file)
+            let squareBox = LockArtworkBox()
+            squareBox.setPreview(made.squarePreview)
+            squareBox.setFile(made.squareFile)
+            self.registerLockArtwork(song: song, id: id, box: box,
+                                     squareBox: squareBox)
+            self.publishLockArtwork()
         }
     }
 
@@ -7756,19 +7781,26 @@ final class Player: ObservableObject {
                                              publish: Bool) {
         lockArtworkTask?.cancel()
         let box = LockArtworkBox()
-        registerLockArtwork(song: song, id: id, box: box)
+        let squareBox = LockArtworkBox()
+        registerLockArtwork(song: song, id: id, box: box,
+                            squareBox: squareBox)
         if publish { publishLockArtwork() }
         lockArtworkTask = Task(priority: .utility) { [weak self] in
-            await Self.fillGeneratedLockArtwork(song: song, box: box)
+            await Self.fillGeneratedLockArtwork(
+                song: song, box: box, squareBox: squareBox)
             guard let self, self.lockArtworkID == id else { return }
         }
     }
 
     private func clearLockArtwork() {
+        lockDynamicTask?.cancel()
+        lockDynamicTask = nil
         lockArtworkTask?.cancel()
         lockArtworkTask = nil
         lockArtworkBox?.fail()
         lockArtworkBox = nil
+        lockSquareBox?.fail()
+        lockSquareBox = nil
         lockArtworkID = ""
         lockArtworkInfo = [:]
         if #available(iOS 26.0, *),
@@ -7783,17 +7815,43 @@ final class Player: ObservableObject {
 
     /// 封面图生成 3:4：预览图先喂系统，视频随后生成再喂。
     private nonisolated static func fillGeneratedLockArtwork(
-        song: Song, box: LockArtworkBox
+        song: Song, box: LockArtworkBox, squareBox: LockArtworkBox
     ) async {
         guard let image = await lockCoverImage(song: song) else {
-            box.fail(); return
+            box.fail(); squareBox.fail(); return
         }
-        let preview = lockComposition(image: image,
-                                      size: CGSize(width: 768,
-                                                   height: 1024))
-        box.setPreview(preview)
-        let file = await generatedLockVideo(song: song, image: image)
-        box.setFile(file)
+        box.setPreview(lockComposition(
+            image: image, size: CGSize(width: 768, height: 1024)))
+        squareBox.setPreview(squareCoverImage(
+            image: image, size: CGSize(width: 1024, height: 1024)))
+        box.setFile(await generatedLockVideo(
+            song: song, image: image,
+            size: CGSize(width: 900, height: 1200), tag: "tall"))
+        squareBox.setFile(await generatedLockVideo(
+            song: song, image: image,
+            size: CGSize(width: 900, height: 900), tag: "square"))
+    }
+
+    /// 完整方形大图：封面整张放进方形，不裁边；
+    /// 本身方形的直接铺满，非方形的虚化底衬完整图。
+    private nonisolated static func squareCoverImage(
+        image: UIImage, size: CGSize
+    ) -> UIImage? {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: size, format: format)
+            .image { ctx in
+                let rect = CGRect(origin: .zero, size: size)
+                averageColor(image: image).setFill(); ctx.fill(rect)
+                let scale = min(size.width / max(image.size.width, 1),
+                                size.height / max(image.size.height, 1))
+                let w = image.size.width * scale
+                let h = image.size.height * scale
+                image.draw(in: CGRect(x: (size.width - w) / 2,
+                                      y: (size.height - h) / 2,
+                                      width: w, height: h))
+            }
     }
 
     private nonisolated static func lockCoverImage(
@@ -7944,17 +8002,20 @@ final class Player: ObservableObject {
 
     /// 生成 3:4 静止视频（2 秒 30 帧，循环无接缝），缓存复用。
     private nonisolated static func generatedLockVideo(
-        song: Song, image: UIImage
+        song: Song, image: UIImage, size: CGSize, tag: String
     ) async -> URL? {
         guard let dir = lockArtworkDir() else { return nil }
-        let hash = lockHash(song.key + "|cover-v2|" + song.cover)
-        let file = dir.appendingPathComponent("\(hash)-cover.mp4")
-        let size = ((try? FileManager.default.attributesOfItem(
+        let hash = lockHash(song.key + "|cover-v3|" + song.cover)
+        let file = dir.appendingPathComponent(
+            "\(hash)-cover-\(tag).mp4")
+        let cached = ((try? FileManager.default.attributesOfItem(
             atPath: file.path)[.size] as? NSNumber)?.int64Value ?? 0)
-        if size > 10_000 { return file }
-        guard let frame = lockComposition(
-            image: image, size: CGSize(width: 900, height: 1200)),
-              let cg = frame.cgImage else { return nil }
+        if cached > 10_000 { return file }
+        let frame = tag == "square"
+            ? squareCoverImage(image: image, size: size)
+            : lockComposition(image: image, size: size)
+        guard let frame, let cg = frame.cgImage else { return nil }
+        let width = Int(size.width), height = Int(size.height)
         let tmp = file.appendingPathExtension("tmp.mp4")
         try? FileManager.default.removeItem(at: tmp)
         guard let writer = try? AVAssetWriter(outputURL: tmp,
@@ -7962,8 +8023,8 @@ final class Player: ObservableObject {
         else { return nil }
         let settings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
-            AVVideoWidthKey: 900,
-            AVVideoHeightKey: 1200,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
             AVVideoCompressionPropertiesKey: [
                 AVVideoAverageBitRateKey: 2_500_000,
                 AVVideoMaxKeyFrameIntervalKey: 30,
@@ -7978,8 +8039,8 @@ final class Player: ObservableObject {
             sourcePixelBufferAttributes: [
                 kCVPixelBufferPixelFormatTypeKey as String:
                     kCVPixelFormatType_32BGRA,
-                kCVPixelBufferWidthKey as String: 900,
-                kCVPixelBufferHeightKey as String: 1200,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
             ])
         guard writer.canAdd(input) else { return nil }
         writer.add(input)
@@ -7990,7 +8051,7 @@ final class Player: ObservableObject {
             kCVPixelBufferCGImageCompatibilityKey as String: true,
             kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
         ]
-        guard CVPixelBufferCreate(kCFAllocatorDefault, 900, 1200,
+        guard CVPixelBufferCreate(kCFAllocatorDefault, width, height,
                                   kCVPixelFormatType_32BGRA,
                                   attrs as CFDictionary, &buffer)
                 == kCVReturnSuccess, let buffer else {
@@ -7999,14 +8060,14 @@ final class Player: ObservableObject {
         CVPixelBufferLockBaseAddress(buffer, [])
         if let base = CVPixelBufferGetBaseAddress(buffer),
            let ctx = CGContext(
-            data: base, width: 900, height: 1200,
+            data: base, width: width, height: height,
             bitsPerComponent: 8,
             bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
                 | CGBitmapInfo.byteOrder32Little.rawValue) {
-            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 900,
-                                    height: 1200))
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width,
+                                    height: height))
         }
         CVPixelBufferUnlockBaseAddress(buffer, [])
         for frameIndex in 0..<60 {
@@ -8033,13 +8094,14 @@ final class Player: ObservableObject {
         return file
     }
 
-    /// 真动态封面只备 3:4 一版：比例对上直接用原文件，
-    /// 方形/横版居中裁 3:4。方形版不再挂，免得系统停方卡。
+    /// 真动态封面备两版：锁屏 3:4 + 系统岛 1:1 完整方形。
+    /// 比例对上直接用原文件，否则居中裁到目标比例导出。
     private nonisolated static func makeLockArtwork(
         song: Song, remote: URL
-    ) async -> (preview: UIImage?, file: URL)? {
+    ) async -> (preview: UIImage?, file: URL,
+                squarePreview: UIImage?, squareFile: URL)? {
         guard let dir = lockArtworkDir() else { return nil }
-        let hash = lockHash(song.key + "|" + remote.absoluteString)
+        let hash = lockHash(song.key + "|v3|" + remote.absoluteString)
         let isHLS = remote.pathExtension.lowercased() == "m3u8"
         let ext = ["mp4", "mov", "m4v"].contains(
             remote.pathExtension.lowercased())
@@ -8070,25 +8132,62 @@ final class Player: ObservableObject {
         let shown = CGRect(origin: .zero, size: natural)
             .applying(preferred)
         let aspect = abs(shown.width) / max(abs(shown.height), 1)
-        let target = CGSize(width: 900, height: 1200)
-        let direct = !isHLS && !hasAudio && fps <= 60.5
-            && abs(aspect - 0.75) < 0.03
-        let file = direct ? sourceFile
-            : dir.appendingPathComponent("\(hash)-tall.mp4")
-        if !direct {
+
+        func variant(target: CGSize, suffix: String) async -> URL? {
+            let want = target.width / target.height
+            let direct = !isHLS && !hasAudio && fps <= 60.5
+                && abs(aspect - want) < 0.03
+            if direct { return sourceFile }
+            let file = dir.appendingPathComponent(
+                "\(hash)-\(suffix).mp4")
             let ready = ((try? FileManager.default.attributesOfItem(
                 atPath: file.path)[.size] as? NSNumber)?
                 .int64Value ?? 0) > 10_000
-            if !ready {
-                let ok = await exportLockVideo(
-                    asset: asset, track: track, natural: natural,
-                    preferred: preferred, fps: fps,
-                    duration: duration, target: target, to: file)
-                if !ok { return nil }
-            }
+            if ready, await Self.lockFileAspect(file, want) { return file }
+            let ok = await Self.exportLockVideo(
+                asset: asset, track: track, natural: natural,
+                preferred: preferred, fps: fps,
+                duration: duration, target: target, to: file)
+            return ok ? file : nil
         }
+
+        guard let tall = await variant(
+                target: CGSize(width: 900, height: 1200),
+                suffix: "tall"),
+              let square = await variant(
+                target: CGSize(width: 900, height: 900),
+                suffix: "square")
+        else { return nil }
+        // 喂给系统前验真比例：旧缓存方文件/导出错位都不许挂
+        guard await lockFileAspect(tall, 0.75),
+              await lockFileAspect(square, 1.0),
+              let preview = lockPreviewImage(
+                file: tall, size: CGSize(width: 768, height: 1024)),
+              abs(preview.size.width
+                  / max(preview.size.height, 1) - 0.75) < 0.03,
+              let squarePreview = lockPreviewImage(
+                file: square, size: CGSize(width: 1024, height: 1024)),
+              abs(squarePreview.size.width
+                  / max(squarePreview.size.height, 1) - 1.0) < 0.03
+        else { return nil }
         pruneLockArtwork(dir: dir, keepPrefix: hash)
-        return (lockPreviewImage(file: file), file)
+        return (preview, tall, squarePreview, square)
+    }
+
+    private nonisolated static func lockFileAspect(
+        _ file: URL, _ want: CGFloat
+    ) async -> Bool {
+        let asset = AVURLAsset(url: file)
+        guard let track = try? await asset.loadTracks(
+                withMediaType: .video).first,
+              let natural = try? await track.load(.naturalSize),
+              let preferred = try? await track.load(
+                .preferredTransform)
+        else { return false }
+        let shown = CGRect(origin: .zero, size: natural)
+            .applying(preferred)
+        guard shown.width != 0, shown.height != 0 else { return false }
+        return abs(abs(shown.width) / abs(shown.height) - want) < 0.03
     }
 
     private nonisolated static func downloadLockVideo(
@@ -8182,12 +8281,12 @@ final class Player: ObservableObject {
 
     /// 预览图用视频第一帧，系统加载视频/低电量时先摆这张。
     private nonisolated static func lockPreviewImage(
-        file: URL
+        file: URL, size: CGSize
     ) -> UIImage? {
         let generator = AVAssetImageGenerator(
             asset: AVURLAsset(url: file))
         generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: 768, height: 1024)
+        generator.maximumSize = size
         guard let cg = try? generator.copyCGImage(
             at: .zero, actualTime: nil) else { return nil }
         return UIImage(cgImage: cg)
