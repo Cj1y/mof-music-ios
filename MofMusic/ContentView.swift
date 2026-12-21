@@ -7,6 +7,7 @@ import NaturalLanguage
 import WebKit
 import Network
 import CoreImage.CIFilterBuiltins
+import MusicKit
 
 // MARK: - 网页液态玻璃配色（照真站 theme-glass 变量）
 enum G {
@@ -3791,6 +3792,8 @@ struct SettingsView: View {
     @EnvironmentObject var player: Player
     @State private var customText = ""
     @State private var statsTick = 0
+    @State private var appleStatus = ""
+    @State private var appleBusy = false
 
     // 分组页配色走 G.groupedBg/groupedCard：浅色白底、
     // 深色苹果黑底，不要纯黑整页、不要系统分组灰底
@@ -3837,6 +3840,38 @@ struct SettingsView: View {
                                 get: { state.selectedSources.contains(source) },
                                 set: { state.setSource(source, enabled: $0) }))
                             .font(.system(size: 17))
+                            .settingsRow()
+                    }
+                }
+
+                // Apple Music 免费自签试播：只试授权/会员/搜歌/真播放，
+                // 不进播放音源、不动现有五路。结果逐行摆出来，
+                // 卡在哪一步真机一眼能看。
+                settingsGroup("Apple Music") {
+                    Button {
+                        Task { await appleTrial() }
+                    } label: {
+                        HStack {
+                            Text("试播").font(.system(size: 17)).foregroundStyle(G.ink)
+                            Spacer()
+                            if appleBusy { ProgressView() }
+                        }.settingsRow()
+                    }
+                    .disabled(appleBusy)
+                    rowDivider
+                    Button("停止") {
+                        ApplicationMusicPlayer.shared.pause()
+                        if !appleStatus.isEmpty {
+                            appleStatus += "\n播放：已停止"
+                        }
+                    }
+                    .font(.system(size: 17))
+                    .settingsRow()
+                    if !appleStatus.isEmpty {
+                        rowDivider
+                        Text(appleStatus)
+                            .font(.system(size: 13)).foregroundStyle(G.inkSoft)
+                            .textSelection(.enabled)
                             .settingsRow()
                     }
                 }
@@ -3936,6 +3971,78 @@ struct SettingsView: View {
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .iosGlassBack()
+    }
+
+    /// Apple Music 试播：授权 → 会员 → 按当前歌搜 → 真播放。
+    /// 每一步结果都写进状态行；哪步失败就停在哪步并摆错误原文，
+    /// 不拿试听片段冒充完整播放。MusicKit 是苹果后台按包名开的
+    /// 服务，免费自签能不能开只能真机验，这里不预设结论。
+    @MainActor
+    private func appleTrial() async {
+        appleBusy = true
+        defer { appleBusy = false }
+        var lines: [String] = []
+        func show() { appleStatus = lines.joined(separator: "\n") }
+
+        lines.append("授权：请求中"); show()
+        let auth = await MusicAuthorization.request()
+        let authText: String
+        switch auth {
+        case .authorized: authText = "已允许"
+        case .denied: authText = "已拒绝"
+        case .restricted: authText = "受限"
+        case .notDetermined: authText = "未决定"
+        @unknown default: authText = "未知"
+        }
+        lines[0] = "授权：\(authText)"; show()
+        guard auth == .authorized else { return }
+
+        do {
+            let sub = try await MusicSubscription.current
+            lines.append("会员：\(sub.canPlayCatalogContent ? "可播完整歌曲" : "不能播完整歌曲")")
+            lines.append("云资料库：\(sub.hasCloudLibraryEnabled ? "开" : "关")")
+        } catch {
+            lines.append("会员：失败")
+            lines.append("错误：\(error.localizedDescription)")
+        }
+        show()
+
+        let term = player.current.map { "\($0.title) \($0.artist)" }
+            ?? "晴天 周杰伦"
+        lines.append("搜歌：\(term)"); show()
+        do {
+            var request = MusicCatalogSearchRequest(
+                term: term, types: [MusicKit.Song.self])
+            request.limit = 10
+            let songs = try await request.response().songs
+            guard let first = songs.first else {
+                lines.append("搜歌：没搜到"); show(); return
+            }
+            // 认准同名那首，没有同名才用第一首并摆明歌名歌手
+            let song = songs.first {
+                $0.title == player.current?.title
+            } ?? first
+            lines.append("歌曲：\(song.title) - \(song.artistName)"); show()
+
+            if player.isPlaying { player.toggle() }
+            ApplicationMusicPlayer.shared.queue = [song]
+            lines.append("播放：加载中"); show()
+            try await ApplicationMusicPlayer.shared.play()
+            let statusText: String
+            switch ApplicationMusicPlayer.shared.state.playbackStatus {
+            case .playing: statusText = "正在播放"
+            case .paused: statusText = "已暂停"
+            case .stopped: statusText = "已停止"
+            case .interrupted: statusText = "被打断"
+            case .seekingForward, .seekingBackward: statusText = "快进快退中"
+            @unknown default: statusText = "未知"
+            }
+            lines[lines.count - 1] = "播放：\(statusText)"; show()
+        } catch {
+            lines.append("错误：\(error.localizedDescription)")
+            lines.append("\(error)")
+            show()
+        }
     }
 
     private var rowDivider: some View {

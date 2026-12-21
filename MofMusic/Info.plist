@@ -80,6 +80,9 @@
 	<!-- SiriKit 媒体入口：Siri 自带播放指令送 INPlayMediaIntent
 	     进来。Siri 权限免费 Apple ID 签不出来，自签可能不送，
 	     先接好；免费自签靠 App Shortcuts 点歌说法。 -->
+	<!-- Apple Music 试播：没这句，点授权系统直接杀掉 App -->
+	<key>NSAppleMusicUsageDescription</key>
+	<string>播放 Apple Music 歌曲。</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>长按搜索说话点歌。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
