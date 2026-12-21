@@ -2982,6 +2982,8 @@ struct LocalPlaylistDetailView: View {
                 .padding(.bottom, 76)
             }
         }
+        // 定位钮不被输入法顶起：键盘弹起这页不跟着抬
+        .ignoresSafeArea(.keyboard, edges: .bottom)
         }
         .background(G.bg)
         .iosGlassBack {

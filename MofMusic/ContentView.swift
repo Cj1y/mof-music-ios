@@ -330,6 +330,11 @@ struct GlassBackModifier: ViewModifier {
                         Image(systemName: "chevron.left")
                             .foregroundStyle(G.ink)
                     }
+                    // 触发区加大：玻璃圆样子不变，周围一圈都能点，
+                    // 负边距把布局占位收回原样，不挤标题
+                    .padding(14)
+                    .contentShape(Rectangle())
+                    .padding(-14)
                     .accessibilityLabel("返回")
                 }
             }
@@ -349,6 +354,11 @@ struct GlassBackTrailingModifier<Trailing: View>: ViewModifier {
                         Image(systemName: "chevron.left")
                             .foregroundStyle(G.ink)
                     }
+                    // 触发区加大：玻璃圆样子不变，周围一圈都能点，
+                    // 负边距把布局占位收回原样，不挤标题
+                    .padding(14)
+                    .contentShape(Rectangle())
+                    .padding(-14)
                     .accessibilityLabel("返回")
                 }
                 ToolbarItem(placement: .topBarTrailing) { trailing }
@@ -2566,6 +2576,9 @@ struct SongListView: View {
                 .padding(.bottom, 76)
             }
         }
+        // 定位钮不被输入法顶起：键盘弹起这页不跟着抬，
+        // 定位钮停在原地（搜索框在页头，不靠键盘顶）
+        .ignoresSafeArea(.keyboard, edges: .bottom)
         }
         .background(G.bg)
         .iosGlassBack {
