@@ -6514,7 +6514,7 @@ struct ProgressBarView: View {
                 let lag = min(max((frac - shownFrac) * size.width,
                                   -30), 30)
                 let r = 3.5 + 5.5 * lift
-                let stretch = abs(lag) / 60 + 1
+                let stretch = abs(lag) / 140 + 1
                 let cy = y - bump
                 if lift > 0.01 {
                     ctx.fill(Path(ellipseIn: CGRect(
@@ -6543,35 +6543,32 @@ struct ProgressBarView: View {
                                     UIImpactFeedbackGenerator(style: .light)
                                         .impactOccurred()
                                     withAnimation(.spring(
-                                        response: 0.31,
-                                        dampingFraction: 0.55)) {
+                                        response: 0.38,
+                                        dampingFraction: 0.86)) {
                                         lift = 1
                                     }
                                     withAnimation(.spring(
-                                        response: 0.44,
-                                        dampingFraction: 0.4)) {
+                                        response: 0.46,
+                                        dampingFraction: 0.82)) {
                                         bulge = 1
                                     }
                                 }
                                 let f = min(max(v.location.x / max(g.size.width, 1), 0), 1)
                                 scrubbing = Double(f) * upper
-                                withAnimation(.spring(
-                                    response: 0.28,
-                                    dampingFraction: 0.72)) {
-                                    shownFrac = CGFloat(f)
-                                }
+                                // 直接跟手，不套弹簧追赶，拉动不抽搐
+                                shownFrac = CGFloat(f)
                             }
                             .onEnded { _ in
                                 if let s = scrubbing { onSeek(s); scrubbing = nil }
                                 grabbing = false
                                 withAnimation(.spring(
-                                    response: 0.31,
-                                    dampingFraction: 0.55)) {
+                                    response: 0.42,
+                                    dampingFraction: 0.88)) {
                                     lift = 0
                                 }
                                 withAnimation(.spring(
-                                    response: 0.44,
-                                    dampingFraction: 0.4)) {
+                                    response: 0.5,
+                                    dampingFraction: 0.85)) {
                                     bulge = 0
                                 }
                             }
