@@ -5,6 +5,7 @@ import AVFoundation
 import Speech
 import NaturalLanguage
 import WebKit
+import Network
 import CoreImage.CIFilterBuiltins
 
 // MARK: - 网页液态玻璃配色（照真站 theme-glass 变量）
@@ -7031,8 +7032,15 @@ final class VoiceInput: ObservableObject {
     /// 网络通不通（系统路径监听）：加载不出来时分清
     /// 是网络错误还是加载失败，Logo 动作不一样
     private(set) var networkOK = true
+    private let pathMonitor = NWPathMonitor()
 
     init() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            Task { @MainActor in
+                self?.networkOK = path.status == .satisfied
+            }
+        }
+        pathMonitor.start(queue: DispatchQueue(label: "mof.voice.path"))
         refreshVocabulary()
     }
 
