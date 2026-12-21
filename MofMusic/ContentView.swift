@@ -7543,9 +7543,7 @@ enum VoiceCommand {
     /// 三个歌手，再按出现次数排歌单歌手，最后按最近顺序补歌名。
     nonisolated static func hints(songs: [Song]) -> [String] {
         var hints = ["播放", "播放我喜欢的音乐", "下一首", "上一首", "暂停",
-                     "随机播放", "单曲循环", "顺序播放",
-                     "Asen", "GALI",
-                     "SASIOVERLXRD", "播放SASIOVERLXRD的歌"]
+                     "随机播放", "单曲循环", "顺序播放"]
         var seen = Set(hints.map { API.normalizeName($0) })
         func add(_ word: String) {
             let key = API.normalizeName(word)
@@ -7571,6 +7569,11 @@ enum VoiceCommand {
             "暂停", "继续播放", "随机播放", "单曲循环", "顺序播放",
             "打开搜索", "打开主页", "打开歌单", "打开我的"].contains(plain) {
             return plain
+        }
+        // 英文原样过：「all right」不许认成 Asen
+        if plain.lowercased().contains("all right")
+            || plain.lowercased().contains("allright") {
+            return text
         }
         var out = text
         for (pattern, name) in [
