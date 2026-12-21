@@ -1539,12 +1539,6 @@ struct SongCardList: View {
         .background(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .fill(G.card))
-        // 主页/搜索/艺人列表也提前备前 12 首（歌单页本来就有）：
-        // 冷启动打开主页第一首点下去，地址和开头已在备，
-        // 不等点下去才现拿。备过的去重，不重复发。
-        .task(id: "warm|\(songs.count)|\(songs.first?.key ?? "")") {
-            await API.prefetchPlayURLs(Array(songs.prefix(12)))
-        }
         .task(id: "\(songs.count)|\(songs.first?.key ?? "")|\(songs.last?.key ?? "")") {
             let keys = Set(songs.map(\.key))
             let found = await Task.detached(priority: .utility) {
@@ -2496,7 +2490,7 @@ struct SongListView: View {
                     Label("播放全部", systemImage: "play.fill")
                 }
                 Button {
-                    if player.mode != .shuffle { player.mode = .shuffle }
+                    if player.mode != .shuffle { player.setMode(.shuffle) }
                     player.play(songs: songs, startAt: 0); showPlayer = true
                 } label: { Label("随机播放", systemImage: "shuffle") }
             } label: {
@@ -3284,31 +3278,11 @@ struct SearchView: View {
                 .scrollDismissesKeyboard(.immediately)
                 .toolbar(.hidden, for: .navigationBar)
                 .task {
-                    if let q = state.pendingSearchQuery {
-                        state.pendingSearchQuery = nil
-                        if let src = state.pendingSearchSource {
-                            state.pendingSearchSource = nil
-                            source = src
-                        }
-                        query = q
-                        await doSearch(reset: true, q: q)
-                    }
                     if let platform = state.activeAccount?.platform,
                        state.selectedSources.contains(platform) {
                         source = platform
                     }
                     await loadHome()
-                }
-                .onChange(of: state.pendingSearchQuery) { q in
-                    if let q {
-                        state.pendingSearchQuery = nil
-                        if let src = state.pendingSearchSource {
-                            state.pendingSearchSource = nil
-                            source = src
-                        }
-                        query = q
-                        Task { await doSearch(reset: true, q: q) }
-                    }
                 }
                 .onChange(of: state.activeAccountId) { _ in
                     if let platform = state.activeAccount?.platform,
