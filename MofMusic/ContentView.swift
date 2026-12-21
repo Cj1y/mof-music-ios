@@ -5,6 +5,7 @@ import AVFoundation
 import Speech
 import NaturalLanguage
 import WebKit
+import Network
 import CoreImage.CIFilterBuiltins
 
 // MARK: - 网页液态玻璃配色（照真站 theme-glass 变量）
@@ -7024,14 +7025,7 @@ final class VoiceInput: ObservableObject {
     /// 松手后的反馈字（如「开始播放」）：非空时岛停留不关，
     /// 歌加载出声了才清掉关岛
     @Published var feedback = ""
-    /// Logo 岛内三段：listening 倾听 / thinking 思考 /
-    /// executing 执行动作，空就是岛关着
-    @Published var phase = ""
     private var feedbackTask: Task<Void, Never>?
-    /// 网络通不通（系统路径监听）：加载不出来时分清
-    /// 是网络错误还是加载失败，Logo 动作不一样
-    private(set) var networkOK = true
-    init() { refreshVocabulary() }
 
     private let engine = AVAudioEngine()
     private var recognizer: SFSpeechRecognizer?
@@ -7044,6 +7038,9 @@ final class VoiceInput: ObservableObject {
     private(set) var cachedSyncedSongs: [Song] = []
     private var refreshingVocabulary = false
 
+    init() {
+        refreshVocabulary()
+    }
 
     /// 歌单歌手歌名做词表：同步歌单先读本机缓存，
     /// 没缓存后台拿一次存下来，不堵长按唤醒
@@ -7080,7 +7077,6 @@ final class VoiceInput: ObservableObject {
         feedbackTask?.cancel()
         feedbackTask = nil
         active = true
-        phase = "listening"
         feedback = ""
         stopping = false
         cancelArmed = false
@@ -7186,22 +7182,13 @@ final class VoiceInput: ObservableObject {
         stopping = true
         teardown()
         feedbackTask?.cancel()
-        // 上滑取消也要反馈：Logo 摇头打叉「已取消」停 0.9 秒再关
-        feedback = "已取消"
-        phase = "cancel"
+        feedbackTask = nil
+        feedback = ""
         active = false
         cancelArmed = false
-        text = "已取消"
+        text = ""
         if wasPlaying && !AppState.shared.player.isPlaying {
             AppState.shared.player.toggle()
-        }
-        feedbackTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 900_000_000)
-            guard let self = self, !Task.isCancelled,
-                  self.phase == "cancel" else { return }
-            self.feedback = ""
-            self.phase = ""
-            self.text = ""
         }
     }
 
@@ -7213,22 +7200,11 @@ final class VoiceInput: ObservableObject {
         cancelArmed = false
         if heard.isEmpty || heard.hasPrefix("没有") || heard.hasSuffix("不可用")
             || heard.hasSuffix("打不开") {
-            // 没听清不直接关岛：Logo 困惑动作停 1.2 秒再关
-            feedback = "没听懂"
-            phase = "confused"
+            feedback = ""
             active = false
-            text = "没听懂"
+            text = ""
             if wasPlaying && !AppState.shared.player.isPlaying {
                 AppState.shared.player.toggle()
-            }
-            feedbackTask?.cancel()
-            feedbackTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
-                guard let self = self, !Task.isCancelled,
-                      self.phase == "confused" else { return }
-                self.feedback = ""
-                self.phase = ""
-                self.text = ""
             }
             return
         }
@@ -7239,21 +7215,15 @@ final class VoiceInput: ObservableObject {
         let startKey = player.current?.key
         let startTime = player.currentTime
         feedback = Self.feedbackText(heard)
-        phase = "thinking"
         text = feedback
         levels = Array(repeating: 0.08, count: 28)
         active = false
         VoiceCommand.run(heard, wasPlaying: wasPlaying)
         feedbackTask?.cancel()
         feedbackTask = Task { @MainActor [weak self] in
-            // 思考一小拍就进入执行动作（Logo 点头），
-            // 再停留看清反馈、等加载出声
-            try? await Task.sleep(nanoseconds: 750_000_000)
-            guard let self = self, !Task.isCancelled else { return }
-            if self.phase == "thinking" { self.phase = "executing" }
-            try? await Task.sleep(nanoseconds: 450_000_000)
+            // 先停留 0.9 秒看清反馈，再等加载
+            try? await Task.sleep(nanoseconds: 900_000_000)
             var sawReset = startTime <= 0.3
-            var didLoad = self.feedback == "已暂停" || self.feedback.hasPrefix("搜索")
             // 最多等 6 秒：搜不到/加载太久也不把岛挂死
             for _ in 0..<51 {
                 guard let self = self, !Task.isCancelled else { return }
@@ -7266,22 +7236,11 @@ final class VoiceInput: ObservableObject {
                 let loaded = player.isPlaying
                     && player.currentTime > 0.3
                     && (player.current?.key != startKey || sawReset)
-                if loaded { didLoad = true; break }
+                if loaded { break }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
             guard let self = self, !Task.isCancelled else { return }
-            if !didLoad && self.phase != "confused" {
-                // 等满还没出声：断网是网络错误动作，
-                // 有网是加载失败动作，各停 1.3 秒再关岛
-                let offline = !self.networkOK
-                self.phase = offline ? "network" : "loadFailed"
-                self.feedback = offline ? "网络错误" : "加载失败"
-                self.text = self.feedback
-                try? await Task.sleep(nanoseconds: 1_300_000_000)
-                guard !Task.isCancelled else { return }
-            }
             self.feedback = ""
-            self.phase = ""
             self.text = ""
         }
     }
@@ -7297,20 +7256,6 @@ final class VoiceInput: ObservableObject {
             return "下一首"
         }
         if heard.contains("上一") { return "上一首" }
-        for (alias, name) in [("网易云", "网易云"), ("QQ音乐", "QQ音乐"),
-                              ("酷狗", "酷狗"), ("汽水", "汽水"),
-                              ("波点", "波点"), ("酷我", "酷我")]
-        where heard.contains(alias)
-            && (heard.contains("播放") || heard.contains("放")) {
-            return name + "播放"
-        }
-        for prefix in ["搜索一下", "搜一下", "查找", "搜索", "搜"] {
-            if heard.hasPrefix(prefix) {
-                let q = String(heard.dropFirst(prefix.count))
-                    .trimmingCharacters(in: .whitespaces)
-                return q.isEmpty ? "打开搜索" : "搜索" + q
-            }
-        }
         return "开始播放"
     }
 
@@ -7568,87 +7513,11 @@ enum VoiceCommand {
             state.player.previous(force: true)
             return
         }
-        if cmd.contains("我喜欢") && !cmd.hasPrefix("搜索")
-            && !cmd.hasPrefix("搜") {
+        if cmd.contains("我喜欢") {
             playLiked()
             return
         }
-        // 指定音源搜索：「用QQ搜索xxx」「在酷狗搜xxx」
-        for lead in ["用", "在", ""] {
-            var done = false
-            for (alias, source) in [("网易云音乐", "netease"),
-                                    ("网易云", "netease"),
-                                    ("QQ音乐", "qq"), ("QQ", "qq"),
-                                    ("酷狗音乐", "kugou"), ("酷狗", "kugou"),
-                                    ("汽水音乐", "qishui"), ("汽水", "qishui"),
-                                    ("波点音乐", "bodian"), ("波点", "bodian"),
-                                    ("酷我音乐", "kuwo"), ("酷我", "kuwo")]
-            where cmd.hasPrefix(lead + alias) {
-                var rest = String(cmd.dropFirst(lead.count + alias.count))
-                    .trimmingCharacters(in: .whitespaces)
-                for prefix in ["搜索一下", "搜一下", "查找", "搜索", "搜"]
-                where rest.hasPrefix(prefix) {
-                    rest = String(rest.dropFirst(prefix.count))
-                        .trimmingCharacters(in: .whitespaces)
-                    if !state.selectedSources.contains(source) {
-                        state.selectedSources.append(source)
-                        state.persist()
-                    }
-                    state.pendingSearchSource = source
-                    state.pendingSearchQuery = rest.isEmpty ? nil : rest
-                    state.pendingTab = 3
-                    if wasPlaying && !state.player.isPlaying {
-                        state.player.toggle()
-                    }
-                    done = true
-                    break
-                }
-                break
-            }
-            if done { return }
-        }
-        // 「搜索xxx」：唤醒搜索页并直接出结果，不自动播放
-        for prefix in ["搜索一下", "搜一下", "查找", "搜索", "搜"] {
-            if cmd.hasPrefix(prefix) {
-                let q = String(cmd.dropFirst(prefix.count))
-                    .trimmingCharacters(in: .whitespaces)
-                state.pendingSearchQuery = q.isEmpty ? nil : q
-                state.pendingTab = 3
-                if wasPlaying && !state.player.isPlaying {
-                    state.player.toggle()
-                }
-                return
-            }
-        }
-        // 指定音源：「用QQ音乐播放xxx」「在酷狗放xxx」
-        // 「网易云播放xxx」，只去那个源找，不改设置里的音源
-        var onlySource: String? = nil
-        let sourceAliases: [(String, String)] = [
-            ("网易云音乐", "netease"), ("网易云", "netease"),
-            ("QQ音乐", "qq"), ("qq音乐", "qq"), ("QQ", "qq"),
-            ("酷狗音乐", "kugou"), ("酷狗", "kugou"),
-            ("汽水音乐", "qishui"), ("汽水", "qishui"),
-            ("波点音乐", "bodian"), ("波点", "bodian"),
-            ("酷我音乐", "kuwo"), ("酷我", "kuwo")]
-        var cmdBody = cmd
-        for lead in ["用", "在", ""] {
-            var matched = false
-            for (alias, source) in sourceAliases
-            where cmdBody.hasPrefix(lead + alias) {
-                let rest = String(cmdBody.dropFirst(
-                    lead.count + alias.count))
-                    .trimmingCharacters(in: .whitespaces)
-                if rest.hasPrefix("播放") || rest.hasPrefix("放")
-                    || rest.hasPrefix("听") {
-                    onlySource = source
-                    cmdBody = rest
-                    matched = true
-                }
-                break
-            }
-            if matched { break }
-        }
-        var query = cmdBody
+        var query = cmd
         let prefixes = ["请播放一下", "我想听一下", "播放一下", "请播放",
                         "我想听", "听一下", "播放歌曲", "播放歌", "点歌",
                         "来一首", "放一首", "来点", "放点", "播放", "放", "听"]
@@ -7675,10 +7544,10 @@ enum VoiceCommand {
         }
         // 播放Asen的歌：按歌手播他的歌，不把「歌」当歌名搜
         if let artist = artistOnlyName(query) {
-            searchArtistAndPlay(artist, wasPlaying: wasPlaying, onlySource: onlySource)
+            searchArtistAndPlay(artist, wasPlaying: wasPlaying)
             return
         }
-        searchAndPlay(query, onlySource: onlySource)
+        searchAndPlay(query)
     }
 
 #if false
@@ -7887,24 +7756,12 @@ enum VoiceCommand {
     /// 酷我认不到再认艺人（整名/尾巴/别名对上里挑歌最多
     /// 的）、再她歌单、再网易云、QQ。
     private static func searchArtistAndPlay(_ rawArtist: String,
-                                            wasPlaying: Bool,
-                                            onlySource: String? = nil) {
+                                            wasPlaying: Bool) {
         let state = AppState.shared
         let artist = corrected(rawArtist)
             .trimmingCharacters(in: .whitespaces)
         let want = API.normalizeName(artist)
         Task { @MainActor in
-            if let onlySource {
-                let hits = await API.search(artist, source: onlySource,
-                                            timeout: 6)
-                let songs = rankedArtistSongs(hits, want: want)
-                if !songs.isEmpty {
-                    state.player.play(songs: songs, startAt: 0)
-                    return
-                }
-                state.showToast("没找到" + artist + "的歌")
-                return
-            }
             let kuwoHits = await API.search(artist, source: "kuwo",
                                             timeout: 6)
             let kuwoSongs = rankedArtistSongs(kuwoHits, want: want)
@@ -7978,7 +7835,7 @@ enum VoiceCommand {
     /// 罗言《红》都栽在这：酷我先回来一首同名别人的，
     /// 旧逻辑歌名满分就停、不再查别的源）。
     /// 先她歌单、再艺人曲库、再三源，都只认歌手整名对上。
-    private static func searchAndPlay(_ query: String, onlySource: String? = nil) {
+    private static func searchAndPlay(_ query: String) {
         let state = AppState.shared
         var artist = ""
         var title = query
@@ -8028,7 +7885,7 @@ enum VoiceCommand {
             return artistRank(song, want: wantArtist) != nil
         }
         Task { @MainActor in
-            if !artist.isEmpty && onlySource == nil {
+            if !artist.isEmpty {
                 // 先她自己的歌单：歌手歌名都对上就是那首
                 let mine = rankedArtistSongs(playlistSongs(),
                                              want: wantArtist)
@@ -8067,7 +7924,7 @@ enum VoiceCommand {
             var bestHits: [Song] = []
             var bestIndex = 0
             var bestScore = -1
-            for source in (onlySource.map { [$0] } ?? ["kuwo", "netease", "qq"]) {
+            for source in ["kuwo", "netease", "qq"] {
                 // 先「歌手 歌名」搜，没认准的再只搜歌名过滤歌手
                 let queries = artist.isEmpty
                     ? [title] : [artist + " " + title, title]
@@ -8120,7 +7977,6 @@ struct VoiceOverlay: View {
     /// 照小样分词：英文按词、中文按词段；词之间的空格标点
     /// 跟在前一个词后面，识别什么显示什么，不丢字。
     private var tokens: [String] {
-        if voice.cancelArmed { return ["松手取消"] }
         let text = voice.text
         if text.isEmpty { return [] }
         let tokenizer = NLTokenizer(unit: .word)
@@ -8382,11 +8238,6 @@ private struct VoiceIslandView: View {
                 .frame(width: maxWidth, height: 174)
                 .opacity(contentShown ? 1 : 0)
                 .offset(y: contentShown ? 0 : 6)
-            // Logo 眼睛连贯进岛：缩着时是真岛里一对小眼，
-            // 展开时跟着岛长大上移；倾听随声、思考看向一侧
-            // 带三点、执行点头。关岛缩回小眼再消失。
-            LogoEyesView(expanded: expanded, closing: closing,
-                             maxWidth: maxWidth)
         }
         .frame(width: width, height: height)
         .clipShape(RoundedRectangle(cornerRadius: corner,
@@ -8429,8 +8280,8 @@ private struct VoiceIslandView: View {
     }
 
     private var content: some View {
-        // 岛里 Logo 眼睛在上（overlay），语音字在中，
-        // 底部中间一条白波纹；不要麦克风/右上波纹
+        // 岛里只留语音字和底部中间一条白波纹：
+        // 不要麦克风图标，不要右上角蓝色波纹
         VStack(alignment: .center, spacing: 10) {
             VoiceFlowLayout(lineSpacing: 6) {
                 ForEach(Array(tokens.enumerated()), id: \.offset) {
@@ -8444,7 +8295,7 @@ private struct VoiceIslandView: View {
             // 不加 clipped：加了左边下边会被框切出直边，
             // 模糊和放大要能自然散出框外
             .frame(maxWidth: .infinity)
-            .frame(height: 58, alignment: .bottom)
+            .frame(height: 74, alignment: .bottom)
             Spacer(minLength: 0)
             ZStack {
                 // 白波纹在底部正中间，随声音动，120 帧走
@@ -8453,113 +8304,8 @@ private struct VoiceIslandView: View {
             .frame(maxWidth: .infinity)
         }
         .padding(.horizontal, 18)
-        .padding(.top, 46)
-        .padding(.bottom, 14)
+        .padding(.vertical, 16)
         .shadow(color: .black.opacity(0.32), radius: 2, x: 0, y: 0.5)
-    }
-}
-
-
-/// Logo 两只白椭圆眼：倾听时随音量胀、会眨眼；
-/// 思考时看向右上、三点依次亮；执行时压扁点头。
-/// 位置大小跟着岛展开/缩回同一根弹簧，连贯进出岛。
-private struct LogoEyesView: View {
-    let expanded: Bool
-    let closing: Bool
-    let maxWidth: CGFloat
-    @ObservedObject var voice = VoiceInput.shared
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
-            let t = ctx.date.timeIntervalSinceReferenceDate
-            let phase = voice.cancelArmed ? "cancel" : voice.phase
-            let level = voice.levels.last ?? 0.08
-            // 眨眼：每 3.4 秒压扁 0.12 秒（思考/执行不眨）
-            let blinkCycle = t.truncatingRemainder(dividingBy: 3.4)
-            let blinking = phase == "listening" && blinkCycle < 0.12
-            let eyeW: CGFloat = expanded ? 17 : 7
-            let eyeH: CGFloat = expanded ? 27 : 11
-            let gap: CGFloat = expanded ? 30 : 14
-            let scaleY: CGFloat = blinking ? 0.12
-                : phase == "executing" ? 0.62
-                : phase == "network" ? 0.38
-                : phase == "loadFailed" ? 0.5
-                : phase == "cancel" ? 0.45 : 1
-            let swell: CGFloat = phase == "listening"
-                ? 1 + level * 0.16 : 1
-            // 思考看右上左右瞟；执行点头上下弹
-            let lookX: CGFloat = !expanded ? 0
-                : phase == "thinking" ? CGFloat(sin(t * 2.4)) * 7
-                : phase == "confused" ? CGFloat(sin(t * 9)) * 5
-                : phase == "loadFailed" ? CGFloat(sin(t * 6)) * 3
-                : phase == "cancel" ? CGFloat(sin(t * 10)) * 5 : 0
-            let nodY: CGFloat = !expanded ? 0
-                : phase == "executing"
-                    ? CGFloat(abs(sin(t * 5.2))) * -5
-                : phase == "network" || phase == "loadFailed" ? 5 : 0
-            // 困惑两眼反向歪、加载失败两眼交叉，网络错误垂眼
-            let tilt: Double = phase == "confused" && expanded ? 18 : 0
-            ZStack {
-                HStack(spacing: gap) {
-                    Ellipse().fill(.white)
-                        .frame(width: eyeW, height: eyeH)
-                        .rotationEffect(.degrees(tilt))
-                    Ellipse().fill(.white)
-                        .frame(width: eyeW, height: eyeH)
-                        .rotationEffect(.degrees(-tilt))
-                }
-                .scaleEffect(x: swell, y: scaleY * swell,
-                             anchor: .center)
-                if phase == "thinking" && expanded {
-                    HStack(spacing: 4) {
-                        ForEach(0..<3, id: \.self) { i in
-                            Circle().fill(.white)
-                                .frame(width: 5, height: 5)
-                                .opacity(0.25 + 0.75 * max(0,
-                                    sin(t * 4.2 - Double(i) * 0.9)))
-                        }
-                    }
-                    .offset(x: 52, y: -14)
-                }
-                if expanded && phase == "cancel" {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(.white)
-                        .offset(x: 50, y: -14)
-                }
-                if expanded && phase == "confused" {
-                    Text("?")
-                        .font(.system(size: 22, weight: .heavy))
-                        .foregroundStyle(.white)
-                        .offset(x: 50, y: -16)
-                        .rotationEffect(.degrees(sin(t * 6) * 10))
-                }
-                if expanded && phase == "network" {
-                    Image(systemName: "wifi.slash")
-                        .font(.system(size: 17, weight: .bold))
-                        .foregroundStyle(.white)
-                        .offset(x: 54, y: -12)
-                        .opacity(0.55 + 0.45 * abs(sin(t * 3.4)))
-                }
-                if expanded && phase == "loadFailed" {
-                    Text("!")
-                        .font(.system(size: 22, weight: .heavy))
-                        .foregroundStyle(.white)
-                        .offset(x: 50, y: -16)
-                }
-            }
-            // 展开后 Logo 在岛左侧，缩着时在真岛正中，
-            // 跟着岛展开连贯滑到左边
-            .offset(x: (expanded ? -maxWidth / 2 + 58 : 0) + lookX,
-                    y: (expanded ? -62 : 0) + nodY)
-            .opacity(closing && !expanded ? 0.9 : 1)
-            .animation(reduceMotion ? nil
-                       : .spring(response: 0.54,
-                                 dampingFraction: 0.78),
-                       value: expanded)
-        }
-        .allowsHitTesting(false)
     }
 }
 
