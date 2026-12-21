@@ -6473,27 +6473,42 @@ struct ProgressBarView: View {
             let value = min(max(scrubbing ?? clock.time, 0), upper)
             let frac = CGFloat(value / upper)
             let baseY = g.size.height - bottomPad - line / 2
-            let x = g.size.width * frac
             Canvas { ctx, size in
                 let y = baseY - 6 * lift
                 let strokeW = 2 + 2.5 * lift
+                // 两头小半圆：线端往里收半个线宽，圆帽完整
+                // 露在条内，不被画布边缘裁成方头。
+                let cap = strokeW / 2
+                let trackW = max(size.width - strokeW, 1)
+                let x = cap + trackW * frac
                 let bump = 7 * bulge
                 var path = Path()
+                var played = Path()
                 for i in 0...90 {
-                    let px = CGFloat(i) * size.width / 90
+                    let px = cap + CGFloat(i) * trackW / 90
                     let d = (px - x) / 26
                     let py = y - exp(-d * d) * bump
                     if i == 0 { path.move(to: CGPoint(x: px, y: py)) }
                     else { path.addLine(to: CGPoint(x: px, y: py)) }
+                    if px <= x {
+                        if played.isEmpty {
+                            played.move(to: CGPoint(x: px, y: py))
+                        } else {
+                            played.addLine(to: CGPoint(x: px, y: py))
+                        }
+                    }
                 }
+                // 已播末端也收成小半圆，不用裁剪切成方头
+                if played.isEmpty {
+                    played.move(to: CGPoint(x: cap, y: y))
+                }
+                played.addLine(to: CGPoint(x: x, y: y - bump))
                 let style = StrokeStyle(lineWidth: strokeW,
                                         lineCap: .round,
                                         lineJoin: .round)
                 ctx.stroke(path, with: .color(.white.opacity(0.25)),
                            style: style)
-                ctx.clip(to: Path(CGRect(x: 0, y: 0, width: x,
-                                         height: size.height)))
-                ctx.stroke(path, with: .color(.white.opacity(0.9)),
+                ctx.stroke(played, with: .color(.white.opacity(0.9)),
                            style: style)
                 // 圆钮：滞后拉伸成椭圆，带一圈光晕
                 let lag = min(max((frac - shownFrac) * size.width,
