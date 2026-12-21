@@ -8408,8 +8408,7 @@ private struct VoiceIslandView: View {
             // Logo 眼睛连贯进岛：缩着时是真岛里一对小眼，
             // 展开时跟着岛长大上移；倾听随声、思考看向一侧
             // 带三点、执行点头。关岛缩回小眼再消失。
-            LogoEyesView(expanded: expanded, closing: closing,
-                             maxWidth: maxWidth)
+            EmptyView()
         }
         .frame(width: width, height: height)
         .clipShape(RoundedRectangle(cornerRadius: corner,
@@ -8486,6 +8485,7 @@ private struct VoiceIslandView: View {
 /// Logo 两只白椭圆眼：倾听时随音量胀、会眨眼；
 /// 思考时看向右上、三点依次亮；执行时压扁点头。
 /// 位置大小跟着岛展开/缩回同一根弹簧，连贯进出岛。
+#if false
 private struct LogoEyesView: View {
     let expanded: Bool
     let closing: Bool
@@ -8585,6 +8585,8 @@ private struct LogoEyesView: View {
         .allowsHitTesting(false)
     }
 }
+
+#endif
 
 /// 岛底白波纹 120 帧驱动：录音回调一秒只来四十多次，
 /// 波纹直接跟着它跳就是四十多帧、看着一顿一顿。
