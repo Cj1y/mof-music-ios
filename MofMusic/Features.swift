@@ -2853,6 +2853,7 @@ struct LocalPlaylistDetailView: View {
     }
 
     var body: some View {
+        ScrollViewReader { proxy in
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 16) {
@@ -2962,6 +2963,24 @@ struct LocalPlaylistDetailView: View {
                 Color.clear.frame(height: 56)
             }
             .padding(.horizontal, 16)
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if !selecting, let key = player.current?.key,
+               playlistFiltered(songs, query: query)
+                   .contains(where: { $0.1.key == key }) {
+                LocateCurrentButton {
+                    let found = playlistFiltered(songs, query: query)
+                    if let i = found.firstIndex(
+                        where: { $0.1.key == key }) {
+                        withAnimation(.easeInOut(duration: 0.35)) {
+                            proxy.scrollTo(i, anchor: .center)
+                        }
+                    }
+                }
+                .padding(.trailing, 16)
+                .padding(.bottom, 76)
+            }
+        }
         }
         .background(G.bg)
         .iosGlassBack {

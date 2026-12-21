@@ -2417,6 +2417,21 @@ func playlistFiltered(_ songs: [Song], query: String)
     }
 }
 
+/// 歌单悬浮定位小圆钮：点一下滚到正在播那首
+struct LocateCurrentButton: View {
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "scope")
+                .font(.system(size: 19, weight: .semibold))
+                .foregroundStyle(G.ink)
+                .frame(width: 44, height: 44)
+        }
+        .systemGlassButton(circle: true)
+        .accessibilityLabel("定位到正在播放")
+    }
+}
+
 struct SongListView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
@@ -2432,6 +2447,7 @@ struct SongListView: View {
     var onRetry: (() -> Void)? = nil
     @Binding var showPlayer: Bool
     var body: some View {
+        ScrollViewReader { proxy in
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 16) {
@@ -2520,6 +2536,24 @@ struct SongListView: View {
                 Color.clear.frame(height: 56)
             }
             .padding(.horizontal, 16)
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if let key = player.current?.key,
+               playlistFiltered(songs, query: query)
+                   .contains(where: { $0.1.key == key }) {
+                LocateCurrentButton {
+                    let found = playlistFiltered(songs, query: query)
+                    if let i = found.firstIndex(
+                        where: { $0.1.key == key }) {
+                        withAnimation(.easeInOut(duration: 0.35)) {
+                            proxy.scrollTo(i, anchor: .center)
+                        }
+                    }
+                }
+                .padding(.trailing, 16)
+                .padding(.bottom, 76)
+            }
+        }
         }
         .background(G.bg)
         .iosGlassBack {
