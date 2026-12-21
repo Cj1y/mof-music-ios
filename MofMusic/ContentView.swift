@@ -1539,6 +1539,12 @@ struct SongCardList: View {
         .background(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .fill(G.card))
+        // 主页/搜索/艺人列表也提前备前 12 首（歌单页本来就有）：
+        // 冷启动打开主页第一首点下去，地址和开头已在备，
+        // 不等点下去才现拿。备过的去重，不重复发。
+        .task(id: "warm|\(songs.count)|\(songs.first?.key ?? "")") {
+            await API.prefetchPlayURLs(Array(songs.prefix(12)))
+        }
         .task(id: "\(songs.count)|\(songs.first?.key ?? "")|\(songs.last?.key ?? "")") {
             let keys = Set(songs.map(\.key))
             let found = await Task.detached(priority: .utility) {
@@ -3278,11 +3284,31 @@ struct SearchView: View {
                 .scrollDismissesKeyboard(.immediately)
                 .toolbar(.hidden, for: .navigationBar)
                 .task {
+                    if let q = state.pendingSearchQuery {
+                        state.pendingSearchQuery = nil
+                        if let src = state.pendingSearchSource {
+                            state.pendingSearchSource = nil
+                            source = src
+                        }
+                        query = q
+                        await doSearch(reset: true, q: q)
+                    }
                     if let platform = state.activeAccount?.platform,
                        state.selectedSources.contains(platform) {
                         source = platform
                     }
                     await loadHome()
+                }
+                .onChange(of: state.pendingSearchQuery) { q in
+                    if let q {
+                        state.pendingSearchQuery = nil
+                        if let src = state.pendingSearchSource {
+                            state.pendingSearchSource = nil
+                            source = src
+                        }
+                        query = q
+                        Task { await doSearch(reset: true, q: q) }
+                    }
                 }
                 .onChange(of: state.activeAccountId) { _ in
                     if let platform = state.activeAccount?.platform,
@@ -7566,82 +7592,7 @@ enum VoiceCommand {
             playLiked()
             return
         }
-        // 指定音源搜索：「用QQ搜索xxx」「在酷狗搜xxx」
-        for lead in ["用", "在", ""] {
-            var done = false
-            for (alias, source) in [("网易云音乐", "netease"),
-                                    ("网易云", "netease"),
-                                    ("QQ音乐", "qq"), ("QQ", "qq"),
-                                    ("酷狗音乐", "kugou"), ("酷狗", "kugou"),
-                                    ("汽水音乐", "qishui"), ("汽水", "qishui"),
-                                    ("波点音乐", "bodian"), ("波点", "bodian"),
-                                    ("酷我音乐", "kuwo"), ("酷我", "kuwo")]
-            where cmd.hasPrefix(lead + alias) {
-                var rest = String(cmd.dropFirst(lead.count + alias.count))
-                    .trimmingCharacters(in: .whitespaces)
-                for prefix in ["搜索一下", "搜一下", "查找", "搜索", "搜"]
-                where rest.hasPrefix(prefix) {
-                    rest = String(rest.dropFirst(prefix.count))
-                        .trimmingCharacters(in: .whitespaces)
-                    if !state.selectedSources.contains(source) {
-                        state.selectedSources.append(source)
-                        state.persist()
-                    }
-                    state.pendingSearchSource = source
-                    state.pendingSearchQuery = rest.isEmpty ? nil : rest
-                    state.pendingTab = 3
-                    if wasPlaying && !state.player.isPlaying {
-                        state.player.toggle()
-                    }
-                    done = true
-                    break
-                }
-                break
-            }
-            if done { return }
-        }
-        // 「搜索xxx」：唤醒搜索页并直接出结果，不自动播放
-        for prefix in ["搜索一下", "搜一下", "查找", "搜索", "搜"] {
-            if cmd.hasPrefix(prefix) {
-                let q = String(cmd.dropFirst(prefix.count))
-                    .trimmingCharacters(in: .whitespaces)
-                state.pendingSearchQuery = q.isEmpty ? nil : q
-                state.pendingTab = 3
-                if wasPlaying && !state.player.isPlaying {
-                    state.player.toggle()
-                }
-                return
-            }
-        }
-        // 指定音源：「用QQ音乐播放xxx」「在酷狗放xxx」
-        // 「网易云播放xxx」，只去那个源找，不改设置里的音源
-        var onlySource: String? = nil
-        let sourceAliases: [(String, String)] = [
-            ("网易云音乐", "netease"), ("网易云", "netease"),
-            ("QQ音乐", "qq"), ("qq音乐", "qq"), ("QQ", "qq"),
-            ("酷狗音乐", "kugou"), ("酷狗", "kugou"),
-            ("汽水音乐", "qishui"), ("汽水", "qishui"),
-            ("波点音乐", "bodian"), ("波点", "bodian"),
-            ("酷我音乐", "kuwo"), ("酷我", "kuwo")]
-        var cmdBody = cmd
-        for lead in ["用", "在", ""] {
-            var matched = false
-            for (alias, source) in sourceAliases
-            where cmdBody.hasPrefix(lead + alias) {
-                let rest = String(cmdBody.dropFirst(
-                    lead.count + alias.count))
-                    .trimmingCharacters(in: .whitespaces)
-                if rest.hasPrefix("播放") || rest.hasPrefix("放")
-                    || rest.hasPrefix("听") {
-                    onlySource = source
-                    cmdBody = rest
-                    matched = true
-                }
-                break
-            }
-            if matched { break }
-        }
-        var query = cmdBody
+        var query = cmd
         let prefixes = ["请播放一下", "我想听一下", "播放一下", "请播放",
                         "我想听", "听一下", "播放歌曲", "播放歌", "点歌",
                         "来一首", "放一首", "来点", "放点", "播放", "放", "听"]
@@ -7668,10 +7619,10 @@ enum VoiceCommand {
         }
         // 播放Asen的歌：按歌手播他的歌，不把「歌」当歌名搜
         if let artist = artistOnlyName(query) {
-            searchArtistAndPlay(artist, wasPlaying: wasPlaying, onlySource: onlySource)
+            searchArtistAndPlay(artist, wasPlaying: wasPlaying)
             return
         }
-        searchAndPlay(query, onlySource: onlySource)
+        searchAndPlay(query)
     }
 
 #if false
