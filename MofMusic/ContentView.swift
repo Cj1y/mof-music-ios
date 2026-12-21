@@ -1242,11 +1242,6 @@ struct PlayerCover: View {
                     .clipShape(RoundedRectangle(
                         cornerRadius: cornerRadius, style: .continuous))
                     .allowsHitTesting(false)
-            // 弦的形变走弹簧：拖时微微滞后跟手有弹性，
-            // 松手过冲颤回，不是硬跳
-            .animation(.spring(response: 0.34,
-                               dampingFraction: 0.52), value: pull)
-            .animation(.easeOut(duration: 0.16), value: grabbing)
             }
         }
         .frame(width: size, height: size)
@@ -6463,12 +6458,14 @@ struct ProgressBarView: View {
     let bottomPad: CGFloat
     let onSeek: (Double) -> Void
     @State private var scrubbing: Double? = nil
-    // 拉拽：手指捏住的那一点被拎起来，两头钉死不动，
-    // 整条像橡皮筋一样弯向手指；不是整条平移。
-    @State private var grabX: CGFloat = 0
-    @State private var pull: CGFloat = 0
+    // 照 Mof APK ElasticSeekBar：按下整条上抬 6（lift，
+    // 弹簧阻尼 .55），线宽 2→4.5，手指处高斯鼓包
+    // 高 7、sigma 26（bulge，阻尼 .4），圆钮 r 3.5→9
+    // 并按拖动滞后拉伸。不是上下拉弯。
     @State private var grabbing = false
-    @State private var hapticStep = 0
+    @State private var lift: CGFloat = 0
+    @State private var bulge: CGFloat = 0
+    @State private var shownFrac: CGFloat = 0
 
     var body: some View {
         GeometryReader { g in
@@ -6476,35 +6473,46 @@ struct ProgressBarView: View {
             let value = min(max(scrubbing ?? clock.time, 0), upper)
             let frac = CGFloat(value / upper)
             let baseY = g.size.height - bottomPad - line / 2
-            let thick = line + (grabbing ? 2.5 : 0) + min(abs(pull) * 0.07, 2.5)
+            let x = g.size.width * frac
             Canvas { ctx, size in
-                // 两段二次曲线拼一条弦：左端→捏住点→右端，
-                // 控制点只带一点弯，捏住点正好贴手指。
-                func stringPath() -> Path {
-                    var path = Path()
-                    let gx = min(max(grabX, 0), size.width)
-                    let gy = baseY + pull
-                    path.move(to: CGPoint(x: 0, y: baseY))
-                    path.addQuadCurve(
-                        to: CGPoint(x: gx, y: gy),
-                        control: CGPoint(x: gx * 0.55,
-                                         y: baseY + pull * 0.38))
-                    path.addQuadCurve(
-                        to: CGPoint(x: size.width, y: baseY),
-                        control: CGPoint(x: gx + (size.width - gx) * 0.45,
-                                         y: baseY + pull * 0.38))
-                    return path
+                let y = baseY - 6 * lift
+                let strokeW = 2 + 2.5 * lift
+                let bump = 7 * bulge
+                var path = Path()
+                for i in 0...90 {
+                    let px = CGFloat(i) * size.width / 90
+                    let d = (px - x) / 26
+                    let py = y - exp(-d * d) * bump
+                    if i == 0 { path.move(to: CGPoint(x: px, y: py)) }
+                    else { path.addLine(to: CGPoint(x: px, y: py)) }
                 }
-                let style = StrokeStyle(lineWidth: thick, lineCap: .round,
+                let style = StrokeStyle(lineWidth: strokeW,
+                                        lineCap: .round,
                                         lineJoin: .round)
-                ctx.stroke(stringPath(), with: .color(.white.opacity(0.30)),
+                ctx.stroke(path, with: .color(.white.opacity(0.25)),
                            style: style)
-                // 已播部分沿同一条弯弦走，裁到当前进度处
-                ctx.clip(to: Path(CGRect(x: 0, y: 0,
-                                         width: max(size.width * frac, thick),
+                ctx.clip(to: Path(CGRect(x: 0, y: 0, width: x,
                                          height: size.height)))
-                ctx.stroke(stringPath(), with: .color(.white.opacity(0.92)),
+                ctx.stroke(path, with: .color(.white.opacity(0.9)),
                            style: style)
+                // 圆钮：滞后拉伸成椭圆，带一圈光晕
+                let lag = min(max((frac - shownFrac) * size.width,
+                                  -30), 30)
+                let r = 3.5 + 5.5 * lift
+                let stretch = abs(lag) / 60 + 1
+                let cy = y - bump
+                if lift > 0.01 {
+                    ctx.fill(Path(ellipseIn: CGRect(
+                        x: x - r * 2.2, y: cy - r * 2.2,
+                        width: r * 4.4, height: r * 4.4)),
+                        with: .color(.white.opacity(lift * 0.18)))
+                }
+                ctx.fill(Path(ellipseIn: CGRect(
+                    x: x - r * stretch + 0.15 * lag,
+                    y: cy - r / min(stretch, 1.3),
+                    width: 2 * r * stretch,
+                    height: 2 * r / min(stretch, 1.3))),
+                    with: .color(.white))
             }
             .allowsHitTesting(false)
             .overlay(alignment: .bottom) {
@@ -6516,34 +6524,40 @@ struct ProgressBarView: View {
                             .onChanged { v in
                                 if !grabbing {
                                     grabbing = true
-                                    hapticStep = 0
+                                    shownFrac = frac
                                     UIImpactFeedbackGenerator(style: .light)
                                         .impactOccurred()
+                                    withAnimation(.spring(
+                                        response: 0.31,
+                                        dampingFraction: 0.55)) {
+                                        lift = 1
+                                    }
+                                    withAnimation(.spring(
+                                        response: 0.44,
+                                        dampingFraction: 0.4)) {
+                                        bulge = 1
+                                    }
                                 }
                                 let f = min(max(v.location.x / max(g.size.width, 1), 0), 1)
                                 scrubbing = Double(f) * upper
-                                grabX = v.location.x
-                                // 直接跟手不套动画，手指到哪弦到哪；
-                                // 拉得越远越费劲：阻力随距离涨，
-                                // 上限约 34pt，永远拉不断
-                                let dy = v.translation.height
-                                pull = (dy < 0 ? -1 : 1) * 34
-                                    * (1 - exp(-abs(dy) / 55))
-                                // 拉过一档震一下，手上有劲儿的感觉
-                                let step = Int(abs(pull) / 9)
-                                if step != hapticStep {
-                                    hapticStep = step
-                                    UIImpactFeedbackGenerator(style: .soft)
-                                        .impactOccurred(intensity: 0.55)
+                                withAnimation(.spring(
+                                    response: 0.28,
+                                    dampingFraction: 0.72)) {
+                                    shownFrac = CGFloat(f)
                                 }
                             }
                             .onEnded { _ in
                                 if let s = scrubbing { onSeek(s); scrubbing = nil }
                                 grabbing = false
-                                // 松手弦弹回去，带过冲来回颤两下再停
-                                withAnimation(.spring(response: 0.52,
-                                                      dampingFraction: 0.42)) {
-                                    pull = 0
+                                withAnimation(.spring(
+                                    response: 0.31,
+                                    dampingFraction: 0.55)) {
+                                    lift = 0
+                                }
+                                withAnimation(.spring(
+                                    response: 0.44,
+                                    dampingFraction: 0.4)) {
+                                    bulge = 0
                                 }
                             }
                     )
@@ -7296,13 +7310,13 @@ final class VoiceInput: ObservableObject {
                 if self.wakeListening {
                     let flat = heard.lowercased()
                         .replacingOccurrences(of: " ", with: "")
-                    let wakeSounds = ["moff", "mof", "莫夫", "摸夫",
-                                      "莫福", "摸福", "魔夫", "末夫",
-                                      "莫腐", "摸腐", "mo腐"]
-                    let wakeHits = wakeSounds.reduce(0) {
-                        $0 + flat.components(separatedBy: $1).count - 1
-                    }
-                    if wakeHits >= 2 || flat.contains("moremore") {
+                    let wakeDoubled = ["mofmof", "moffmoff",
+                                       "莫夫莫夫", "摸夫摸夫",
+                                       "莫福莫福", "摸福摸福",
+                                       "魔夫魔夫", "末夫末夫",
+                                       "莫腐莫腐", "摸腐摸腐",
+                                       "mo腐mo腐", "moremore"]
+                    if wakeDoubled.contains(where: flat.contains) {
                         self.wakeListening = false
                         self.teardown()
                         UIImpactFeedbackGenerator(style: .medium)
@@ -7749,6 +7763,25 @@ enum VoiceCommand {
         if cmd.contains("我喜欢") && !cmd.hasPrefix("搜索")
             && !cmd.hasPrefix("搜") {
             playLiked()
+            return
+        }
+        // 「播放每日推荐」和只说「每日推荐」都播
+        // 网易云每日推荐（登录态那份，拿不到退推荐接口）
+        if ["每日推荐", "播放每日推荐", "今日推荐", "播放今日推荐",
+            "播放推荐", "推荐歌曲", "播放推荐歌曲"].contains(cmd) {
+            Task { @MainActor in
+                var songs: [Song] = []
+                if let account = AccountStore.account(for: "netease") {
+                    songs = await NeteaseDirect.dailySongs(
+                        account: account)
+                }
+                if songs.isEmpty {
+                    songs = await API.recommendSongs()
+                }
+                if !songs.isEmpty {
+                    state.player.play(songs: songs, startAt: 0)
+                }
+            }
             return
         }
         // 指定音源搜索：「用QQ搜索xxx」「在酷狗搜xxx」
