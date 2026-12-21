@@ -1945,18 +1945,7 @@ struct HomeView: View {
                     .toolbar(.hidden, for: .navigationBar)
                     .task { await load() }
                     .onChange(of: state.uid) { _ in Task { await load() } }
-                    .onChange(of: state.pendingSearchQuery) { q in
-                    if let q {
-                        state.pendingSearchQuery = nil
-                        if let src = state.pendingSearchSource {
-                            state.pendingSearchSource = nil
-                            source = src
-                        }
-                        query = q
-                        Task { await doSearch(reset: true, q: q) }
-                    }
-                }
-                .onChange(of: state.activeAccountId) { _ in Task { await load() } }
+.onChange(of: state.activeAccountId) { _ in Task { await load() } }
                     .onChange(of: state.homeMode) { _ in Task { await load() } }
             } else {
             ScrollViewReader { proxy in
@@ -3309,6 +3298,17 @@ struct SearchView: View {
                         source = platform
                     }
                     await loadHome()
+                }
+                .onChange(of: state.pendingSearchQuery) { q in
+                    if let q {
+                        state.pendingSearchQuery = nil
+                        if let src = state.pendingSearchSource {
+                            state.pendingSearchSource = nil
+                            source = src
+                        }
+                        query = q
+                        Task { await doSearch(reset: true, q: q) }
+                    }
                 }
                 .onChange(of: state.activeAccountId) { _ in
                     if let platform = state.activeAccount?.platform,
@@ -8143,6 +8143,7 @@ struct VoiceOverlay: View {
     /// 照小样分词：英文按词、中文按词段；词之间的空格标点
     /// 跟在前一个词后面，识别什么显示什么，不丢字。
     private var tokens: [String] {
+        if voice.cancelArmed { return ["松手取消"] }
         let text = voice.text
         if text.isEmpty { return [] }
         let tokenizer = NLTokenizer(unit: .word)
@@ -8495,7 +8496,7 @@ private struct LogoEyesView: View {
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
             let t = ctx.date.timeIntervalSinceReferenceDate
-            let phase = voice.phase
+            let phase = voice.cancelArmed ? "cancel" : voice.phase
             let level = voice.levels.last ?? 0.08
             // 眨眼：每 3.4 秒压扁 0.12 秒（思考/执行不眨）
             let blinkCycle = t.truncatingRemainder(dividingBy: 3.4)
@@ -8506,14 +8507,16 @@ private struct LogoEyesView: View {
             let scaleY: CGFloat = blinking ? 0.12
                 : phase == "executing" ? 0.62
                 : phase == "network" ? 0.38
-                : phase == "loadFailed" ? 0.5 : 1
+                : phase == "loadFailed" ? 0.5
+                : phase == "cancel" ? 0.45 : 1
             let swell: CGFloat = phase == "listening"
                 ? 1 + level * 0.16 : 1
             // 思考看右上左右瞟；执行点头上下弹
             let lookX: CGFloat = !expanded ? 0
                 : phase == "thinking" ? CGFloat(sin(t * 2.4)) * 7
                 : phase == "confused" ? CGFloat(sin(t * 9)) * 5
-                : phase == "loadFailed" ? CGFloat(sin(t * 6)) * 3 : 0
+                : phase == "loadFailed" ? CGFloat(sin(t * 6)) * 3
+                : phase == "cancel" ? CGFloat(sin(t * 10)) * 5 : 0
             let nodY: CGFloat = !expanded ? 0
                 : phase == "executing"
                     ? CGFloat(abs(sin(t * 5.2))) * -5
@@ -8541,6 +8544,12 @@ private struct LogoEyesView: View {
                         }
                     }
                     .offset(x: 52, y: -14)
+                }
+                if expanded && phase == "cancel" {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(.white)
+                        .offset(x: 50, y: -14)
                 }
                 if expanded && phase == "confused" {
                     Text("?")
