@@ -2856,30 +2856,30 @@ struct LocalPlaylistDetailView: View {
         ScrollViewReader { proxy in
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 16) {
-                    // 自定义封面优先；没自定义用歌单内第一首（和歌单页同一首，不按排序换）
+                VStack(spacing: 10) {
+                    // 大图在上、歌单名在下；自定义封面优先
                     LocalCoverImage(playlistId: playlistId,
-                                    fallbackURL: playlist?.songs.first?.cover ?? "", size: 92)
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(playlist?.name ?? "Mof歌单")
-                            .font(.title3.bold()).foregroundStyle(G.ink).lineLimit(2)
-                        Text("\(state.isSynced ? "已同步" : "未同步") · \(songs.count) 首")
-                            .font(.caption).foregroundStyle(G.inkSoft)
-                        Button {
-                            player.play(songs: songs, startAt: 0); showPlayer = true
-                        } label: {
-                            HStack(spacing: 5) {
-                                PlayPauseIcon(isPlaying: false, size: 16)
-                                Text("播放全部")
-                            }
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(G.bg)
+                                    fallbackURL: playlist?.songs.first?.cover ?? "", size: 180)
+                    Text(playlist?.name ?? "Mof歌单")
+                        .font(.title3.bold()).foregroundStyle(G.ink)
+                        .lineLimit(2).multilineTextAlignment(.center)
+                    Text("\(state.isSynced ? "已同步" : "未同步") · \(songs.count) 首")
+                        .font(.caption).foregroundStyle(G.inkSoft)
+                    Button {
+                        player.play(songs: songs, startAt: 0); showPlayer = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            PlayPauseIcon(isPlaying: false, size: 16)
+                            Text("播放全部")
                         }
-                        .tint(G.ink)
-                        .systemGlassButton(prominent: true).disabled(songs.isEmpty)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(G.bg)
+                        .padding(.horizontal, 18)
                     }
-                    Spacer()
+                    .tint(G.ink)
+                    .systemGlassButton(prominent: true).disabled(songs.isEmpty)
                 }
+                .frame(maxWidth: .infinity)
                 .padding(.top, 14).padding(.bottom, 6)
                 if !songs.isEmpty {
                     SystemSearchBar(text: $query,
@@ -3000,7 +3000,7 @@ struct LocalPlaylistDetailView: View {
                             } else { Text(mode) }
                         }
                     }
-                } label: { Label("分类", systemImage: "arrow.up.arrow.down") }
+                } label: { Label("排列", systemImage: "arrow.up.arrow.down") }
                 Button { selecting = true; picked = [] } label: {
                     Label("批量删除", systemImage: "trash")
                 }

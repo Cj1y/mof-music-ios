@@ -2436,6 +2436,15 @@ struct SongListView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
     @State private var query = ""
+    @State private var sortMode = "添加顺序"
+    private var sortedSongs: [Song] {
+        switch sortMode {
+        case "歌名": return songs.sorted { $0.title < $1.title }
+        case "歌手": return songs.sorted { $0.artist < $1.artist }
+        case "时长": return songs.sorted { $0.durationMs < $1.durationMs }
+        default: return songs
+        }
+    }
     let title: String
     let cover: String
     var localCoverId: String? = nil
@@ -2450,30 +2459,30 @@ struct SongListView: View {
         ScrollViewReader { proxy in
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 16) {
+                VStack(spacing: 10) {
                     if let localCoverId {
-                        LocalCoverImage(playlistId: localCoverId, fallbackURL: cover, size: 92)
+                        LocalCoverImage(playlistId: localCoverId, fallbackURL: cover, size: 180)
                     } else {
-                        CoverImage(url: cover, size: 92)
+                        CoverImage(url: cover, size: 180)
                     }
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(title).font(.title3.bold()).foregroundStyle(G.ink).lineLimit(2)
-                        Text("\(songs.count) 首").font(.caption).foregroundStyle(G.inkSoft)
-                        Button {
-                            player.play(songs: songs, startAt: 0); showPlayer = true
-                        } label: {
-                            HStack(spacing: 5) {
-                                PlayPauseIcon(isPlaying: false, size: 16)
-                                Text("播放全部")
-                            }
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(G.bg)
+                    Text(title).font(.title3.bold()).foregroundStyle(G.ink)
+                        .lineLimit(2).multilineTextAlignment(.center)
+                    Text("\(songs.count) 首").font(.caption).foregroundStyle(G.inkSoft)
+                    Button {
+                        player.play(songs: sortedSongs, startAt: 0); showPlayer = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            PlayPauseIcon(isPlaying: false, size: 16)
+                            Text("播放全部")
                         }
-                        .tint(G.ink)
-                        .systemGlassButton(prominent: true).disabled(songs.isEmpty)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(G.bg)
+                            .padding(.horizontal, 18)
                     }
-                    Spacer()
+                    .tint(G.ink)
+                    .systemGlassButton(prominent: true).disabled(songs.isEmpty)
                 }
+                .frame(maxWidth: .infinity)
                 .padding(.top, 14).padding(.bottom, 6)
                 if !songs.isEmpty {
                     SystemSearchBar(text: $query,
@@ -2486,7 +2495,7 @@ struct SongListView: View {
                         .padding(.bottom, 8)
                 }
                 if !songs.isEmpty {
-                    let found = playlistFiltered(songs, query: query)
+                    let found = playlistFiltered(sortedSongs, query: query)
                     if found.isEmpty {
                         Text("歌单里没找到")
                             .font(.subheadline).foregroundStyle(G.inkSoft)
@@ -2498,7 +2507,7 @@ struct SongListView: View {
                             showPlayer: $showPlayer,
                             onTapIndex: { i in
                                 // 队列还是整张歌单，从点中那首播
-                                player.play(songs: songs,
+                                player.play(songs: sortedSongs,
                                             startAt: found[i].0)
                                 showPlayer = true
                             })
@@ -2539,10 +2548,10 @@ struct SongListView: View {
         }
         .overlay(alignment: .bottomTrailing) {
             if let key = player.current?.key,
-               playlistFiltered(songs, query: query)
+               playlistFiltered(sortedSongs, query: query)
                    .contains(where: { $0.1.key == key }) {
                 LocateCurrentButton {
-                    let found = playlistFiltered(songs, query: query)
+                    let found = playlistFiltered(sortedSongs, query: query)
                     if let i = found.firstIndex(
                         where: { $0.1.key == key }) {
                         withAnimation(.easeInOut(duration: 0.35)) {
@@ -2558,13 +2567,22 @@ struct SongListView: View {
         .background(G.bg)
         .iosGlassBack {
             Menu {
-                Button { player.play(songs: songs, startAt: 0); showPlayer = true } label: {
+                Button { player.play(songs: sortedSongs, startAt: 0); showPlayer = true } label: {
                     Label("播放全部", systemImage: "play.fill")
                 }
                 Button {
                     if player.mode != .shuffle { player.setMode(.shuffle) }
-                    player.play(songs: songs, startAt: 0); showPlayer = true
+                    player.play(songs: sortedSongs, startAt: 0); showPlayer = true
                 } label: { Label("随机播放", systemImage: "shuffle") }
+                Menu {
+                    ForEach(["添加顺序", "歌名", "歌手", "时长"], id: \.self) { mode in
+                        Button { sortMode = mode } label: {
+                            if sortMode == mode {
+                                Label(mode, systemImage: "checkmark")
+                            } else { Text(mode) }
+                        }
+                    }
+                } label: { Label("排列", systemImage: "arrow.up.arrow.down") }
             } label: {
                 Image(systemName: "ellipsis")
                     .foregroundStyle(G.ink)
