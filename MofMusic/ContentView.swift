@@ -500,12 +500,13 @@ struct SearchVoiceLongPressInstaller: UIViewRepresentable {
         }
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldReceive touch: UITouch) -> Bool {
-            guard let bar = gestureRecognizer.view as? UITabBar else {
-                return true
-            }
-            let p = touch.location(in: bar)
-            // 只认底栏最右边搜索圆钮那块，左边主页/歌单/我的不触发
-            return p.x >= bar.bounds.width - 88
+            // 挂在窗口上：瀑布滑动时底栏折叠、搜索钮换视图，
+            // 挂底栏的长按就跟着没了/被滚动手势取消。
+            // 只认屏幕右下搜索钮那块，其余不触发。
+            guard let win = gestureRecognizer.view else { return false }
+            let p = touch.location(in: win)
+            return p.x >= win.bounds.width - 96
+                && p.y >= win.bounds.height - 120
         }
         func gestureRecognizer(
             _ gestureRecognizer: UIGestureRecognizer,
@@ -539,28 +540,20 @@ struct SearchVoiceLongPressInstaller: UIViewRepresentable {
         if Date().timeIntervalSince(context.coordinator.lastAttach) < 2 {
             return
         }
-        var targets: [UIView] = []
-        collectTargets(in: window, window: window, depth: 0, into: &targets)
-        if !targets.isEmpty {
-            context.coordinator.lastAttach = Date()
-        }
-        for target in targets {
-            if target.gestureRecognizers?.contains(where: {
-                $0.name == "mofSearchVoiceLongPress"
-            }) == true { continue }
-            let press = UILongPressGestureRecognizer(
-                target: context.coordinator,
-                action: #selector(Coordinator.handleLongPress(_:)))
-            press.name = "mofSearchVoiceLongPress"
-            // 像 3D Touch：不用按太久，0.2 秒认出来震一下；
-            // 上滑取消要能滑远，移动不设限
-            press.minimumPressDuration = 0.2
-            press.allowableMovement = 1000
-            // 长按认出来就取消点按，松手不跳搜索页；短按照常进搜索
-            press.cancelsTouchesInView = true
-            press.delegate = context.coordinator
-            target.addGestureRecognizer(press)
-        }
+        // 只挂窗口一个：底栏折叠展开、瀑布滚动换视图都不丢
+        context.coordinator.lastAttach = Date()
+        if window.gestureRecognizers?.contains(where: {
+            $0.name == "mofSearchVoiceLongPress"
+        }) == true { return }
+        let press = UILongPressGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleLongPress(_:)))
+        press.name = "mofSearchVoiceLongPress"
+        press.minimumPressDuration = 0.2
+        press.allowableMovement = 1000
+        press.cancelsTouchesInView = true
+        press.delegate = context.coordinator
+        window.addGestureRecognizer(press)
     }
     /// 找系统底栏本身，再找底栏里标着「搜索」的那个钮
     /// （折叠/展开时它可能不在底栏视图里，单独挂更稳）。
