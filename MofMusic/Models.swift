@@ -1918,7 +1918,7 @@ return ""
 
     /// 拿能播的地址：照网页竞速。酷我一路（严格同歌）、其他源一路
     /// （原源/同编号镜像/网易云QQ严格同歌）同时跑；酷我先到直接用，
-    /// 其他源先到只扣 700ms 等酷我（酷我体验最快），扣满就用先到的。
+    /// 其他源先到只扣 300ms 等酷狗，扣满就用先到的，冷启动第一首少等。
     /// 每路都有短超时（搜索 4 秒、拿地址 3.5~4 秒），整首 8 秒封顶，
     /// 不再一路挂 20 秒把切歌卡死。同一首同时只拿一次，
     /// 提前拿还没完时点歌就等那一次；force 是看门狗换路，
@@ -1943,7 +1943,7 @@ return ""
         urlGen += 1
         let gen = urlGen
         let task = Task<URL?, Never> {
-            let url = await racePlayURL(song: song)
+            let url = await racePlayURL(song: knownSong)
             if let url { storePlayURL(url, key: song.key) }
             urlLock.lock()
             if urlInflightGen[song.key] == gen {
@@ -1976,7 +1976,9 @@ return ""
     }
 
     private static func racePlayURL(song: Song) async -> URL? {
-        let knownSong = await withKnownDuration(song)
+        // 时长在 resolveURL 已补过，这里不再补第二遍：
+        // QQ 没时长的歌冷启动第一首会白等两次 qq-detail
+        let knownSong = song
         // kind: 0 酷我路 / 1 其他路 / 2 扣满 / 3 封顶
         return await withTaskGroup(of: (Int, URL?).self, returning: URL?.self) { group in
             group.addTask { (0, await preferredLane(song: knownSong)) }
@@ -2001,7 +2003,7 @@ return ""
                         if !holdStarted {
                             holdStarted = true
                             group.addTask {
-                                try? await Task.sleep(nanoseconds: 700_000_000)
+                                try? await Task.sleep(nanoseconds: 300_000_000)
                                 return (2, nil)
                             }
                         }
@@ -6864,7 +6866,11 @@ final class Player: ObservableObject {
         get { clock.duration }
         set { if abs(clock.duration - newValue) > 0.01 { clock.duration = newValue } }
     }
-    @Published var mode: PlayMode = .sequence
+    /// 播放模式记本机：冷启动不重置。直接赋值（菜单里
+    /// player.mode = .shuffle）和 setMode/cycleMode 都走这里存。
+    @Published var mode: PlayMode =
+        PlayMode(rawValue: UserDefaults.standard
+            .string(forKey: "playMode") ?? "") ?? .sequence
     /// 播放列表摆的顺序变了就 +1（切模式/重新打乱/换队列），
     /// 播放列表靠它只重摆当前歌附近，不整单一次全画。
     @Published var queueOrderVersion = 0
@@ -6921,6 +6927,12 @@ final class Player: ObservableObject {
     init() {
         setupRemoteCommands()
         setupHeadphoneRoute()
+        // 冷启动先把播放器建好：第一首点下去只换播放项，
+        // 不在点歌那一下才建 AVPlayer/挂观察者/热解码器。
+        // 不 setActive，不抢别的 App 的声音。
+        avPlayer = AVPlayer()
+        avPlayer?.automaticallyWaitsToMinimizeStalling = false
+        addObservers()
     }
 
     /// 摘下耳机自动暂停，戴上恢复播放。
@@ -7063,6 +7075,7 @@ final class Player: ObservableObject {
     func setMode(_ newMode: PlayMode) {
         let changed = mode != newMode
         mode = newMode
+        UserDefaults.standard.set(mode.rawValue, forKey: "playMode")
         if newMode == .shuffle { rebuildShuffle() }
         else if changed { queueOrderVersion += 1 }
     }
@@ -7121,37 +7134,16 @@ final class Player: ObservableObject {
         // 本地歌词同步摆上，不先空着等网络
         lyrics = API.cachedLyrics(song: song) ?? []
         lockLyricLine = ""
-        // 蒙太奇专辑色后台先备好，转过去打开第一帧就是专辑色，
-        // 不先闪默认红（只用本地封面，不另外下图）
-        MontageColorCache.prewarm(cover: song.cover)
-        // 动态封面后台抓，能拿就拿，不挡起播；切歌先清掉旧的
+        // 音频优先：动态封面/封面匹配/蒙太奇色/最近播放存盘
+        // 全等挂上音频再跑（startCompanions）。以前点歌同一拍
+        // 就起两路封面搜索（五源各搜一遍），冷启动第一首和
+        // 拿播放地址抢连接，第一声就慢。
         if dynamicCoverKey != song.key {
             dynamicCoverKey = song.key
             dynamicCoverURL = ""
             clearLockArtwork()
-            Task {
-                let url = await API.dynamicCover(song: song)
-                if self.current?.key == song.key {
-                    self.applyDynamicCover(song: song, url: url)
-                }
-            }
-            // 静态封面也按所选播放音源匹配，认到就换当前歌封面
-            // （迷你/播放页/背景/锁屏都跟着用这张）
-            Task {
-                let cover = await API.matchedCover(song: song)
-                guard !cover.isEmpty, self.current?.key == song.key,
-                      self.queue.indices.contains(self.index),
-                      self.queue[self.index].cover != cover else { return }
-                self.queue[self.index].cover = cover
-                if let cur = self.current {
-                    self.updateNowPlaying(song: cur)
-                }
-            }
         }
-        // 切歌同步图标长按菜单标题
-        QuickAction.refresh(isPlaying: true, hasCurrent: true)
         if !retrying {
-            onSongPlayed?(song)
             // donatePlayIntent(song: song)
             loadingTask?.cancel()
             loadingTask = Task { [weak self] in
@@ -7168,6 +7160,7 @@ final class Player: ObservableObject {
         // 不绕异步、不拿网络地址，断网也秒播
         if let local = localAudioURL(song: song) {
             mount(url: local, song: song, token: token)
+            startCompanions(song: song, token: token, retrying: retrying)
             loadLyrics(song: song, token: token)
             warmAhead()
             // 音频在本地但歌词/封面还没存的，顺手补齐，下次断网全有
@@ -7190,12 +7183,44 @@ final class Player: ObservableObject {
                 return
             }
             mount(url: finalURL, song: song, token: token)
+            startCompanions(song: song, token: token, retrying: retrying)
             loadLyrics(song: song, token: token)
             warmAhead()
             if !finalURL.isFileURL {
                 scheduleCacheDownload(song: song, url: finalURL, token: token)
             } else {
                 cacheCompanions(song: song)
+            }
+        }
+    }
+
+    /// 音频挂上后再跑的陪衬活：封面搜索、蒙太奇色、
+    /// 最近播放存盘、长按菜单。延迟一小拍让开头音频先缓冲，
+    /// 切歌了就作废，不给旧歌补封面。
+    private func startCompanions(song: Song, token: Int,
+                                 retrying: Bool) {
+        QuickAction.refresh(isPlaying: true, hasCurrent: true)
+        if !retrying { onSongPlayed?(song) }
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            guard let self, token == self.playToken,
+                  self.current?.key == song.key else { return }
+            MontageColorCache.prewarm(cover: song.cover)
+            Task {
+                let url = await API.dynamicCover(song: song)
+                if self.current?.key == song.key {
+                    self.applyDynamicCover(song: song, url: url)
+                }
+            }
+            Task {
+                let cover = await API.matchedCover(song: song)
+                guard !cover.isEmpty, self.current?.key == song.key,
+                      self.queue.indices.contains(self.index),
+                      self.queue[self.index].cover != cover else { return }
+                self.queue[self.index].cover = cover
+                if let cur = self.current {
+                    self.updateNowPlaying(song: cur)
+                }
             }
         }
     }
@@ -8220,6 +8245,7 @@ final class AppState: ObservableObject {
     @Published var toast: String = ""
     // 图标长按「搜索」等快捷菜单要切的页，ContentView 收到就切
     @Published var pendingTab: Int? = nil
+    /// 语音「搜索xxx」：切到搜索页后 SearchView 消费并出结果
     @Published var pendingSearchQuery: String? = nil
     @Published var pendingSearchSource: String? = nil
     // 图标长按菜单待执行项：冷启动先记下，ContentView 上屏就真执行；
