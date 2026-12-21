@@ -1428,7 +1428,62 @@ struct SongRow: View {
     }
 }
 
-/// 歌曲列表卡：白卡圆角 20、细边、行间细分隔线（照网页 song-list-card）
+/// 列表专用轻行：只吃摆好的值、Equatable，不观察全局状态，
+/// 封面只解 156px 小图。以前通用 SongRow 每行观察
+/// AppState+Player，封面按 600px 解，滑动一屏十几行一起
+/// 重画+解大图，120 帧每帧 8 毫秒根本不够。
+private struct ListSongRow: View, Equatable {
+    let song: Song
+    let number: Int?
+    let now: Bool
+    let coverOn: Bool
+    let downloaded: Bool
+    let sourceSignature: String
+    let isLast: Bool
+    var body: some View {
+        HStack(spacing: 12) {
+            if let number {
+                Text("\(number)")
+                    .font(.system(size: 15, weight: .bold))
+                    .frame(width: 22)
+                    .foregroundStyle(number <= 3 ? G.ink : G.inkFaint)
+            } else if coverOn {
+                QueueSongCoverImage(song: song,
+                                    sourceSignature: sourceSignature)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(song.title)
+                    .font(.system(size: 15,
+                                  weight: now ? .semibold : .medium))
+                    .foregroundStyle(now ? G.blue : G.ink)
+                    .lineLimit(1)
+                Text(song.artist).font(.system(size: 13))
+                    .foregroundStyle(G.inkSoft).lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if downloaded {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.caption).foregroundStyle(G.inkFaint)
+            }
+            Text(song.durationText).font(.system(size: 13))
+                .foregroundStyle(G.inkFaint)
+        }
+        .padding(.horizontal, 12)
+        .frame(height: number == nil ? 68 : 54)
+        .overlay(alignment: .bottom) {
+            if !isLast {
+                Rectangle().fill(G.line).frame(height: 1)
+                    .padding(.leading, number == nil ? 76 : 46)
+            }
+        }
+        .contentShape(Rectangle())
+    }
+}
+
+/// 歌曲列表卡：真懒加载。整单只给 LazyVStack 一个下标范围，
+/// 系统只建屏幕上那十几行，滑到哪建到哪；不再先摆 48 首
+/// 再后台每 400 毫秒补 160 首反复重排整列，也不用等高
+/// 空位和几万 pt 高的 clipShape/描边层拖合成。
 struct SongCardList: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
@@ -1437,63 +1492,52 @@ struct SongCardList: View {
     @Binding var showPlayer: Bool
     var onTapIndex: ((Int) -> Void)? = nil
     var onLastAppear: (() -> Void)? = nil
-    /// 先只摆前几十首马上能看能滑，没摆的用等高空位顶着
-    /// 总高度不变；滑近边缘提前补，后台再慢慢补完。
-    /// 以前整单 ForEach 一次建近千行身份，打开就卡半天。
-    @State private var rendered = 48
     @State private var downloadedKeys: Set<String> = []
     var body: some View {
-        let shown = min(rendered, songs.count)
+        let currentKey = player.current?.key ?? ""
+        let signature = state.selectedSources.joined(separator: ",")
         LazyVStack(spacing: 0) {
-            ForEach(Array(songs.prefix(shown).enumerated()), id: \.offset) { i, song in
-                SongRow(song: song, number: numbered ? i + 1 : nil,
-                        downloaded: downloadedKeys.contains(song.key))
+            ForEach(0..<songs.count, id: \.self) { i in
+                let song = songs[i]
+                ListSongRow(song: song,
+                            number: numbered ? i + 1 : nil,
+                            now: song.key == currentKey,
+                            coverOn: state.songCoverOn,
+                            downloaded: downloadedKeys.contains(song.key),
+                            sourceSignature: signature,
+                            isLast: i == songs.count - 1)
+                    .equatable()
                     .id(i)
                     .onTapGesture {
                         if let onTapIndex { onTapIndex(i) }
-                        else { player.play(songs: songs, startAt: i); showPlayer = true }
+                        else {
+                            player.play(songs: songs, startAt: i)
+                            showPlayer = true
+                        }
                     }
                     .onAppear {
-                        // 滑近已摆边缘提前补一大段，滑到之前行已摆好
-                        if i >= shown - 16, shown < songs.count {
-                            rendered = min(songs.count, shown + 96)
+                        if i >= max(0, songs.count - 10) {
+                            onLastAppear?()
                         }
-                        // 滑到近底就自动加载下一批，不等滑到最后一首
-                        if i >= max(0, songs.count - 10) { onLastAppear?() }
-                    }
-                    // 预备地址等行停稳再备：打开列表头几百毫秒
-                    // 不起一堆网络任务和封面抢，快速划过的行不备
-                    .task(id: song.key) {
-                        try? await Task.sleep(nanoseconds: 900_000_000)
-                        if !Task.isCancelled { API.warmVisible(song) }
                     }
                     .contextMenu {
-                        Button(state.isFavorite(song) ? "取消收藏" : "收藏到歌单") {
+                        Button(state.isFavorite(song)
+                               ? "取消收藏" : "收藏到歌单") {
                             state.toggleFavorite(song)
                         }
-                        ForEach(Array(state.localPlaylists.enumerated()), id: \.offset) { _, pl in
-                            Button("添加到 \(pl.name)") { state.addToLocalPlaylist(pl.id, song: song) }
+                        ForEach(Array(state.localPlaylists.enumerated()),
+                                id: \.offset) { _, pl in
+                            Button("添加到 \(pl.name)") {
+                                state.addToLocalPlaylist(pl.id, song: song)
+                            }
                         }
                     }
-                if i < songs.count - 1 {
-                    Divider().overlay(G.line).padding(.leading, 76)
-                }
-            }
-            if shown < songs.count {
-                Color.clear.frame(
-                    height: CGFloat(songs.count - shown)
-                        * (numbered ? 55 : 69) - 1)
             }
         }
         .padding(.vertical, 6).padding(.horizontal, 4)
-        .background(G.card)
-        .overlay {
+        .background(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(G.line, lineWidth: 1)
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        // 下载标记一次算好：先拿缓存账本和本单取交集，
-        // 只验交集那几首真文件，不整单逐首查磁盘
+                .fill(G.card))
         .task(id: "\(songs.count)|\(songs.first?.key ?? "")|\(songs.last?.key ?? "")") {
             let keys = Set(songs.map(\.key))
             let found = await Task.detached(priority: .utility) {
@@ -1502,16 +1546,6 @@ struct SongCardList: View {
             }.value
             if !Task.isCancelled, found != downloadedKeys {
                 downloadedKeys = found
-            }
-        }
-        // 后台慢慢补完没摆的行：先等打开动画和封面，
-        // 一次补大段、间隔拉长，重排次数少不抢帧
-        .task(id: songs.count) {
-            try? await Task.sleep(nanoseconds: 900_000_000)
-            while rendered < songs.count {
-                if Task.isCancelled { return }
-                rendered = min(songs.count, rendered + 160)
-                try? await Task.sleep(nanoseconds: 400_000_000)
             }
         }
     }
@@ -1710,14 +1744,12 @@ struct QueueWindowList: View {
     var onOrderReset: () -> Void = {}
 
     /// 先摆当前歌上下各多少首
-    private static let nearRadius = 18
+    private static let nearRadius = 24
     /// 滑到离边缘剩多少首就提前补
     private static let scrollLead = 16
     /// 滚动时一次往那个方向补多少首：补大段、次数少，
     /// 每次补行都要重排一次列表，次数越少掉帧越少
-    private static let scrollChunk = 96
-    /// 静默补：没滚动时每隔多久往两边各补多少首
-    private static let silentChunk = 128
+    private static let scrollChunk = 192
 
     @State private var low: Int
     @State private var high: Int
@@ -1772,18 +1804,7 @@ struct QueueWindowList: View {
                         .id(i)
                         .onTapGesture { onTapIndex(i) }
                         .onAppear {
-                            scrollClock.lastRowAppearAt = Date()
                             expandForScroll(visible: i)
-                        }
-                        // 预备地址等行停稳再备：快速划过的行
-                        // 任务被取消，不起一堆网络任务抢帧；
-                        // 慢慢滑、停下来看的行照样提前备好
-                        .task(id: song.key) {
-                            try? await Task.sleep(
-                                nanoseconds: 1_200_000_000)
-                            if !Task.isCancelled {
-                                API.warmVisible(song)
-                            }
                         }
                         .contextMenu {
                             Button(state.isFavorite(song)
@@ -1817,10 +1838,6 @@ struct QueueWindowList: View {
         .background(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .fill(G.card))
-        .overlay {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(G.line, lineWidth: 1)
-        }
         .onAppear {
             // 打开列表期间挂 120 帧驱动：系统不把刷新率
             // 降回 60，滑动按 120 帧走；关掉就撤，不常驻
@@ -1848,24 +1865,6 @@ struct QueueWindowList: View {
             }.value
             if !Task.isCancelled, found != downloadedKeys {
                 downloadedKeys = found
-            }
-        }
-        // 静默依次补完整个列表：只在没滚动时补（行进屏
-        // 停了 0.6 秒以上），滚动中不重排列表抢帧；
-        // 一次补大段、间隔拉长，补完次数少
-        .task(id: version) {
-            // 先等打开动画落稳、封面先出，再静默补整单，
-            // 不在打开头几百毫秒反复重排列表
-            try? await Task.sleep(nanoseconds: 900_000_000)
-            while low > 0 || high < count {
-                try? await Task.sleep(
-                    nanoseconds: 400_000_000)
-                if Task.isCancelled { return }
-                if Date().timeIntervalSince(scrollClock.lastRowAppearAt) < 0.8 {
-                    continue
-                }
-                low = max(0, low - Self.silentChunk)
-                high = min(count, high + Self.silentChunk)
             }
         }
     }
