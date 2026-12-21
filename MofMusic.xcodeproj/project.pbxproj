@@ -90,6 +90,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = A00000000000000000000018 /* Build configuration list for PBXNativeTarget "MofMusic" */;
 			buildPhases = (
+				D00000000000000000000001 /* Clean Logo Icon */,
 				A00000000000000000000010 /* Sources */,
 				A00000000000000000000012 /* Frameworks */,
 				A00000000000000000000011 /* Resources */,
@@ -148,6 +149,23 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		D00000000000000000000001 /* Clean Logo Icon */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Clean Logo Icon";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "base64 -D -i \"$SRCROOT/MofMusic/Assets.xcassets/AppIcon.appiconset/icon-logo-1024.png\" -o \"$SRCROOT/MofMusic/Assets.xcassets/AppIcon.appiconset/icon-1024.png\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		A00000000000000000000010 /* Sources */ = {
