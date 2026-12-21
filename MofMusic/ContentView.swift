@@ -6464,52 +6464,87 @@ struct ProgressBarView: View {
     let bottomPad: CGFloat
     let onSeek: (Double) -> Void
     @State private var scrubbing: Double? = nil
+    // 拉拽：手指捏住的那一点被拎起来，两头钉死不动，
+    // 整条像橡皮筋一样弯向手指；不是整条平移。
+    @State private var grabX: CGFloat = 0
     @State private var pull: CGFloat = 0
-    @State private var stretch: CGFloat = 0
+    @State private var grabbing = false
+    @State private var hapticStep = 0
+
     var body: some View {
         GeometryReader { g in
             let upper = max(clock.duration.isFinite ? clock.duration : 0, 1)
             let value = min(max(scrubbing ?? clock.time, 0), upper)
             let frac = CGFloat(value / upper)
-            let thick = line + stretch * 5
-            ZStack(alignment: .leading) {
-                Capsule().fill(.white.opacity(0.30))
-                    .frame(height: thick)
-                Capsule().fill(.white.opacity(0.92))
-                    .frame(width: max(g.size.width * frac, thick),
-                           height: thick)
+            let baseY = g.size.height - bottomPad - line / 2
+            let thick = line + (grabbing ? 2.5 : 0) + min(abs(pull) * 0.07, 2.5)
+            Canvas { ctx, size in
+                // 两段二次曲线拼一条弦：左端→捏住点→右端，
+                // 控制点只带一点弯，捏住点正好贴手指。
+                func stringPath() -> Path {
+                    var path = Path()
+                    let gx = min(max(grabX, 0), size.width)
+                    let gy = baseY + pull
+                    path.move(to: CGPoint(x: 0, y: baseY))
+                    path.addQuadCurve(
+                        to: CGPoint(x: gx, y: gy),
+                        control: CGPoint(x: gx * 0.55,
+                                         y: baseY + pull * 0.38))
+                    path.addQuadCurve(
+                        to: CGPoint(x: size.width, y: baseY),
+                        control: CGPoint(x: gx + (size.width - gx) * 0.45,
+                                         y: baseY + pull * 0.38))
+                    return path
+                }
+                let style = StrokeStyle(lineWidth: thick, lineCap: .round,
+                                        lineJoin: .round)
+                ctx.stroke(stringPath(), with: .color(.white.opacity(0.30)),
+                           style: style)
+                // 已播部分沿同一条弯弦走，裁到当前进度处
+                ctx.clip(to: Path(CGRect(x: 0, y: 0,
+                                         width: max(size.width * frac, thick),
+                                         height: size.height)))
+                ctx.stroke(stringPath(), with: .color(.white.opacity(0.92)),
+                           style: style)
             }
-            .offset(y: pull)
-            .frame(maxHeight: .infinity, alignment: .bottom)
-            .padding(.bottom, bottomPad)
             .allowsHitTesting(false)
-            // 感应范围缩小并贴下：只有底部 22 高能拖，
-            // 上面空白不抢点按（歌词页点空白切封面页）
             .overlay(alignment: .bottom) {
                 Color.clear
-                    .frame(height: 22)
+                    .frame(height: 30)
                     .contentShape(Rectangle())
                     .gesture(
                         DragGesture(minimumDistance: 0)
                             .onChanged { v in
+                                if !grabbing {
+                                    grabbing = true
+                                    hapticStep = 0
+                                    UIImpactFeedbackGenerator(style: .light)
+                                        .impactOccurred()
+                                }
                                 let f = min(max(v.location.x / max(g.size.width, 1), 0), 1)
                                 scrubbing = Double(f) * upper
-                                // 弹性：手指上下拉，条跟着弯、变粗，
-                                // 拉得越远越费劲（橡皮筋），松手弹回
+                                grabX = v.location.x
+                                // 直接跟手不套动画，手指到哪弦到哪；
+                                // 拉得越远越费劲：阻力随距离涨，
+                                // 上限约 34pt，永远拉不断
                                 let dy = v.translation.height
-                                let resisted = dy / (1 + abs(dy) / 60)
-                                withAnimation(.spring(response: 0.28,
-                                                      dampingFraction: 0.72)) {
-                                    pull = max(-14, min(6, resisted * 0.45))
-                                    stretch = min(1, abs(resisted) / 36 + 0.35)
+                                pull = (dy < 0 ? -1 : 1) * 34
+                                    * (1 - exp(-abs(dy) / 55))
+                                // 拉过一档震一下，手上有劲儿的感觉
+                                let step = Int(abs(pull) / 9)
+                                if step != hapticStep {
+                                    hapticStep = step
+                                    UIImpactFeedbackGenerator(style: .soft)
+                                        .impactOccurred(intensity: 0.55)
                                 }
                             }
                             .onEnded { _ in
                                 if let s = scrubbing { onSeek(s); scrubbing = nil }
-                                withAnimation(.spring(response: 0.42,
-                                                      dampingFraction: 0.55)) {
+                                grabbing = false
+                                // 松手弦弹回去，带过冲来回颤两下再停
+                                withAnimation(.spring(response: 0.52,
+                                                      dampingFraction: 0.42)) {
                                     pull = 0
-                                    stretch = 0
                                 }
                             }
                     )
