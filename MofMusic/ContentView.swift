@@ -5,6 +5,7 @@ import AVFoundation
 import Speech
 import NaturalLanguage
 import WebKit
+import Network
 import CoreImage.CIFilterBuiltins
 
 // MARK: - 网页液态玻璃配色（照真站 theme-glass 变量）
@@ -1538,6 +1539,12 @@ struct SongCardList: View {
         .background(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .fill(G.card))
+        // 主页/搜索/艺人列表也提前备前 12 首（歌单页本来就有）：
+        // 冷启动打开主页第一首点下去，地址和开头已在备，
+        // 不等点下去才现拿。备过的去重，不重复发。
+        .task(id: "warm|\(songs.count)|\(songs.first?.key ?? "")") {
+            await API.prefetchPlayURLs(Array(songs.prefix(12)))
+        }
         .task(id: "\(songs.count)|\(songs.first?.key ?? "")|\(songs.last?.key ?? "")") {
             let keys = Set(songs.map(\.key))
             let found = await Task.detached(priority: .utility) {
@@ -6998,7 +7005,32 @@ final class VoiceInput: ObservableObject {
     /// 松手后的反馈字（如「开始播放」）：非空时岛停留不关，
     /// 歌加载出声了才清掉关岛
     @Published var feedback = ""
+    /// Logo 岛内三段：listening 倾听 / thinking 思考 /
+    /// executing 执行动作，空就是岛关着
+    @Published var phase = ""
     private var feedbackTask: Task<Void, Never>?
+    /// 网络通不通（系统路径监听）：加载不出来时分清
+    /// 是网络错误还是加载失败，Logo 动作不一样
+    private(set) var networkOK = true
+    private let pathMonitor = NWPathMonitor()
+
+    init() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            Task { @MainActor in
+                self?.networkOK = path.status == .satisfied
+            }
+        }
+        pathMonitor.start(queue: DispatchQueue(label: "mof.voice.path"))
+        refreshVocabulary()
+    }
+
+    /// 听不懂/没找到：岛里 Logo 做困惑动作，字换成原因
+    func markConfused(_ message: String = "没听懂") {
+        guard phase == "thinking" || phase == "executing" else { return }
+        phase = "confused"
+        feedback = message
+        text = message
+    }
 
     private let engine = AVAudioEngine()
     private var recognizer: SFSpeechRecognizer?
@@ -7011,9 +7043,6 @@ final class VoiceInput: ObservableObject {
     private(set) var cachedSyncedSongs: [Song] = []
     private var refreshingVocabulary = false
 
-    init() {
-        refreshVocabulary()
-    }
 
     /// 歌单歌手歌名做词表：同步歌单先读本机缓存，
     /// 没缓存后台拿一次存下来，不堵长按唤醒
@@ -7050,6 +7079,7 @@ final class VoiceInput: ObservableObject {
         feedbackTask?.cancel()
         feedbackTask = nil
         active = true
+        phase = "listening"
         feedback = ""
         stopping = false
         cancelArmed = false
@@ -7157,6 +7187,7 @@ final class VoiceInput: ObservableObject {
         feedbackTask?.cancel()
         feedbackTask = nil
         feedback = ""
+        phase = ""
         active = false
         cancelArmed = false
         text = ""
@@ -7173,11 +7204,22 @@ final class VoiceInput: ObservableObject {
         cancelArmed = false
         if heard.isEmpty || heard.hasPrefix("没有") || heard.hasSuffix("不可用")
             || heard.hasSuffix("打不开") {
-            feedback = ""
+            // 没听清不直接关岛：Logo 困惑动作停 1.2 秒再关
+            feedback = "没听懂"
+            phase = "confused"
             active = false
-            text = ""
+            text = "没听懂"
             if wasPlaying && !AppState.shared.player.isPlaying {
                 AppState.shared.player.toggle()
+            }
+            feedbackTask?.cancel()
+            feedbackTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                guard let self = self, !Task.isCancelled,
+                      self.phase == "confused" else { return }
+                self.feedback = ""
+                self.phase = ""
+                self.text = ""
             }
             return
         }
@@ -7188,15 +7230,21 @@ final class VoiceInput: ObservableObject {
         let startKey = player.current?.key
         let startTime = player.currentTime
         feedback = Self.feedbackText(heard)
+        phase = "thinking"
         text = feedback
         levels = Array(repeating: 0.08, count: 28)
         active = false
         VoiceCommand.run(heard, wasPlaying: wasPlaying)
         feedbackTask?.cancel()
         feedbackTask = Task { @MainActor [weak self] in
-            // 先停留 0.9 秒看清反馈，再等加载
-            try? await Task.sleep(nanoseconds: 900_000_000)
+            // 思考一小拍就进入执行动作（Logo 点头），
+            // 再停留看清反馈、等加载出声
+            try? await Task.sleep(nanoseconds: 750_000_000)
+            guard let self = self, !Task.isCancelled else { return }
+            if self.phase == "thinking" { self.phase = "executing" }
+            try? await Task.sleep(nanoseconds: 450_000_000)
             var sawReset = startTime <= 0.3
+            var didLoad = self.feedback == "已暂停"
             // 最多等 6 秒：搜不到/加载太久也不把岛挂死
             for _ in 0..<51 {
                 guard let self = self, !Task.isCancelled else { return }
@@ -7209,11 +7257,22 @@ final class VoiceInput: ObservableObject {
                 let loaded = player.isPlaying
                     && player.currentTime > 0.3
                     && (player.current?.key != startKey || sawReset)
-                if loaded { break }
+                if loaded { didLoad = true; break }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
             guard let self = self, !Task.isCancelled else { return }
+            if !didLoad && self.phase != "confused" {
+                // 等满还没出声：断网是网络错误动作，
+                // 有网是加载失败动作，各停 1.3 秒再关岛
+                let offline = !self.networkOK
+                self.phase = offline ? "network" : "loadFailed"
+                self.feedback = offline ? "网络错误" : "加载失败"
+                self.text = self.feedback
+                try? await Task.sleep(nanoseconds: 1_300_000_000)
+                guard !Task.isCancelled else { return }
+            }
             self.feedback = ""
+            self.phase = ""
             self.text = ""
         }
     }
@@ -7780,6 +7839,7 @@ enum VoiceCommand {
                 }
             }
             state.showToast("没找到" + artist + "的歌")
+            VoiceInput.shared.markConfused("没找到")
             if wasPlaying && state.player.current != nil
                 && !state.player.isPlaying {
                 state.player.toggle()
@@ -7797,6 +7857,7 @@ enum VoiceCommand {
             }
             if songs.isEmpty {
                 state.showToast("先同步我喜欢的音乐")
+                VoiceInput.shared.markConfused("没找到")
                 return
             }
             state.player.play(songs: songs, startAt: 0)
@@ -7934,6 +7995,7 @@ enum VoiceCommand {
             }
             // 认不到这个歌手的这首就不播别人的
             state.showToast("没找到" + artist + "的" + title)
+            VoiceInput.shared.markConfused("没找到")
         }
     }
 }
@@ -8211,6 +8273,11 @@ private struct VoiceIslandView: View {
                 .frame(width: maxWidth, height: 174)
                 .opacity(contentShown ? 1 : 0)
                 .offset(y: contentShown ? 0 : 6)
+            // Logo 眼睛连贯进岛：缩着时是真岛里一对小眼，
+            // 展开时跟着岛长大上移；倾听随声、思考看向一侧
+            // 带三点、执行点头。关岛缩回小眼再消失。
+            LogoEyesView(expanded: expanded, closing: closing,
+                             maxWidth: maxWidth)
         }
         .frame(width: width, height: height)
         .clipShape(RoundedRectangle(cornerRadius: corner,
@@ -8253,8 +8320,8 @@ private struct VoiceIslandView: View {
     }
 
     private var content: some View {
-        // 岛里只留语音字和底部中间一条白波纹：
-        // 不要麦克风图标，不要右上角蓝色波纹
+        // 岛里 Logo 眼睛在上（overlay），语音字在中，
+        // 底部中间一条白波纹；不要麦克风/右上波纹
         VStack(alignment: .center, spacing: 10) {
             VoiceFlowLayout(lineSpacing: 6) {
                 ForEach(Array(tokens.enumerated()), id: \.offset) {
@@ -8268,7 +8335,7 @@ private struct VoiceIslandView: View {
             // 不加 clipped：加了左边下边会被框切出直边，
             // 模糊和放大要能自然散出框外
             .frame(maxWidth: .infinity)
-            .frame(height: 74, alignment: .bottom)
+            .frame(height: 58, alignment: .bottom)
             Spacer(minLength: 0)
             ZStack {
                 // 白波纹在底部正中间，随声音动，120 帧走
@@ -8277,8 +8344,105 @@ private struct VoiceIslandView: View {
             .frame(maxWidth: .infinity)
         }
         .padding(.horizontal, 18)
-        .padding(.vertical, 16)
+        .padding(.top, 46)
+        .padding(.bottom, 14)
         .shadow(color: .black.opacity(0.32), radius: 2, x: 0, y: 0.5)
+    }
+}
+
+
+/// Logo 两只白椭圆眼：倾听时随音量胀、会眨眼；
+/// 思考时看向右上、三点依次亮；执行时压扁点头。
+/// 位置大小跟着岛展开/缩回同一根弹簧，连贯进出岛。
+private struct LogoEyesView: View {
+    let expanded: Bool
+    let closing: Bool
+    let maxWidth: CGFloat
+    @ObservedObject var voice = VoiceInput.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+            let t = ctx.date.timeIntervalSinceReferenceDate
+            let phase = voice.phase
+            let level = voice.levels.last ?? 0.08
+            // 眨眼：每 3.4 秒压扁 0.12 秒（思考/执行不眨）
+            let blinkCycle = t.truncatingRemainder(dividingBy: 3.4)
+            let blinking = phase == "listening" && blinkCycle < 0.12
+            let eyeW: CGFloat = expanded ? 17 : 7
+            let eyeH: CGFloat = expanded ? 27 : 11
+            let gap: CGFloat = expanded ? 30 : 14
+            let scaleY: CGFloat = blinking ? 0.12
+                : phase == "executing" ? 0.62
+                : phase == "network" ? 0.38
+                : phase == "loadFailed" ? 0.5 : 1
+            let swell: CGFloat = phase == "listening"
+                ? 1 + level * 0.16 : 1
+            // 思考看右上左右瞟；执行点头上下弹
+            let lookX: CGFloat = !expanded ? 0
+                : phase == "thinking" ? CGFloat(sin(t * 2.4)) * 7
+                : phase == "confused" ? CGFloat(sin(t * 9)) * 5
+                : phase == "loadFailed" ? CGFloat(sin(t * 6)) * 3 : 0
+            let nodY: CGFloat = !expanded ? 0
+                : phase == "executing"
+                    ? CGFloat(abs(sin(t * 5.2))) * -5
+                : phase == "network" || phase == "loadFailed" ? 5 : 0
+            // 困惑两眼反向歪、加载失败两眼交叉，网络错误垂眼
+            let tilt: Double = phase == "confused" && expanded ? 18 : 0
+            ZStack {
+                HStack(spacing: gap) {
+                    Ellipse().fill(.white)
+                        .frame(width: eyeW, height: eyeH)
+                        .rotationEffect(.degrees(tilt))
+                    Ellipse().fill(.white)
+                        .frame(width: eyeW, height: eyeH)
+                        .rotationEffect(.degrees(-tilt))
+                }
+                .scaleEffect(x: swell, y: scaleY * swell,
+                             anchor: .center)
+                if phase == "thinking" && expanded {
+                    HStack(spacing: 4) {
+                        ForEach(0..<3, id: \.self) { i in
+                            Circle().fill(.white)
+                                .frame(width: 5, height: 5)
+                                .opacity(0.25 + 0.75 * max(0,
+                                    sin(t * 4.2 - Double(i) * 0.9)))
+                        }
+                    }
+                    .offset(x: 52, y: -14)
+                }
+                if expanded && phase == "confused" {
+                    Text("?")
+                        .font(.system(size: 22, weight: .heavy))
+                        .foregroundStyle(.white)
+                        .offset(x: 50, y: -16)
+                        .rotationEffect(.degrees(sin(t * 6) * 10))
+                }
+                if expanded && phase == "network" {
+                    Image(systemName: "wifi.slash")
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundStyle(.white)
+                        .offset(x: 54, y: -12)
+                        .opacity(0.55 + 0.45 * abs(sin(t * 3.4)))
+                }
+                if expanded && phase == "loadFailed" {
+                    Text("!")
+                        .font(.system(size: 22, weight: .heavy))
+                        .foregroundStyle(.white)
+                        .offset(x: 50, y: -16)
+                }
+            }
+            // 展开后 Logo 在岛左侧，缩着时在真岛正中，
+            // 跟着岛展开连贯滑到左边
+            .offset(x: (expanded ? -maxWidth / 2 + 58 : 0) + lookX,
+                    y: (expanded ? -62 : 0) + nodY)
+            .opacity(closing && !expanded ? 0.9 : 1)
+            .animation(reduceMotion ? nil
+                       : .spring(response: 0.54,
+                                 dampingFraction: 0.78),
+                       value: expanded)
+        }
+        .allowsHitTesting(false)
     }
 }
 
