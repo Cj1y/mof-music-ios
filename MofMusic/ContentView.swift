@@ -1242,6 +1242,11 @@ struct PlayerCover: View {
                     .clipShape(RoundedRectangle(
                         cornerRadius: cornerRadius, style: .continuous))
                     .allowsHitTesting(false)
+            // 弦的形变走弹簧：拖时微微滞后跟手有弹性，
+            // 松手过冲颤回，不是硬跳
+            .animation(.spring(response: 0.34,
+                               dampingFraction: 0.52), value: pull)
+            .animation(.easeOut(duration: 0.16), value: grabbing)
             }
         }
         .frame(width: size, height: size)
@@ -7069,7 +7074,10 @@ final class VoiceInput: ObservableObject {
     @Published var text = ""
     /// 按住上滑进入取消区：松手不执行，滑回来恢复
     @Published var cancelArmed = false
-    @Published var levels: [CGFloat] = Array(repeating: 0.08, count: 28)
+    /// 音量不走 @Published：录音回调一秒四十多次，
+    /// 发布会把整个岛连同瀑布一起重排，长按那下就卡。
+    /// 波纹驱动和眼睛自己按帧读这个值。
+    var levels: [CGFloat] = Array(repeating: 0.08, count: 28)
     /// 松手后的反馈字（如「开始播放」）：非空时岛停留不关，
     /// 歌加载出声了才清掉关岛
     @Published var feedback = ""
@@ -7112,6 +7120,7 @@ final class VoiceInput: ObservableObject {
     /// 长按时不等它，备好了下一次就用上
     private(set) var cachedSyncedSongs: [Song] = []
     private var refreshingVocabulary = false
+    private var cachedHints: [String] = []
 
 
     /// 歌单歌手歌名做词表：同步歌单先读本机缓存，
@@ -7139,7 +7148,10 @@ final class VoiceInput: ObservableObject {
                     }
                 }
             }
-            if !songs.isEmpty { self.cachedSyncedSongs = songs }
+            if !songs.isEmpty {
+                self.cachedSyncedSongs = songs
+                self.cachedHints = []
+            }
         }
     }
 
@@ -7164,7 +7176,11 @@ final class VoiceInput: ObservableObject {
     func start() {
         if active { return }
         if wakeListening { wakeListening = false; teardown() }
-        refreshVocabulary()
+        // 词表刷新挪到岛展开落稳后，不抢长按那几帧
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            self?.refreshVocabulary()
+        }
         feedbackTask?.cancel()
         feedbackTask = nil
         active = true
@@ -7219,8 +7235,16 @@ final class VoiceInput: ObservableObject {
         req.requiresOnDeviceRecognition = false
         // 歌单歌手歌名做词表给识别器（系统上限 100 个，
         // 按歌手出现次数和最近歌名排，见 VoiceCommand.hints）
-        req.contextualStrings = VoiceCommand.hints(
-            songs: VoiceCommand.playlistSongs())
+        if cachedHints.isEmpty {
+            cachedHints = VoiceCommand.hints(
+                songs: VoiceCommand.playlistSongs())
+        }
+        // 常听唤醒时把唤醒词放词表最前，不然识别器
+        // 根本不会把「莫夫莫夫」写出来，唤醒就是无效
+        req.contextualStrings = wakeListening
+            ? ["Mof Mof", "moff moff", "莫夫莫夫", "摸夫摸夫",
+               "莫福莫福"] + cachedHints
+            : cachedHints
         request = req
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
@@ -7258,7 +7282,7 @@ final class VoiceInput: ObservableObject {
                 // 常听一轮结束自动续下一轮，唤醒不中断
                 Task { @MainActor [weak self] in
                     guard let self = self, self.wakeListening else { return }
-                    self.teardown()
+                    self.teardown(keepSession: true)
                     try? await Task.sleep(nanoseconds: 300_000_000)
                     if self.wakeListening { self.beginListening() }
                 }
@@ -7272,11 +7296,13 @@ final class VoiceInput: ObservableObject {
                 if self.wakeListening {
                     let flat = heard.lowercased()
                         .replacingOccurrences(of: " ", with: "")
-                    if flat.contains("mofmof") || flat.contains("moffmoff")
-                        || flat.contains("莫夫莫夫") || flat.contains("摸夫摸夫")
-                        || flat.contains("mo腐mo腐") || flat.contains("莫腐莫腐")
-                        || flat.contains("摸腐摸腐") || flat.contains("末夫末夫")
-                        || flat.contains("moremore") {
+                    let wakeSounds = ["moff", "mof", "莫夫", "摸夫",
+                                      "莫福", "摸福", "魔夫", "末夫",
+                                      "莫腐", "摸腐", "mo腐"]
+                    let wakeHits = wakeSounds.reduce(0) {
+                        $0 + flat.components(separatedBy: $1).count - 1
+                    }
+                    if wakeHits >= 2 || flat.contains("moremore") {
                         self.wakeListening = false
                         self.teardown()
                         UIImpactFeedbackGenerator(style: .medium)
@@ -7332,6 +7358,7 @@ final class VoiceInput: ObservableObject {
             self.feedback = ""
             self.phase = ""
             self.text = ""
+            self.startWakeListening()
         }
     }
 
@@ -7413,6 +7440,7 @@ final class VoiceInput: ObservableObject {
             self.feedback = ""
             self.phase = ""
             self.text = ""
+            self.startWakeListening()
         }
     }
 
@@ -7444,13 +7472,14 @@ final class VoiceInput: ObservableObject {
         return "开始播放"
     }
 
-    private func teardown() {
+    private func teardown(keepSession: Bool = false) {
         if engine.isRunning { engine.stop() }
         engine.inputNode.removeTap(onBus: 0)
         request?.endAudio()
         task?.cancel()
         request = nil
         task = nil
+        if keepSession { return }
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default)
         try? session.setActive(true)
@@ -7515,7 +7544,7 @@ enum VoiceCommand {
     nonisolated static func hints(songs: [Song]) -> [String] {
         var hints = ["播放", "播放我喜欢的音乐", "下一首", "上一首", "暂停",
                      "随机播放", "单曲循环", "顺序播放",
-                     "Asen", "播放Asen的歌", "GALI", "播放GALI的歌",
+                     "Asen", "GALI",
                      "SASIOVERLXRD", "播放SASIOVERLXRD的歌"]
         var seen = Set(hints.map { API.normalizeName($0) })
         func add(_ word: String) {
@@ -7556,14 +7585,21 @@ enum VoiceCommand {
                     withTemplate: name)
             }
         }
-        // 「才二十三」识别爱写成 123 / 才23，播/搜时写回真名
+        // 数字歌名照字面播：「播放123」「播放1」就是数字，
+        // 不许改成才二十三、更不许认成 Asen。
+        // 只有明确说「才23」才写回「才二十三」。
         for verb in ["播放", "放", "搜索", "搜"] {
-            out = out.replacingOccurrences(of: verb + "123",
+            out = out.replacingOccurrences(of: verb + "才23",
                                            with: verb + "才二十三")
-                .replacingOccurrences(of: verb + "才23",
-                                      with: verb + "才二十三")
-                .replacingOccurrences(of: verb + "一二三",
-                                      with: verb + "才二十三")
+        }
+        // 纯数字查询不走词表纠正，原样返回
+        let digitRest = ["播放", "放", "搜索", "搜"].first {
+            out.hasPrefix($0)
+        }.map { String(out.dropFirst($0.count))
+            .trimmingCharacters(in: .whitespaces) } ?? ""
+        if !digitRest.isEmpty,
+           digitRest.allSatisfy({ $0.isNumber }) {
+            return out
         }
         out = out.replacingOccurrences(of: "咖喱", with: "GALI")
             .replacingOccurrences(of: "咖哩", with: "GALI")
@@ -8483,6 +8519,7 @@ private struct VoiceIslandView: View {
     @ObservedObject var voice = VoiceInput.shared
     @State private var expanded = false
     @State private var contentShown = false
+    @State private var glassShown = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var width: CGFloat { expanded ? maxWidth : 126 }
@@ -8514,8 +8551,11 @@ private struct VoiceIslandView: View {
             // 真液态玻璃打底：下半透明、边缘折射身后内容；
             // 上半叠实黑贴硬件，往下羽化到全透，
             // 中间没有分割线、没有白边。
+            // 玻璃等展开落稳再淡入：展开那几帧瀑布还在滑，
+            // 这时上折射采样最卡；落稳后玻璃照样在
             glassBase
                 .frame(width: width, height: height)
+                .opacity(glassShown ? 1 : 0)
             RoundedRectangle(cornerRadius: corner, style: .continuous)
                 .fill(LinearGradient(
                     stops: [
@@ -8556,6 +8596,7 @@ private struct VoiceIslandView: View {
             if reduceMotion {
                 expanded = true
                 contentShown = true
+                glassShown = true
             } else {
                 withAnimation(.spring(response: 0.54,
                                       dampingFraction: 0.78)) {
@@ -8564,6 +8605,11 @@ private struct VoiceIslandView: View {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
                     withAnimation(.easeOut(duration: 0.18)) {
                         contentShown = true
+                    }
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                    withAnimation(.easeOut(duration: 0.25)) {
+                        glassShown = true
                     }
                 }
             }
