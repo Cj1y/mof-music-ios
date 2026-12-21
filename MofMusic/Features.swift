@@ -2977,7 +2977,8 @@ struct LocalPlaylistDetailView: View {
                         }
                     }
                 }
-                .padding(.trailing, 16)
+                // 右边和右下搜索圆钮对齐：搜索圆右边缘离屏边 28
+                .padding(.trailing, 28)
                 .padding(.bottom, 76)
             }
         }

@@ -2417,7 +2417,9 @@ func playlistFiltered(_ songs: [Song], query: String)
     }
 }
 
-/// 歌单悬浮定位小圆钮：点一下滚到正在播那首
+/// 歌单悬浮定位小圆钮：点一下滚到正在播那首。
+/// 和右下搜索圆钮一样大（直径 48）：系统玻璃按钮自带一圈
+/// 内边距，图标框 35 摆进去，整圆正好 48，不再比搜索大一圈。
 struct LocateCurrentButton: View {
     let action: () -> Void
     var body: some View {
@@ -2425,7 +2427,7 @@ struct LocateCurrentButton: View {
             Image(systemName: "scope")
                 .font(.system(size: 19, weight: .semibold))
                 .foregroundStyle(G.ink)
-                .frame(width: 44, height: 44)
+                .frame(width: 35, height: 35)
         }
         .systemGlassButton(circle: true)
         .accessibilityLabel("定位到正在播放")
@@ -2559,7 +2561,8 @@ struct SongListView: View {
                         }
                     }
                 }
-                .padding(.trailing, 16)
+                // 右边和右下搜索圆钮对齐：搜索圆右边缘离屏边 28
+                .padding(.trailing, 28)
                 .padding(.bottom, 76)
             }
         }
