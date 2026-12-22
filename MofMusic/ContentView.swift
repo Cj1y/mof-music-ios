@@ -8997,9 +8997,18 @@ final class VoiceInput: ObservableObject {
                "莫夫莫夫", "摸夫摸夫", "莫福莫福"] + cachedHints
             : cachedHints
         request = req
+        // 长按闪退杜绝：引擎先停、格式验过再装 tap。
+        // 路由切换时格式采样率/声道可能是 0，拿它装 tap
+        // 系统直接抛异常闪退；格式不对就提示不硬装
+        if engine.isRunning { engine.stop() }
         let input = engine.inputNode
-        let format = input.outputFormat(forBus: 0)
         input.removeTap(onBus: 0)
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            text = "麦克风打不开"
+            request = nil
+            return
+        }
         input.installTap(onBus: 0, bufferSize: 1024, format: format) {
             [weak self] buffer, _ in
             req.append(buffer)
@@ -9016,6 +9025,9 @@ final class VoiceInput: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self = self, self.active else { return }
                 var next = self.levels
+                if next.isEmpty {
+                    next = Array(repeating: 0.08, count: 28)
+                }
                 next.removeFirst()
                 next.append(level)
                 self.levels = next
