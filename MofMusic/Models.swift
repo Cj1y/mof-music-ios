@@ -7361,6 +7361,7 @@ final class Player: ObservableObject {
     /// 落稳前周期回调还会报旧时间，不拦住歌词就先跳过去
     /// 又闪回旧句、再跳回来。报的时间离目标近了才放行。
     private var pendingSeekTarget: Double?
+    private var pendingSeekFrom: Double = 0
     private var pendingSeekUntil = Date.distantPast
     private var cacheTask: Task<Void, Never>?
     private var watchdogTask: Task<Void, Never>?
@@ -7392,17 +7393,55 @@ final class Player: ObservableObject {
     /// 播完/被停靠轮询发现再走现有队列的下一首。
     private var appleActive = false
     private var applePollTask: Task<Void, Never>?
+    /// Apple 起播核对中：这时系统里可能还是旧歌/错候选，
+    /// 实时同步不许把它们当成用户在 Apple Music 切的歌。
+    private var appleStarting = false
+    /// 已确认真出过声。暂停也要同步，不能等轮询先
+    /// 看到 playing 才认暂停，不然快速暂停按钮还亮着。
+    private var appleHeard = false
+    private var lastAppleSyncDate = Date()
+    private var lastAppleRepeatMode: MPMusicRepeatMode?
+    private var lastAppleShuffleMode: MPMusicShuffleMode?
+    private var suppressAppleModeSync = false
 
     init() {
         setupRemoteCommands()
         setupHeadphoneRoute()
         setupNowPlayingRecovery()
+        setupAppleSync()
         // 冷启动先把播放器建好：第一首点下去只换播放项，
         // 不在点歌那一下才建 AVPlayer/挂观察者/热解码器。
         // 不 setActive，不抢别的 App 的声音。
         avPlayer = AVPlayer()
         avPlayer?.automaticallyWaitsToMinimizeStalling = false
         addObservers()
+    }
+
+    /// Apple Music 两边实时互通：系统播放器一变
+    /// （暂停/继续/切歌）立刻同步回播放页，不等轮询；
+    /// 拉进度没有通知，靠下面 0.1 秒轮询跟上。
+    private func setupAppleSync() {
+        let system = MPMusicPlayerController.systemMusicPlayer
+        system.beginGeneratingPlaybackNotifications()
+        let center = NotificationCenter.default
+        for name in [
+            Notification.Name.MPMusicPlayerControllerPlaybackStateDidChange,
+            Notification.Name.MPMusicPlayerControllerNowPlayingItemDidChange,
+        ] {
+            center.addObserver(forName: name, object: system,
+                               queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    _ = self?.syncAppleFromSystem()
+                }
+            }
+        }
+        center.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                _ = self?.syncAppleFromSystem()
+            }
+        }
     }
 
     /// 摘下耳机自动暂停，戴上恢复播放。
@@ -7660,6 +7699,38 @@ final class Player: ObservableObject {
         UserDefaults.standard.set(mode.rawValue, forKey: "playMode")
         if newMode == .shuffle { rebuildShuffle() }
         else if changed { queueOrderVersion += 1 }
+        if appleActive, !suppressAppleModeSync {
+            applyAppleModeToSystem()
+        }
+    }
+
+    /// Mof 里的播放模式写回 Apple Music：
+    /// 单曲循环对单曲重复，随机对随机，顺序都关。
+    private func applyAppleModeToSystem() {
+        let system = MPMusicPlayerController.systemMusicPlayer
+        system.repeatMode = mode == .single ? .one : .none
+        system.shuffleMode = mode == .shuffle ? .songs : .off
+        lastAppleRepeatMode = system.repeatMode
+        lastAppleShuffleMode = system.shuffleMode
+    }
+
+    /// Apple Music 里改了重复/随机，Mof 跟着改；
+    /// 只认和上次已知不一样的变化，不把自己刚写的
+    /// 又当外部变化来回打架。
+    private func adoptAppleModeFromSystem() {
+        let system = MPMusicPlayerController.systemMusicPlayer
+        let repeatMode = system.repeatMode
+        let shuffleMode = system.shuffleMode
+        guard repeatMode != lastAppleRepeatMode
+                || shuffleMode != lastAppleShuffleMode else { return }
+        lastAppleRepeatMode = repeatMode
+        lastAppleShuffleMode = shuffleMode
+        let wanted: PlayMode = repeatMode == .one ? .single
+            : (shuffleMode != .off ? .shuffle : .sequence)
+        guard wanted != mode else { return }
+        suppressAppleModeSync = true
+        setMode(wanted)
+        suppressAppleModeSync = false
     }
 
     /// 本地缓存文件：有且够大才算数；太小的是坏文件，删掉走网络
@@ -7742,9 +7813,10 @@ final class Player: ObservableObject {
             startApple(song: song, token: token)
             return
         }
-        if appleActive {
+        if appleActive || appleStarting {
             // 切回其他源：停掉系统播放器，别两路一起响
             appleActive = false
+            appleStarting = false
             applePollTask?.cancel()
             MPMusicPlayerController.systemMusicPlayer.pause()
         }
@@ -8038,6 +8110,10 @@ final class Player: ObservableObject {
                 let system = MPMusicPlayerController.systemMusicPlayer
                 system.currentPlaybackTime = 0
                 system.play()
+                appleHeard = true
+                currentTime = 0
+                clock.seekSerial += 1
+                lastAppleSyncDate = Date()
             } else {
                 avPlayer?.seek(to: .zero)
                 avPlayer?.play()
@@ -8056,11 +8132,15 @@ final class Player: ObservableObject {
     private func startApple(song: Song, token: Int) {
         avPlayer?.pause()
         applePollTask?.cancel()
+        appleActive = false
+        appleStarting = true
+        appleHeard = false
         Task { @MainActor in
             let auth = await AppleDirect.requestAuthorization()
             guard token == playToken else { return }
             guard auth == .authorized else {
                 appleActive = false
+                appleStarting = false
                 isPlaying = false
                 loading = false
                 message = "Apple Music 未授权"
@@ -8116,22 +8196,21 @@ final class Player: ObservableObject {
                 system.play()
                 // 等真播起来并核对是这首
                 var verified = false
-                for _ in 0..<12 {
-                    try? await Task.sleep(nanoseconds: 500_000_000)
+                for _ in 0..<60 {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
                     guard token == playToken else { return }
                     if system.playbackState == .playing,
-                       let nowTitle = system.nowPlayingItem?.title,
-                       API.cleanTitlePublic(
-                           AppleDirect.hans(nowTitle))
-                           == API.cleanTitlePublic(
-                               AppleDirect.hans(song.title)) {
+                       let item = system.nowPlayingItem,
+                       appleItemMatches(item, song: song) {
                         verified = true
                         break
                     }
                     if system.playbackState == .stopped { break }
                 }
                 if verified {
+                    appleStarting = false
                     appleActive = true
+                    appleHeard = true
                     isPlaying = true
                     loading = false
                     message = ""
@@ -8139,11 +8218,22 @@ final class Player: ObservableObject {
                         .playbackDuration, d > 0 {
                         duration = d
                     }
+                    // 起播前在播放页拉的进度，播起来立刻落到那
+                    if let target = pendingSeekTarget,
+                       Date() <= pendingSeekUntil {
+                        system.currentPlaybackTime = target
+                        currentTime = target
+                    } else {
+                        let t = system.currentPlaybackTime
+                        if t.isFinite, t >= 0 { currentTime = t }
+                    }
+                    lastAppleSyncDate = Date()
+                    applyAppleModeToSystem()
                     startCompanions(song: song, token: token,
                                     retrying: false)
                     loadLyrics(song: song, token: token)
                     warmAhead()
-                    pollApple(song: song, token: token)
+                    pollApple(token: token)
                     return
                 }
                 // 没播起来/播的不是这首：停掉换下一个候选
@@ -8151,49 +8241,157 @@ final class Player: ObservableObject {
             }
             guard token == playToken else { return }
             appleActive = false
+            appleStarting = false
             isPlaying = false
             loading = false
             message = "Apple Music 播不了这首"
         }
     }
 
-    /// 系统播放器进度同步回时钟；播完（停了/换歌了）
-    /// 走现有队列下一首，单曲循环在 handleEnded 里。
-    private func pollApple(song: Song, token: Int) {
+    /// 系统里这首是不是 Mof 当前这首：歌名本体和
+    /// 歌手都对上才算，繁简都认。编号不同不算换歌
+    /// （账号地区候选编号本来就可能和歌自带的不同）。
+    private func appleItemMatches(_ item: MPMediaItem,
+                                  song: Song) -> Bool {
+        guard API.cleanTitlePublic(
+                AppleDirect.hans(item.title ?? ""))
+                == API.cleanTitlePublic(
+                    AppleDirect.hans(song.title))
+        else { return false }
+        let mine = Set(API.artistTokens(
+            AppleDirect.hans(song.artist)))
+        let theirs = Set(API.artistTokens(
+            AppleDirect.hans(item.artist ?? "")))
+        return mine.isEmpty || theirs.isEmpty
+            || !mine.intersection(theirs).isEmpty
+    }
+
+    /// 在 Apple Music 里切了别的歌：Mof 播放页跟着换，
+    /// 歌词/封面/进度一起换，不停在上一首。
+    /// 这首本来就在 Mof 队列里就跳到它那位，
+    /// 不在就占当前位，下一首照原队列往下走。
+    private func adoptAppleItem(_ item: MPMediaItem,
+                                state: MPMusicPlaybackState) {
+        let adopted = AppleDirect.song(from: item)
+        guard !adopted.title.isEmpty,
+              queue.indices.contains(index) else { return }
+        if let existing = queue.firstIndex(
+            where: { $0.key == adopted.key }) {
+            index = existing
+        }
+        queue[index] = adopted
+        lyrics = API.cachedLyrics(song: adopted) ?? []
+        dynamicCoverKey = adopted.key
+        dynamicCoverURL = ""
+        clearLockArtwork()
+        lockLyricLine = ""
+        pendingSeekTarget = nil
+        if item.playbackDuration > 0 {
+            duration = item.playbackDuration
+        }
+        let t = MPMusicPlayerController.systemMusicPlayer
+            .currentPlaybackTime
+        currentTime = t.isFinite && t >= 0 ? t : 0
+        clock.seekSerial += 1
+        lastAppleSyncDate = Date()
+        isPlaying = state == .playing
+            || state == .seekingForward
+            || state == .seekingBackward
+        appleHeard = isPlaying
+        loading = false
+        message = ""
+        startCompanions(song: adopted, token: playToken,
+                        retrying: false)
+        loadLyrics(song: adopted, token: playToken)
+        warmAhead()
+    }
+
+    /// 把系统播放器的真实状态同步回播放页时钟：
+    /// 播放/暂停、拉进度、切歌、重复/随机都跟。
+    /// 返回 false 表示这路同步该停了（播完走下一首）。
+    @discardableResult
+    private func syncAppleFromSystem() -> Bool {
+        guard appleActive, !appleStarting,
+              let song = current, song.source == "apple"
+        else { return false }
+        let system = MPMusicPlayerController.systemMusicPlayer
+        let state = system.playbackState
+        let item = system.nowPlayingItem
+        if let item, state != .stopped,
+           !appleItemMatches(item, song: song) {
+            adoptAppleItem(item, state: state)
+            adoptAppleModeFromSystem()
+            return appleActive
+        }
+        adoptAppleModeFromSystem()
+        if state == .stopped {
+            isPlaying = false
+            if appleHeard {
+                appleActive = false
+                appleHeard = false
+                handleEnded()
+            }
+            return false
+        }
+        let now = Date()
+        let reported = system.currentPlaybackTime
+        if reported.isFinite, reported >= 0 {
+            if let target = pendingSeekTarget {
+                let landed = target >= pendingSeekFrom
+                    ? reported >= target - 0.45
+                    : reported <= target + 0.45
+                if landed || now > pendingSeekUntil {
+                    pendingSeekTarget = nil
+                    currentTime = reported
+                }
+                // 系统还没落到拉的目标：时钟停在目标，
+                // 不被旧时间拽回去，歌词不闪回旧句
+            } else {
+                let elapsed = now.timeIntervalSince(
+                    lastAppleSyncDate)
+                let expected = currentTime
+                    + (isPlaying && state == .playing
+                       ? elapsed : 0)
+                if abs(reported - expected) > 1.2 {
+                    // Apple Music 里拉了进度/重播/单曲循环
+                    // 回到开头：歌词直接定位，不整列飞过去
+                    clock.seekSerial += 1
+                }
+                currentTime = reported
+            }
+        }
+        lastAppleSyncDate = now
+        if let d = item?.playbackDuration, d > 0 {
+            duration = d
+        }
+        switch state {
+        case .playing, .seekingForward, .seekingBackward:
+            appleHeard = true
+            isPlaying = true
+            if currentTime > 0.3 { loading = false }
+        case .paused, .interrupted:
+            isPlaying = false
+            loading = false
+        default:
+            break
+        }
+        return appleActive
+    }
+
+    /// 0.1 秒跟一次系统进度：播放页进度条和歌词
+    /// 实时走；暂停时也跟，Apple Music 里拉进度
+    /// 播放页立刻落到同一句。暂停/切歌另有通知即时同步。
+    private func pollApple(token: Int) {
         applePollTask?.cancel()
         applePollTask = Task { @MainActor in
-            let system = MPMusicPlayerController.systemMusicPlayer
-            var heard = false
             while !Task.isCancelled, token == playToken,
-                  appleActive, current?.key == song.key {
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                guard token == playToken, appleActive else { return }
-                let state = system.playbackState
-                if state == .playing {
-                    heard = true
-                    isPlaying = true
-                    let t = system.currentPlaybackTime
-                    if t.isFinite, t >= 0 { currentTime = t }
-                    if let d = system.nowPlayingItem?
-                        .playbackDuration, d > 0 {
-                        duration = d
-                    }
-                    if currentTime > 0.3 { loading = false }
-                } else if state == .paused {
-                    if heard { isPlaying = false }
-                } else if state == .stopped, heard {
-                    appleActive = false
-                    handleEnded()
-                    return
-                }
-                // 播到尾巴系统还没停也算播完
-                if heard, duration > 0,
-                   currentTime >= duration - 0.6,
-                   state != .playing {
-                    appleActive = false
-                    handleEnded()
-                    return
-                }
+                  appleActive {
+                if !syncAppleFromSystem() { return }
+                let foreground = UIApplication.shared
+                    .applicationState == .active
+                try? await Task.sleep(
+                    nanoseconds: foreground
+                        ? 100_000_000 : 500_000_000)
             }
         }
     }
@@ -8203,12 +8401,19 @@ final class Player: ObservableObject {
         if song.source == "apple" {
             pausedByHeadphoneRemoval = false
             let system = MPMusicPlayerController.systemMusicPlayer
-            if isPlaying {
+            // 以系统真实状态为准：Apple Music 里刚暂停，
+            // Mof 这边按播放就该恢复，不被旧状态带偏
+            if appleActive, system.playbackState == .playing {
                 system.pause()
                 isPlaying = false
+                let t = system.currentPlaybackTime
+                if t.isFinite, t >= 0 { currentTime = t }
+                lastAppleSyncDate = Date()
             } else if appleActive {
                 system.play()
                 isPlaying = true
+                appleHeard = true
+                lastAppleSyncDate = Date()
             } else {
                 retriedKeys.remove(song.key)
                 startCurrent()
@@ -8290,12 +8495,20 @@ final class Player: ObservableObject {
     func seek(to seconds: Double) {
         let target = seconds.isFinite ? min(max(0, seconds), max(duration, 0)) : 0
         pendingSeekTarget = target
-        pendingSeekUntil = Date().addingTimeInterval(2.5)
+        pendingSeekFrom = currentTime
+        pendingSeekUntil = Date().addingTimeInterval(
+            appleStarting ? 15 : 2.5)
         clock.seekSerial += 1
-        if current?.source == "apple", appleActive {
-            MPMusicPlayerController.systemMusicPlayer
-                .currentPlaybackTime = target
+        if current?.source == "apple" {
+            // 播放页拉进度立刻写进系统播放器，Apple Music
+            // 里同一位置；还没起播完先记目标，播起来落过去。
+            // 落稳前同步不许拿旧时间把歌词拽回去。
+            if appleActive {
+                MPMusicPlayerController.systemMusicPlayer
+                    .currentPlaybackTime = target
+            }
             currentTime = target
+            lastAppleSyncDate = Date()
             return
         }
         avPlayer?.seek(to: CMTime(seconds: target, preferredTimescale: 600),
