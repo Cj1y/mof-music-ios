@@ -570,11 +570,29 @@ enum AccountStore {
 enum CookieBox {
     static func parse(_ text: String) -> [String: String] {
         var out: [String: String] = [:]
-        for part in text.split(separator: ";") {
+        var cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.lowercased().hasPrefix("cookie:") {
+            cleaned = String(cleaned.dropFirst(7))
+        }
+        // JSON 形式 {"uin":"...","qm_keyst":"..."} 也认
+        if let data = cleaned.data(using: .utf8),
+           let obj = (try? JSONSerialization.jsonObject(with: data))
+               as? [String: Any] {
+            for (k, v) in obj {
+                let value = PJSON.str(v)
+                if !value.isEmpty { out[k] = value }
+            }
+            if !out.isEmpty { return out }
+        }
+        cleaned = cleaned.replacingOccurrences(of: "\n", with: ";")
+            .replacingOccurrences(of: "\r", with: ";")
+        for part in cleaned.split(separator: ";") {
             let kv = part.split(separator: "=", maxSplits: 1)
             guard kv.count == 2 else { continue }
             let k = kv[0].trimmingCharacters(in: .whitespaces)
-            let v = kv[1].trimmingCharacters(in: .whitespaces)
+            let v = kv[1].trimmingCharacters(
+                in: CharacterSet.whitespaces.union(
+                    CharacterSet(charactersIn: "\"','")))
             if !k.isEmpty, !v.isEmpty { out[k] = v }
         }
         return out
@@ -3264,7 +3282,8 @@ enum QQDirect {
 
     private static func uin(_ cookies: [String: String]) -> String {
         let raw = cookies["uin"] ?? cookies["p_uin"]
-            ?? cookies["str_musicid"] ?? cookies["musicid"] ?? "0"
+            ?? cookies["wxuin"] ?? cookies["str_musicid"]
+            ?? cookies["musicid"] ?? "0"
         return raw.replacingOccurrences(of: "o", with: "")
     }
 
@@ -3376,11 +3395,25 @@ enum QQDirect {
                 }
             }
         }
-        // 资料拿不到就当凭证无效，不存假登录
-        guard !nickname.isEmpty else { return nil }
+        if nickname.isEmpty {
+            let nick = (cookies["ptnick"] ?? "")
+                .removingPercentEncoding ?? ""
+            nickname = nick
+        }
+        // 有真凭证（musickey/qm_keyst）但资料接口没回昵称时，
+        // 不再整单判失败——四种登录最后都卡在这一步。
+        // 昵称先用平台名，歌单同步时资料会再补。
+        let hasRealKey = ["musickey", "qm_keyst", "qqmusic_key"]
+            .contains { !(cookies[$0] ?? "").isEmpty }
+        guard !nickname.isEmpty || hasRealKey else { return nil }
+        if nickname.isEmpty { nickname = "QQ音乐" }
         if !encrypt.isEmpty { next["encryptUin"] = encrypt }
-        let uid = uin(next)
-        guard uid != "0", !uid.isEmpty else { return nil }
+        var uid = uin(next)
+        if uid == "0" || uid.isEmpty {
+            uid = encrypt.isEmpty
+                ? (next["wxopenid"] ?? next["openid"] ?? "") : encrypt
+        }
+        guard !uid.isEmpty, uid != "0" else { return nil }
         return MusicAccount(
             id: "qq:\(uid)", platform: "qq", userId: uid,
             nickname: nickname, avatar: avatar, cookies: next,
@@ -7506,17 +7539,25 @@ enum QQLogin {
         jar.cookies[key] = map
     }
     private static func raw(_ url: String, jar: Jar, key: String,
-                            referer: String)
+                            referer: String,
+                            method: String = "GET",
+                            body: Data? = nil)
         async -> (Data, HTTPURLResponse)? {
         guard let address = URL(string: url) else { return nil }
         var req = URLRequest(url: address)
+        req.httpMethod = method
+        req.httpBody = body
+        if body != nil {
+            req.setValue("application/x-www-form-urlencoded",
+                         forHTTPHeaderField: "Content-Type")
+        }
         req.setValue(desktopUA, forHTTPHeaderField: "User-Agent")
         req.setValue(referer, forHTTPHeaderField: "Referer")
         let cookie = CookieBox.header(jar.cookies[key] ?? [:])
         if !cookie.isEmpty {
             req.setValue(cookie, forHTTPHeaderField: "Cookie")
         }
-        req.timeoutInterval = 20
+        req.timeoutInterval = 12
         // 不自动跟随重定向，手动收 cookie
         let session = URLSession(
             configuration: .ephemeral, delegate: NoRedirectDelegate.shared,
@@ -7547,7 +7588,14 @@ enum QQLogin {
     static func qqStart() async -> (key: String, url: String)? {
         let key = UUID().uuidString
         qqJar.cookies[key] = [:]
-        let url = "https://ssl.ptlogin2.qq.com/ptqrshow?appid=716027609&e=2&l=M&s=3&d=72&v=4&t=0.1&daid=383&pt_3rd_aid=100497308"
+        // 先开一次登录页拿 pt_login_sig，轮询时要带
+        if let (_, page) = await raw(
+            "https://xui.ptlogin2.qq.com/cgi-bin/xlogin?appid=716027609&daid=383&style=33&login_text=%E6%8E%88%E6%9D%83%E5%B9%B6%E7%99%BB%E5%BD%95&hide_title_bar=1&hide_border=1&target=self&s_url=https%3A%2F%2Fgraph.qq.com%2Foauth2.0%2Flogin_jump&pt_3rd_aid=100497308&pt_feedback_link=https%3A%2F%2Fsupport.qq.com%2Fproducts%2F77942%3FcustomInfo%3D.appid716027609",
+            jar: qqJar, key: key,
+            referer: "https://y.qq.com/") {
+            collect(into: &qqJar, key: key, resp: page)
+        }
+        let url = "https://ssl.ptlogin2.qq.com/ptqrshow?appid=716027609&e=2&l=M&s=3&d=72&v=4&t=\(Double.random(in: 0...1))&daid=383&pt_3rd_aid=100497308"
         guard let (imageData, resp) = await raw(
             url, jar: qqJar, key: key,
             referer: "https://xui.ptlogin2.qq.com/") else { return nil }
@@ -7563,7 +7611,9 @@ enum QQLogin {
     static func qqPoll(key: String) async -> (Int, MusicAccount?) {
         guard let qrsig = qqJar.cookies[key]?["qrsig"] else { return (2, nil) }
         let token = hash33(qrsig)
-        let url = "https://ssl.ptlogin2.qq.com/ptqrlogin?u1=https%3A%2F%2Fgraph.qq.com%2Foauth2.0%2Flogin_jump&ptqrtoken=\(token)&ptredirect=0&h=1&t=1&g=1&from_ui=1&ptlang=2052&action=0-0-0&js_ver=20102616&js_type=1&login_sig=&pt_uistyle=40&aid=716027609&daid=383&pt_3rd_aid=100497308"
+        let loginSig = qqJar.cookies[key]?["pt_login_sig"] ?? ""
+        let stamp = Int(Date().timeIntervalSince1970 * 1000)
+        let url = "https://ssl.ptlogin2.qq.com/ptqrlogin?u1=https%3A%2F%2Fgraph.qq.com%2Foauth2.0%2Flogin_jump&ptqrtoken=\(token)&ptredirect=0&h=1&t=1&g=1&from_ui=1&ptlang=2052&action=0-0-\(stamp)&js_ver=20102616&js_type=1&login_sig=\(loginSig)&pt_uistyle=40&aid=716027609&daid=383&pt_3rd_aid=100497308"
         guard let (data, resp) = await raw(
             url, jar: qqJar, key: key,
             referer: "https://xui.ptlogin2.qq.com/") else { return (0, nil) }
@@ -7586,12 +7636,26 @@ enum QQLogin {
             // 成功：跟随跳转收 cookie，再走 graph 授权换 QQ 音乐凭证
             var next = text.components(separatedBy: "'")
                 .first { $0.hasPrefix("http") } ?? ""
-            for _ in 0..<6 where !next.isEmpty {
+            var chainCode = ""
+            for _ in 0..<8 where !next.isEmpty {
+                if let comps = URLComponents(string: next),
+                   let found = comps.queryItems?
+                       .first(where: { $0.name == "code" })?.value,
+                   !found.isEmpty { chainCode = found }
                 guard let (_, jump) = await raw(
                     next, jar: qqJar, key: key,
                     referer: "https://xui.ptlogin2.qq.com/") else { break }
                 collect(into: &qqJar, key: key, resp: jump)
                 next = jump.value(forHTTPHeaderField: "Location") ?? ""
+            }
+            if !chainCode.isEmpty {
+                qqJar.cookies[key]?["mof_code"] = chainCode
+            }
+            // graph 靠 uin 认人，只有 p_uin 时派生一份
+            if qqJar.cookies[key]?["uin"] == nil,
+               let pUin = qqJar.cookies[key]?["p_uin"]
+                   ?? qqJar.cookies[key]?["pt2gguin"] {
+                qqJar.cookies[key]?["uin"] = pUin
             }
             if let account = await exchange(key: key) {
                 qqJar.cookies[key] = nil
@@ -7603,24 +7667,65 @@ enum QQLogin {
         }
     }
     private static func exchange(key: String) async -> MusicAccount? {
-        let jar = qqJar.cookies[key] ?? [:]
-        let gTk = QQDirect.gTk(jar)
-        let authURL = "https://graph.qq.com/oauth2.0/authorize?response_type=code&client_id=100497308&redirect_uri=https%3A%2F%2Fy.qq.com%2Fportal%2Fwx_redirect.html%3Flogin_type%3D2%26surl%3Dhttps%3A%2F%2Fy.qq.com%2F&state=state&display=pc&g_tk=\(gTk)&auth_time=\(Int(Date().timeIntervalSince1970 * 1000))&ui=9B5F2A"
-        guard let (_, resp) = await raw(
-            authURL, jar: qqJar, key: key,
-            referer: "https://graph.qq.com/") else { return nil }
-        collect(into: &qqJar, key: key, resp: resp)
-        let location = resp.value(forHTTPHeaderField: "Location") ?? ""
-        guard let comps = URLComponents(string: location),
-              let code = comps.queryItems?
-                  .first(where: { $0.name == "code" })?.value,
-              !code.isEmpty else { return nil }
+        var code = qqJar.cookies[key]?["mof_code"] ?? ""
+        if code.isEmpty {
+            let jar = qqJar.cookies[key] ?? [:]
+            let gTk = QQDirect.gTk(jar)
+            let redirect = "https://y.qq.com/portal/wx_redirect.html"
+                + "?login_type=2&surl=https://y.qq.com/"
+            let params: [(String, String)] = [
+                ("response_type", "code"),
+                ("client_id", "100497308"),
+                ("redirect_uri", redirect),
+                ("scope", "get_user_info,get_info"),
+                ("state", "state"),
+                ("switch", ""), ("from_ptlogin", "1"),
+                ("src", "1"), ("update_auth", "1"),
+                ("openapi", "1010_1030"),
+                ("g_tk", String(gTk)),
+                ("auth_time",
+                 String(Int(Date().timeIntervalSince1970 * 1000))),
+                ("ui", "9B5F2A"),
+            ]
+            func enc(_ v: String) -> String {
+                v.addingPercentEncoding(
+                    withAllowedCharacters: .alphanumerics
+                        .union(CharacterSet(charactersIn: "-._~")))
+                    ?? v
+            }
+            let query = params.map { "\($0.0)=\(enc($0.1))" }
+                .joined(separator: "&")
+            // 先 POST（graph 授权接口要求 POST），没 code 再 GET
+            for (method, body) in [("POST", query), ("GET", "")] {
+                let authURL = method == "GET"
+                    ? "https://graph.qq.com/oauth2.0/authorize?" + query
+                    : "https://graph.qq.com/oauth2.0/authorize"
+                guard let (_, resp) = await raw(
+                    authURL, jar: qqJar, key: key,
+                    referer: "https://graph.qq.com/",
+                    method: method,
+                    body: body.isEmpty ? nil : Data(body.utf8))
+                else { continue }
+                collect(into: &qqJar, key: key, resp: resp)
+                let location = resp.value(
+                    forHTTPHeaderField: "Location") ?? ""
+                if let comps = URLComponents(string: location),
+                   let found = comps.queryItems?
+                       .first(where: { $0.name == "code" })?.value,
+                   !found.isEmpty {
+                    code = found
+                    break
+                }
+            }
+        }
+        guard !code.isEmpty else { return nil }
         // 用 code 换 QQ 音乐凭证
         guard let (datas, _) = await QQDirect.musicu(
             [("QQConnectLogin.LoginServer", "QQLogin", ["code": code])],
             kind: "web", cookies: qqJar.cookies[key] ?? [:]),
               let data = datas.first, !data.isEmpty else { return nil }
         var merged = qqJar.cookies[key] ?? [:]
+        merged["mof_code"] = nil
         for field in ["musickey", "qm_keyst", "qqmusic_key", "encryptUin",
                       "euin", "openid", "unionid", "refresh_token",
                       "musickeyCreateTime", "keyExpiresIn"] {
@@ -7630,6 +7735,9 @@ enum QQLogin {
         let uin = PJSON.str(data["loginUin"] ?? data["uin"])
         if !uin.isEmpty, merged["uin"] == nil {
             merged["uin"] = uin
+        }
+        if merged["tmeLoginType"] == nil {
+            merged["tmeLoginType"] = "2"
         }
         return await QQDirect.account(cookies: merged)
     }
@@ -7643,11 +7751,19 @@ enum QQLogin {
             referer: "https://y.qq.com/") else { return nil }
         collect(into: &wxJar, key: key, resp: resp)
         let html = String(decoding: data, as: UTF8.self)
-        guard let range = html.range(
-            of: #"uuid=([A-Za-z0-9_-]+)"#, options: .regularExpression)
-        else { return nil }
-        let uuid = String(html[range]).replacingOccurrences(of: "uuid=",
-                                                            with: "")
+        var uuid = ""
+        for pattern in [#"/connect/qrcode/([A-Za-z0-9_-]+)"#,
+                        #"uuid=([A-Za-z0-9_-]+)"#] {
+            if let range = html.range(
+                of: pattern, options: .regularExpression) {
+                uuid = String(html[range])
+                    .components(separatedBy: "/").last ?? ""
+                uuid = uuid.replacingOccurrences(of: "uuid=",
+                                                 with: "")
+                if !uuid.isEmpty { break }
+            }
+        }
+        guard !uuid.isEmpty else { return nil }
         wxJar.cookies[key]?["mof_uuid"] = uuid
         return (key, "https://open.weixin.qq.com/connect/confirm?uuid=\(uuid)")
     }
@@ -7696,6 +7812,7 @@ enum QQLogin {
             }
             let uin = PJSON.str(payload["loginUin"] ?? payload["uin"])
             if !uin.isEmpty { merged["uin"] = uin }
+            merged["tmeLoginType"] = "1"
             wxJar.cookies[key] = nil
             if let account = await QQDirect.account(cookies: merged) {
                 return (3, account)

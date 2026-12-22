@@ -10694,8 +10694,8 @@ struct LoginSheet: View {
             }
             .onAppear {
                 if method.isEmpty {
+                    // 只设值，onChange 会 start，避免双开两张二维码
                     method = ProviderAPI.loginMethods(platform).first ?? ""
-                    start()
                 }
             }
             .onDisappear { pollTask?.cancel() }
@@ -10890,19 +10890,31 @@ struct LoginSheet: View {
 struct WebLoginView: UIViewRepresentable {
     let platform: String
     let onCookies: ([String: String]) -> Void
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         var parent: WebLoginView
         var sent = false
+        var lastHash = ""
+        var lastSentAt = Date.distantPast
+        // QQ 登录点开是弹窗，WKWebView 默认拦掉，
+        // 不接住就在本页打开，登录页永远出不来
+        func webView(_ webView: WKWebView,
+                     createWebViewWith configuration: WKWebViewConfiguration,
+                     for navigationAction: WKNavigationAction,
+                     windowFeatures: WKWindowFeatures) -> WKWebView? {
+            if let url = navigationAction.request.url {
+                webView.load(URLRequest(url: url))
+            }
+            return nil
+        }
         init(_ parent: WebLoginView) { self.parent = parent }
         func webView(_ webView: WKWebView,
                      didFinish navigation: WKNavigation!) {
             check(webView)
         }
         func check(_ webView: WKWebView) {
-            guard !sent else { return }
             webView.configuration.websiteDataStore.httpCookieStore
                 .getAllCookies { [weak self] cookies in
-                    guard let self, !self.sent else { return }
+                    guard let self else { return }
                     var jar: [String: String] = [:]
                     for cookie in cookies {
                         let domain = cookie.domain.trimmingCharacters(
@@ -10936,6 +10948,16 @@ struct WebLoginView: UIViewRepresentable {
                     default: ready = false
                     }
                     if ready {
+                        // 校验失败不锁死：cookie 变了或隔 15 秒再送一次
+                        let hash = jar.keys.sorted()
+                            .map { "\($0)=\(jar[$0] ?? "")" }
+                            .joined(separator: ";")
+                        let stale = Date().timeIntervalSince(
+                            self.lastSentAt) > 15
+                        guard hash != self.lastHash || stale
+                        else { return }
+                        self.lastHash = hash
+                        self.lastSentAt = Date()
                         self.sent = true
                         DispatchQueue.main.async {
                             self.parent.onCookies(jar)
@@ -10948,14 +10970,16 @@ struct WebLoginView: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
+        config.preferences.javaScriptCanOpenWindowsAutomatically = true
         let view = WKWebView(frame: .zero, configuration: config)
         view.navigationDelegate = context.coordinator
+        view.uiDelegate = context.coordinator
         view.customUserAgent =
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
         let address: String
         switch platform {
         case "netease": address = "https://music.163.com/m/login"
-        case "qq": address = "https://y.qq.com/"
+        case "qq": address = "https://y.qq.com/n/ryqq/profile"
         case "qishui": address = "https://www.qishui.com/"
         default: address = "about:blank"
         }
@@ -10964,7 +10988,6 @@ struct WebLoginView: UIViewRepresentable {
         }
         // 登录后页面不一定整页跳转，定时查一次 cookie
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { timer in
-            if context.coordinator.sent { timer.invalidate(); return }
             context.coordinator.check(view)
         }
         return view
