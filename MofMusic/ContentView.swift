@@ -1263,9 +1263,9 @@ struct PlayerCover: View {
     }
 }
 
-/// 歌曲封面：按设置里的播放音源匹配。原歌是所选源的直接摆，
-/// 不是就后台去所选源认同一首拿封面，认到才摆，认不到空着，
-/// 不拿没选的源的封面顶。换源自动重配。
+/// 歌曲封面只接当前音源：这首歌自带的直接摆，没封面
+/// 就后台去它自己那个平台认同一首拿，认不到空着，
+/// 不拿别的平台的封面顶。
 struct SongCoverImage: View {
     @EnvironmentObject var state: AppState
     let song: Song
@@ -1281,8 +1281,7 @@ struct SongCoverImage: View {
     }
     private var shownURL: String {
         if resolvedKey == taskKey { return resolved }
-        return state.selectedSources.contains(song.source)
-            ? song.cover : ""
+        return song.cover
     }
     var body: some View {
         CoverImage(url: shownURL, size: size,
@@ -1653,8 +1652,8 @@ private struct QueueCoverImage: View {
     }
 }
 
-/// 播放列表行封面按播放音源匹配：原歌是所选源直接摆，
-/// 不是就后台认同一首拿所选源封面。只吃摆好的值，
+/// 播放列表行封面只接当前音源：自带的直接摆，没封面
+/// 后台去它自己那个平台认。只吃摆好的值，
 /// 不观察全局状态，滑动帧率不受影响。
 private struct QueueSongCoverImage: View {
     let song: Song
@@ -1664,8 +1663,7 @@ private struct QueueSongCoverImage: View {
     private var taskKey: String { song.key + "|" + sourceSignature }
     private var shownURL: String {
         if resolvedKey == taskKey { return resolved }
-        return sourceSignature.split(separator: ",")
-            .contains(Substring(song.source)) ? song.cover : ""
+        return song.cover
     }
     var body: some View {
         QueueCoverImage(url: shownURL)

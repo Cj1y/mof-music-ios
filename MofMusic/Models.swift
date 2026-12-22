@@ -608,17 +608,14 @@ private static var appleToken: (value: String, exp: Date)?
 private static var neteaseGuest: (value: String, exp: Date)?
 private static let dynLock = NSLock()
 
-/// 动态封面地址：不管这首歌从哪个平台播，都去各平台找同一首的
-/// 动态封面——网易云（歌曲级，游客身份）、QQ 音乐（专辑级）、
-/// Apple Music（专辑级）三路一起找，认准同一首才用，
-/// 本平台的优先。酷我/酷狗/Spotify 没有匿名能拿的动态封面
-/// （酷狗只有它自己 App 本机缓存，Spotify 要登录 Cookie），
-/// 不硬凑。对不上、没有，就回空，播放页照旧静态封面。
+/// 动态封面只接当前音源：这首歌是哪个平台的，就只去
+/// 那个平台找动态封面——网易云（歌曲级，游客身份）、
+/// QQ 音乐（专辑级）。其他平台（酷狗/汽水/波点/旧酷我）
+/// 没有就回空，播放页照旧静态封面，不去别的平台凑。
 /// 网易云地址约半小时过期、QQ 约 6 小时，所以拿到只缓存 20 分钟，
 /// 没拿到缓存 6 小时免得每首反复问。
 static func dynamicCover(song: Song) async -> String {
-let enabled = enabledSources
-let key = enabled.joined(separator: ",") + "|" + song.title
+let key = song.source + "|" + song.title
     + "|" + song.artist
 dynLock.lock()
 if let hit = dynCoverCache[key], hit.until > Date() {
@@ -626,25 +623,15 @@ dynLock.unlock()
 return hit.url
 }
 dynLock.unlock()
-// 只去设置里选了的播放音源找；三个都开时才带 Apple Music
-// （它不在播放音源选项里，单选/多选子集时不越界拿封面）
-async let neTask: String = enabled.contains("netease")
-    ? await neteaseDynamicCover(song: song) : ""
-async let qqTask: String = enabled.contains("qq")
-    ? await qqDynamicCover(song: song) : ""
-async let appleTask: String = enabled.contains("netease") && enabled.contains("qq")
-    ? await appleDynamicCover(title: song.title,
-                              artist: song.artist) : ""
-let found: [String: String] = ["netease": await neTask,
-"qq": await qqTask,
-"apple": await appleTask]
-var order = song.source == "qq"
-    ? ["qq", "netease", "apple"] : ["netease", "qq", "apple"]
-order = order.filter {
-    $0 == "apple" ? enabled.contains("netease") && enabled.contains("qq")
-                  : enabled.contains($0)
+let url: String
+switch song.source {
+case "netease":
+    url = await neteaseDynamicCover(song: song)
+case "qq":
+    url = await qqDynamicCover(song: song)
+default:
+    url = ""
 }
-let url = order.compactMap { found[$0] }.first { !$0.isEmpty } ?? ""
 dynLock.lock()
 dynCoverCache[key] = (url, Date().addingTimeInterval(
 url.isEmpty ? 6 * 3600 : 20 * 60))
@@ -680,16 +667,15 @@ private static var matchedCoverInflight: [String: Task<String, Never>] = [:]
 private static let matchedCoverLock = NSLock()
 private static let matchedCoverGate = SourceMatchGate(limit: 4)
 
-/// 这首歌在所选播放音源里的封面。原歌就是所选源的直接用；
-/// 不是就去所选源严格认同一首拿封面，认不到回空（不拿
-/// 没选的源的封面顶）。列表一屏很多行，同时只搜 4 首，
+/// 封面只接当前音源：这首歌自带的封面直接用；没封面
+/// 就只去它自己那个平台严格认同一首拿封面，认不到回空，
+/// 不去别的平台凑。列表一屏很多行，同时只搜 4 首，
 /// 认过的记内存，滑回去不重搜。
 static func matchedCover(song: Song) async -> String {
-    if sourceEnabled(song.source), !song.cover.isEmpty {
+    if !song.cover.isEmpty {
         return song.cover
     }
-    let enabled = enabledSources
-    let key = enabled.joined(separator: ",") + "|" + song.key
+    let key = song.key
         + "|" + song.title + "|" + song.artist
         + "|" + String(song.durationMs)
     matchedCoverLock.lock()
@@ -703,8 +689,7 @@ static func matchedCover(song: Song) async -> String {
     }
     let task = Task<String, Never> {
         await matchedCoverGate.acquire()
-        let cover = await searchMatchedCover(song: song,
-                                             enabled: enabled)
+        let cover = await searchMatchedCover(song: song)
         await matchedCoverGate.release()
         matchedCoverLock.lock()
         matchedCoverCache[key] = cover
@@ -717,36 +702,20 @@ static func matchedCover(song: Song) async -> String {
     return await task.value
 }
 
-private static func searchMatchedCover(song: Song,
-                                       enabled: [String]) async -> String {
-    let found: [String: String] = await withTaskGroup(
-        of: (String, String).self) { group in
-        for source in enabled {
-            group.addTask {
-                if song.source == source, !song.cover.isEmpty {
-                    return (source, song.cover)
-                }
-                let hits = await search(song.artist + " " + song.title,
-                                        source: source, timeout: 6)
-                let candidates = hits.filter {
-                    dynSameSong($0, as: song) && !$0.cover.isEmpty
-                }.sorted {
-                    let a = song.durationMs > 0 && $0.durationMs > 0
-                        ? abs(song.durationMs - $0.durationMs) : Int.max
-                    let b = song.durationMs > 0 && $1.durationMs > 0
-                        ? abs(song.durationMs - $1.durationMs) : Int.max
-                    return a < b
-                }
-                return (source, candidates.first?.cover ?? "")
-            }
-        }
-        var out: [String: String] = [:]
-        for await (source, cover) in group { out[source] = cover }
-        return out
+private static func searchMatchedCover(song: Song) async -> String {
+    // 只搜当前音源这一个平台
+    let hits = await search(song.artist + " " + song.title,
+                            source: song.source, timeout: 6)
+    let candidates = hits.filter {
+        dynSameSong($0, as: song) && !$0.cover.isEmpty
+    }.sorted {
+        let a = song.durationMs > 0 && $0.durationMs > 0
+            ? abs(song.durationMs - $0.durationMs) : Int.max
+        let b = song.durationMs > 0 && $1.durationMs > 0
+            ? abs(song.durationMs - $1.durationMs) : Int.max
+        return a < b
     }
-    // 封面优先网易云、QQ、酷我（enabled 本来就是这个顺序）
-    return enabled.compactMap { found[$0] }
-        .first { !$0.isEmpty } ?? ""
+    return candidates.first?.cover ?? ""
 }
 
 /// 播放音源变了：旧源备好的地址/动态封面不能再用，
