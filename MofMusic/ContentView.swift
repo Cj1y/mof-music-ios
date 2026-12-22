@@ -1288,12 +1288,21 @@ struct SongCoverImage: View {
                    cornerRadius: cornerRadius, onDark: onDark,
                    maxPixelCap: maxPixelCap, minPixel: minPixel)
             .task(id: taskKey) {
-                guard shownURL.isEmpty else { return }
-                try? await Task.sleep(nanoseconds: 300_000_000)
+                // 没封面、或 Apple 资料库记号抽不到真图，
+                // 都去它自己平台补；记号摆着不等于有图，
+                // 以前只认空封面，云端歌就一直灰
+                let needFill = shownURL.isEmpty
+                    || AppleDirect.isLibraryCover(shownURL)
+                guard needFill else { return }
+                if shownURL.isEmpty {
+                    try? await Task.sleep(
+                        nanoseconds: 300_000_000)
+                }
                 guard !Task.isCancelled else { return }
                 let key = taskKey
                 let cover = await API.matchedCover(song: song)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !cover.isEmpty
+                else { return }
                 resolved = cover
                 resolvedKey = key
             }
@@ -1691,14 +1700,19 @@ private struct QueueSongCoverImage: View {
     var body: some View {
         QueueCoverImage(url: shownURL)
             .task(id: taskKey) {
-                // 封面已经摆着就不用再认一遍；没封面要去
-                // 其他源认的，等行停稳再认，打开/快滑不刷搜索
-                guard shownURL.isEmpty else { return }
+                // 真封面摆着不用再认；没封面、或 Apple
+                // 资料库记号抽不到真图，都去补。记号不等于
+                // 有图，以前只认空封面，歌单内就全灰。
+                // 等行停稳再认，打开/快滑不刷搜索。
+                let needFill = shownURL.isEmpty
+                    || AppleDirect.isLibraryCover(shownURL)
+                guard needFill else { return }
                 try? await Task.sleep(nanoseconds: 300_000_000)
                 guard !Task.isCancelled else { return }
                 let key = taskKey
                 let cover = await API.matchedCover(song: song)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !cover.isEmpty
+                else { return }
                 resolved = cover
                 resolvedKey = key
             }
@@ -2167,21 +2181,32 @@ struct HomeView: View {
                 firstCover[artist] = song.cover
             }
         }
+        // 别一首凑一张卡：这个歌手自己至少 3 首、
+        // 整张混单至少 8 首才摆，不够就不摆这张，
+        // 不拿一首歌冒充「与类似艺人」
         let ranked = counts.sorted {
             $0.value != $1.value ? $0.value > $1.value
                 : $0.key < $1.key
-        }.prefix(3)
+        }.filter { $0.value >= 3 }.prefix(3)
         return ranked.compactMap { artist, _ in
             var seen = Set<String>()
             var songs: [Song] = []
+            // 先摆这个歌手自己的，再用常听池补类似艺人
             for song in likedCardSongs + recommend
-            where song.artist.contains(artist)
-                    || songs.count >= 8 {
+            where song.artist.contains(artist) {
                 guard seen.insert(song.key).inserted else { continue }
                 songs.append(song)
                 if songs.count >= 30 { break }
             }
-            return songs.isEmpty ? nil : (artist, songs)
+            if songs.count < 30 {
+                for song in likedCardSongs + recommend {
+                    guard seen.insert(song.key).inserted
+                    else { continue }
+                    songs.append(song)
+                    if songs.count >= 30 { break }
+                }
+            }
+            return songs.count >= 8 ? (artist, songs) : nil
         }
     }
     @ViewBuilder
@@ -2202,7 +2227,8 @@ struct HomeView: View {
                             title: "\(mix.artist)与类似艺人",
                             subtitle: mix.songs.prefix(3)
                                 .map(\.title).joined(separator: "、"),
-                            cover: mix.songs.first?.cover ?? "")
+                            cover: mix.songs.first?.cover ?? "",
+                            song: mix.songs.first)
                     }
                     .buttonStyle(.plain)
                 }
@@ -2226,7 +2252,8 @@ struct HomeView: View {
                             subtitle: likedCardSongs.isEmpty
                                 ? "Apple Music"
                                 : "\(likedCardSongs.count) 首",
-                            cover: likedCardCover)
+                            cover: likedCardCover,
+                            song: likedCardSongs.first)
                     }
                     .buttonStyle(.plain)
                 }
@@ -2245,7 +2272,9 @@ struct HomeView: View {
                     }
                     .buttonStyle(.plain)
                 }
-                if !recommend.isEmpty {
+                // 热门大卡也别一首凑：够 8 首才摆大卡，
+                // 不够只在下面为你推荐里摆歌曲卡
+                if recommend.count >= 8 {
                     NavigationLink {
                         SongListView(
                             title: "热门歌曲",
@@ -2259,7 +2288,8 @@ struct HomeView: View {
                             subtitle: recommend.prefix(3)
                                 .map(\.artist)
                                 .joined(separator: "、"),
-                            cover: recommend.first?.cover ?? "")
+                            cover: recommend.first?.cover ?? "",
+                            song: recommend.first)
                     }
                     .buttonStyle(.plain)
                 }
@@ -2298,7 +2328,8 @@ struct HomeView: View {
                         } label: {
                             appleSquareCard(title: song.title,
                                             subtitle: song.artist,
-                                            cover: song.cover)
+                                            cover: song.cover,
+                                            song: song)
                         }
                         .buttonStyle(.plain)
                     }
@@ -2344,7 +2375,8 @@ struct HomeView: View {
                         } label: {
                             appleSquareCard(title: song.title,
                                             subtitle: song.artist,
-                                            cover: song.cover)
+                                            cover: song.cover,
+                                            song: song)
                         }
                         .buttonStyle(.plain)
                     }
@@ -2372,12 +2404,23 @@ struct HomeView: View {
     }
     private func appleLargeCard(eyebrow: String, title: String,
                                 subtitle: String,
-                                cover: String) -> some View {
+                                cover: String,
+                                song: Song? = nil) -> some View {
         ZStack(alignment: .bottomLeading) {
-            CoverImage(url: cover, size: 386, cornerRadius: 18)
-                .frame(width: 254, height: 386)
-                .clipShape(RoundedRectangle(
-                    cornerRadius: 18, style: .continuous))
+            // 有代表歌曲就走补封面那条路：资料库记号
+            // 抽不到图时去 Apple 目录补，不灰卡
+            Group {
+                if let song {
+                    SongCoverImage(song: song, size: 386,
+                                   cornerRadius: 18)
+                } else {
+                    CoverImage(url: cover, size: 386,
+                               cornerRadius: 18)
+                }
+            }
+            .frame(width: 254, height: 386)
+            .clipShape(RoundedRectangle(
+                cornerRadius: 18, style: .continuous))
             LinearGradient(
                 stops: [
                     .init(color: .clear, location: 0.42),
@@ -2425,12 +2468,21 @@ struct HomeView: View {
         .shadow(color: .black.opacity(0.10), radius: 12, y: 6)
     }
     private func appleSquareCard(title: String, subtitle: String,
-                                 cover: String) -> some View {
+                                 cover: String,
+                                 song: Song? = nil) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            CoverImage(url: cover, size: 150, cornerRadius: 12)
-                .frame(width: 150, height: 150)
-                .clipShape(RoundedRectangle(
-                    cornerRadius: 12, style: .continuous))
+            Group {
+                if let song {
+                    SongCoverImage(song: song, size: 150,
+                                   cornerRadius: 12)
+                } else {
+                    CoverImage(url: cover, size: 150,
+                               cornerRadius: 12)
+                }
+            }
+            .frame(width: 150, height: 150)
+            .clipShape(RoundedRectangle(
+                cornerRadius: 12, style: .continuous))
             Text(title)
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(G.ink)
@@ -2886,6 +2938,12 @@ struct SongListView: View {
                 VStack(spacing: 10) {
                     if let localCoverId {
                         LocalCoverImage(playlistId: localCoverId, fallbackURL: cover, size: 180)
+                    } else if (cover.isEmpty
+                        || AppleDirect.isLibraryCover(cover)),
+                        let first = songs.first {
+                        // 头图记号抽不到真图就用第一首补封面，
+                        // 不摆灰头图
+                        SongCoverImage(song: first, size: 180)
                     } else {
                         CoverImage(url: cover, size: 180)
                     }

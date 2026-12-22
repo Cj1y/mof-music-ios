@@ -708,7 +708,20 @@ private static let matchedCoverGate = SourceMatchGate(limit: 4)
 /// 认过的记内存，滑回去不重搜。
 static func matchedCover(song: Song) async -> String {
     if !song.cover.isEmpty {
-        return song.cover
+        // Apple 资料库记号不等于真有图：云端歌没下载时
+        // artwork 抽出来是空，记号摆着界面就一直灰，
+        // 还以为有封面不去补。验到真图才算有，
+        // 抽不到就往下走 Apple 目录补封面。
+        if AppleDirect.isLibraryCover(song.cover) {
+            let ref = song.cover
+            let hasData = await Task.detached(
+                priority: .userInitiated) {
+                AppleDirect.libraryCoverData(ref: ref) != nil
+            }.value
+            if hasData { return song.cover }
+        } else {
+            return song.cover
+        }
     }
     let key = song.key
         + "|" + song.title + "|" + song.artist
@@ -738,12 +751,40 @@ static func matchedCover(song: Song) async -> String {
 }
 
 private static func searchMatchedCover(song: Song) async -> String {
-    // Apple 的歌先抓资料库里同一首的封面，不用去公开目录搜
-    if song.source == "apple",
-       let item = AppleDirect.libraryMatch(title: song.title,
-                                           artist: song.artist) {
-        let ref = AppleDirect.coverRef(for: item)
-        if !ref.isEmpty { return ref }
+    if song.source == "apple" {
+        // 先按歌曲编号去 Apple 目录拿这首自己的封面：
+        // 编号对上就是同一首，不用认歌名歌手，
+        // 云端歌资料库抽不到图时就靠这条补。
+        // 大陆区目录是空的，catalogCovers 会换港/台/美查。
+        if !song.remoteId.isEmpty,
+           song.remoteId.allSatisfy({ $0.isNumber }),
+           let cover = await AppleDirect.catalogCovers(
+               storeIds: [song.remoteId])[song.remoteId],
+           !cover.isEmpty {
+            return cover
+        }
+        // 资料库里同一首的封面，验到真图才用，
+        // 只记记号抽不到图就是歌单里全灰的根子
+        if let item = AppleDirect.libraryMatch(
+            title: song.title, artist: song.artist) {
+            let ref = AppleDirect.coverRef(for: item)
+            if !ref.isEmpty {
+                let hasData = await Task.detached(
+                    priority: .userInitiated) {
+                    AppleDirect.libraryCoverData(ref: ref) != nil
+                }.value
+                if hasData { return ref }
+            }
+        }
+        // 没编号/编号查不到：去 Apple 目录严格认同一首，
+        // 账号地区查不到换港/台/美，不只查账号地区
+        if let hit = await AppleDirect.catalogMatch(
+            title: song.title, artist: song.artist,
+            durationMs: song.durationMs),
+           !hit.cover.isEmpty {
+            return hit.cover
+        }
+        return ""
     }
     // 只搜当前音源这一个平台
     let hits = await search(song.artist + " " + song.title,
@@ -6212,6 +6253,151 @@ enum AppleDirect {
         return nil
     }
 
+    /// 查封面用的地区顺序：账号地区在前，港/台/美兜底。
+    /// 大陆区公开目录搜歌/查编号都是空的（实测），
+    /// 只查账号地区封面永远补不到，所以大陆区直接跳过，
+    /// 封面是同一张图，哪个区查到都一样。
+    private static func coverRegions() async -> [String] {
+        var regions: [String] = []
+        for r in [await storefront(), "HK", "TW", "US"] {
+            if let r, !r.isEmpty, r.uppercased() != "CN",
+               !regions.contains(r.uppercased()) {
+                regions.append(r.uppercased())
+            }
+        }
+        return regions.isEmpty ? ["HK", "TW", "US"] : regions
+    }
+
+    /// 按歌曲编号批量去 Apple 目录拿封面：编号对上
+    /// 就是同一首自己的封面，不用认歌名歌手，
+    /// 一次查 100 首。歌单里几百首云端歌抽不到
+    /// 资料库图，全靠这条补齐，不一首一首搜。
+    static func catalogCovers(storeIds: [String]) async
+        -> [String: String] {
+        let ids = Array(Set(storeIds.filter {
+            !$0.isEmpty && $0.allSatisfy({ $0.isNumber })
+        }))
+        guard !ids.isEmpty else { return [:] }
+        var out: [String: String] = [:]
+        for region in await coverRegions() {
+            let missing = ids.filter { out[$0] == nil }
+            if missing.isEmpty { break }
+            for start in stride(from: 0, to: missing.count,
+                                by: 100) {
+                let chunk = Array(missing[start..<min(
+                    start + 100, missing.count)])
+                var comps = URLComponents(
+                    string: "https://itunes.apple.com/lookup")!
+                comps.queryItems = [
+                    URLQueryItem(name: "id",
+                                 value: chunk.joined(separator: ",")),
+                    URLQueryItem(name: "country", value: region),
+                ]
+                guard let url = comps.url,
+                      let (data, _) = try? await URLSession.shared
+                        .data(from: url),
+                      let obj = (try? JSONSerialization
+                        .jsonObject(with: data)) as? [String: Any],
+                      let results = obj["results"]
+                        as? [[String: Any]]
+                else { continue }
+                for r in results {
+                    guard let trackId = (r["trackId"] as? NSNumber)?
+                            .stringValue,
+                          let art = r["artworkUrl100"] as? String,
+                          !art.isEmpty else { continue }
+                    out[trackId] = art.replacingOccurrences(
+                        of: "100x100", with: "600x600")
+                }
+            }
+        }
+        return out
+    }
+
+    /// 没编号时去 Apple 目录严格认同一首拿封面，
+    /// 账号地区查不到换港/台/美（大陆区目录是空的）。
+    static func catalogMatch(title: String, artist: String,
+                             durationMs: Int) async -> Song? {
+        let primary = artist.components(separatedBy: "/").first?
+            .trimmingCharacters(in: .whitespaces) ?? artist
+        for region in await coverRegions() {
+            for term in ["\(title) \(primary)",
+                         "\(primary) \(title)", title]
+            where !term.trimmingCharacters(
+                in: .whitespaces).isEmpty {
+                let hits = await searchRegion(term, region: region)
+                if let hit = strictMatch(
+                    hits, title: title, artist: artist,
+                    durationMs: durationMs), !hit.cover.isEmpty {
+                    return hit
+                }
+            }
+        }
+        return nil
+    }
+
+    /// 一批 Apple 歌封面补齐：有编号的批量查目录换成
+    /// 真封面地址；没封面的按歌名+歌手去重后严格认
+    /// 同一首补（同专辑多首只搜一次）。资料库记号
+    /// 抽不到图的，界面那层还会再补，这里先把
+    /// 能批量拿到的全拿齐，打开歌单就不灰一片。
+    static func fillCovers(_ songs: [Song]) async -> [Song] {
+        guard songs.contains(where: { $0.source == "apple" })
+        else { return songs }
+        var out = songs
+        let byId = await catalogCovers(storeIds: out.compactMap {
+            $0.source == "apple" ? $0.remoteId : nil
+        })
+        for i in out.indices where out[i].source == "apple" {
+            if let cover = byId[out[i].remoteId],
+               !cover.isEmpty {
+                out[i].cover = cover
+            }
+        }
+        // 还没封面的：同一首歌名+歌手只搜一次，
+        // 最多搜 60 组，剩下的滑到哪行界面补哪行，
+        // 不为补封面把打开歌单拖住
+        var groups: [String: [Int]] = [:]
+        for i in out.indices
+        where out[i].source == "apple" && out[i].cover.isEmpty {
+            let key = hans(out[i].title).lowercased() + "|"
+                + hans(out[i].artist).lowercased()
+            groups[key, default: []].append(i)
+        }
+        let keys = Array(groups.keys.prefix(60))
+        guard !keys.isEmpty else { return out }
+        let found = await withTaskGroup(
+            of: (String, String).self) { group in
+            var running = 0
+            var next = 0
+            var acc: [String: String] = [:]
+            while next < keys.count || running > 0 {
+                while running < 4, next < keys.count {
+                    let key = keys[next]
+                    next += 1
+                    running += 1
+                    let sample = out[groups[key]!.first!]
+                    group.addTask {
+                        let hit = await catalogMatch(
+                            title: sample.title,
+                            artist: sample.artist,
+                            durationMs: sample.durationMs)
+                        return (key, hit?.cover ?? "")
+                    }
+                }
+                if let pair = await group.next() {
+                    running -= 1
+                    if !pair.1.isEmpty { acc[pair.0] = pair.1 }
+                }
+            }
+            return acc
+        }
+        for (key, cover) in found {
+            for i in groups[key] ?? [] { out[i].cover = cover }
+        }
+        return out
+    }
+
     static func searchHome() async -> (String, [Song], [Song]) {
         let region = (await storefront() ?? "US").lowercased()
         let address = "https://itunes.apple.com/\(region)/rss/topsongs/limit=25/json"
@@ -6293,9 +6479,12 @@ enum AppleDirect {
             }
         }
         let chart = await searchHome().1
+        // 主页卡封面先补齐再摆：资料库记号抽不到图
+        // 主页就灰卡，按编号批量查目录换真封面
+        let filledPersonal = await fillCovers(personal)
         var seen: Set<String> = []
         var out: [Song] = []
-        for song in personal + chart {
+        for song in filledPersonal + chart {
             let key = API.cleanTitlePublic(hans(song.title))
                 + "|" + hans(song.artist).lowercased()
             guard seen.insert(key).inserted else { continue }
@@ -6336,31 +6525,65 @@ enum AppleDirect {
         cover.hasPrefix("apple-cover://")
     }
 
+    /// 抽不到图的记号记下来：云端歌没下载时每行
+    /// 都查一遍资料库又慢又灰，记下失败直接走
+    /// Apple 目录补封面，十分钟后再试（下载了能恢复）。
+    private static var coverFailAt: [String: Date] = [:]
+    private static let coverFailLock = NSLock()
+
     /// 按记号从资料库抽封面图存进封面缓存，返回图数据。
     /// 本地已有直接用本地，不重抽（缓存了别动）。
     static func libraryCoverData(ref: String) -> Data? {
         guard isLibraryCover(ref) else { return nil }
         let key = "cover:" + ref
         if let data = DiskCache.cover.data(for: key) { return data }
-        guard authorizationStatus() == .authorized else { return nil }
+        coverFailLock.lock()
+        let failedAt = coverFailAt[ref]
+        coverFailLock.unlock()
+        if let failedAt,
+           Date().timeIntervalSince(failedAt) < 600 {
+            return nil
+        }
+        func fail() -> Data? {
+            coverFailLock.lock()
+            coverFailAt[ref] = Date()
+            coverFailLock.unlock()
+            return nil
+        }
+        guard authorizationStatus() == .authorized else {
+            return fail()
+        }
         let parts = ref.dropFirst("apple-cover://".count)
             .split(separator: "/")
         guard parts.count == 2, let pid = UInt64(parts[1])
-        else { return nil }
+        else { return fail() }
         let query = MPMediaQuery.songs()
         query.addFilterPredicate(MPMediaPropertyPredicate(
             value: NSNumber(value: pid),
             forProperty: parts[0] == "album"
                 ? MPMediaItemPropertyAlbumPersistentID
                 : MPMediaItemPropertyPersistentID))
-        guard let item = (query.items ?? [])
-                .first(where: { $0.artwork != nil }),
-              let image = item.artwork?.image(
-                at: CGSize(width: 600, height: 600)),
-              let jpg = image.jpegData(compressionQuality: 0.9)
-        else { return nil }
-        DiskCache.cover.store(data: jpg, for: key)
-        return jpg
+        // 同专辑多首挨个试，600 抽不到换原图尺寸/300，
+        // 一首抽不到不代表整张专辑都抽不到
+        for item in (query.items ?? [])
+        where item.artwork != nil {
+            guard let artwork = item.artwork else { continue }
+            for size in [CGSize(width: 600, height: 600),
+                         artwork.bounds.size,
+                         CGSize(width: 300, height: 300)]
+            where size.width > 0 && size.height > 0 {
+                if let image = artwork.image(at: size),
+                   let jpg = image.jpegData(
+                       compressionQuality: 0.9) {
+                    DiskCache.cover.store(data: jpg, for: key)
+                    coverFailLock.lock()
+                    coverFailAt[ref] = nil
+                    coverFailLock.unlock()
+                    return jpg
+                }
+            }
+        }
+        return fail()
     }
 
     /// 切到 Apple 马上同步：所有歌单里歌曲的封面后台
@@ -6382,10 +6605,39 @@ enum AppleDirect {
                 coverSyncLock.unlock()
             }
             guard authorizationStatus() == .authorized else { return }
+            let collections = MPMediaQuery.playlists()
+                .collections ?? []
+            // 先按编号批量查目录封面下载存本地：
+            // 云端歌资料库抽不到图，目录这份才是真图，
+            // 存下后列表/播放页/断网都直接读本地
+            let storeIds = collections.flatMap { $0.items }
+                .map(\.playbackStoreID)
+                .filter { !$0.isEmpty }
+            let byId = await catalogCovers(storeIds: storeIds)
+            var seenURL: Set<String> = []
+            var downloaded = 0
+            for cover in byId.values
+            where seenURL.insert(cover).inserted {
+                let key = "cover:" + cover
+                if DiskCache.cover.peekURL(for: key) != nil {
+                    continue
+                }
+                guard let url = URL(string: cover),
+                      let (raw, resp) = try? await URLSession
+                        .shared.data(from: url),
+                      (resp as? HTTPURLResponse)?.statusCode == 200,
+                      !raw.isEmpty else { continue }
+                DiskCache.cover.store(data: raw, for: key)
+                downloaded += 1
+                if downloaded % 20 == 0 {
+                    try? await Task.sleep(
+                        nanoseconds: 200_000_000)
+                }
+            }
+            // 没编号/目录查不到的，再从资料库抽
             var seen: Set<String> = []
             var done = 0
-            for collection in MPMediaQuery.playlists()
-                .collections ?? [] {
+            for collection in collections {
                 for item in collection.items {
                     let ref = coverRef(for: item)
                     guard !ref.isEmpty,
@@ -6409,16 +6661,27 @@ enum AppleDirect {
     /// 先验资料库真图，抽不到就去 Apple 目录严格认
     /// 歌单里同一首拿它的封面（还是 Apple 自己的封面）。
     private static func playlistCover(
-        items: [MPMediaItem]) async -> String {
+        items: [MPMediaItem],
+        byId: [String: String]) async -> String {
+        // 先用批量按编号查到的目录封面：第一首有图的
+        // 就用它，不抽资料库、不搜歌
+        for item in items.prefix(12) {
+            if let cover = byId[item.playbackStoreID],
+               !cover.isEmpty {
+                return cover
+            }
+        }
         for item in items.prefix(8) {
             let ref = coverRef(for: item)
             if !ref.isEmpty, libraryCoverData(ref: ref) != nil {
                 return ref
             }
         }
+        // 还没有就去 Apple 目录严格认同一首，
+        // 换港/台/美查，不只查账号地区（大陆区是空的）
         for item in items.prefix(5) {
             guard let title = item.title, !title.isEmpty,
-                  let hit = await accountRegionMatch(
+                  let hit = await catalogMatch(
                     title: title, artist: item.artist ?? "",
                     durationMs: Int(item.playbackDuration * 1000)),
                   !hit.cover.isEmpty else { continue }
@@ -6446,6 +6709,11 @@ enum AppleDirect {
                     accountId: account.id, subtitle: "Apple Music")
                 return (index, info, collection.items)
             }
+        // 所有歌单前几首的编号一次批量查目录封面，
+        // 切到 Apple 歌单封面马上出，不一单搜一遍
+        let byId = await catalogCovers(storeIds: bases.flatMap {
+            $0.2.prefix(12).map(\.playbackStoreID)
+        })
         // 每个歌单封面并行抓，切到 Apple 马上有图，
         // 不一个歌单一个歌单排队等
         return await withTaskGroup(
@@ -6453,7 +6721,8 @@ enum AppleDirect {
             for (index, info, items) in bases {
                 group.addTask {
                     var info = info
-                    info.cover = await playlistCover(items: items)
+                    info.cover = await playlistCover(
+                        items: items, byId: byId)
                     return (index, info)
                 }
             }
@@ -6471,7 +6740,9 @@ enum AppleDirect {
         guard let found = collections.first(where: {
             ($0 as? MPMediaPlaylist)?.persistentID == pid
         }) else { return [] }
-        return found.items.map { song(from: $0) }
+        // 歌单内封面先批量补齐再摆：云端歌资料库
+        // 抽不到图，只记记号打开就是全灰
+        return await fillCovers(found.items.map { song(from: $0) })
     }
 
     static func song(from item: MPMediaItem) -> Song {
