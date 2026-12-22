@@ -4172,8 +4172,21 @@ struct SettingsView: View {
 
             if player.isPlaying { player.toggle() }
             let system = MPMusicPlayerController.systemMusicPlayer
+            // 先停掉系统原来的队列再换歌：编号在她账号地区
+            // 播不了时，系统会接着播原来的歌，看着像播错歌
+            // （搜《晴天》播成《回到过去》就是这样）。
+            system.stop()
             system.setQueue(with: [trackId])
             lines.append("播放：加载中"); show()
+            let prepError = await withCheckedContinuation {
+                (cont: CheckedContinuation<Error?, Never>) in
+                system.prepareToPlay { cont.resume(returning: $0) }
+            }
+            if let prepError {
+                lines[lines.count - 1] =
+                    "播放：加载失败（\(prepError.localizedDescription)）"
+                show(); return
+            }
             system.play()
             // 等系统真播起来再核对：正在播的歌名和选的
             // 对不上就摆明说，编号跨地区串歌也能看出来
@@ -4200,7 +4213,11 @@ struct SettingsView: View {
                     == cleanWant
                 lines.append("系统正在播：\(now.title ?? "") - "
                              + "\(now.artist ?? "")"
-                             + (same ? "" : "（和选的不一样）"))
+                             + (same ? "" : "（和选的不一样，已停）"))
+                // 播的不是选的就停掉，不让错歌接着响
+                if !same, system.playbackState == .playing {
+                    system.stop()
+                }
             }
             show()
         } catch {
