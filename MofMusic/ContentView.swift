@@ -10652,27 +10652,29 @@ struct LoginSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    Picker("登录方式", selection: $method) {
-                        ForEach(ProviderAPI.loginMethods(platform),
-                                id: \.self) { m in
-                            Text(m).tag(m)
+                    if ProviderAPI.loginMethods(platform).count > 1 {
+                        Picker("登录方式", selection: $method) {
+                            ForEach(ProviderAPI.loginMethods(platform),
+                                    id: \.self) { m in
+                                Text(m).tag(m)
+                            }
                         }
+                        .pickerStyle(.segmented)
+                        .onChange(of: method) { _ in start() }
                     }
-                    .pickerStyle(.segmented)
-                    .onChange(of: method) { _ in start() }
                     if platform == "apple" {
                         appleArea
-                    } else if method.contains("扫码") {
-                        qrArea
-                    } else if method == "短信登录" {
-                        smsArea
-                    } else if method == "网页登录" {
+                    } else if method == "网页扫码" || method == "网页登录" {
                         WebLoginView(platform: platform) { cookies in
                             finish(cookies: cookies)
                         }
                         .frame(height: 520)
                         .clipShape(RoundedRectangle(cornerRadius: 20,
                                                     style: .continuous))
+                    } else if method.contains("扫码") {
+                        qrArea
+                    } else if method == "短信登录" {
+                        smsArea
                     } else {
                         cookieArea
                     }
@@ -10824,7 +10826,7 @@ struct LoginSheet: View {
     private func start() {
         pollTask?.cancel()
         error = ""
-        guard method.contains("扫码") else { return }
+        guard method.contains("扫码"), method != "网页扫码" else { return }
         qrURL = ""; qrStatus = ""
         let currentMethod = method
         pollTask = Task {
