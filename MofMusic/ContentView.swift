@@ -2176,6 +2176,12 @@ struct HomeView: View {
                 .onChange(of: state.homeMode) { _ in Task { await load() } }
                 .onChange(of: state.homeRecommendMode) { _ in
                     recommendSeenKeys = []
+                    // 切到无限马上截到 30 首，
+                    // 不留每日那份的 32 首在主页上
+                    if state.homeRecommendMode == "无限",
+                       recommend.count > 30 {
+                        recommend = Array(recommend.prefix(30))
+                    }
                     Task { await load() }
                 }
             }
@@ -2441,6 +2447,13 @@ struct HomeView: View {
         appleRecommendMoreBusy = true
         defer { appleRecommendMoreBusy = false }
         let currentKeys = Set(recommend.map(\.key))
+        // 同一首换个音源 key 就变了，只认 key 会把
+        // 刚摆过的歌又摆回来；歌名+歌手一起认
+        func identity(_ song: Song) -> String {
+            API.cleanTitlePublic(song.title).lowercased()
+                + "|" + song.artist.lowercased()
+        }
+        let currentIds = Set(recommend.map(identity))
         func fetch(excluding: Set<String>) async -> [Song] {
             if appleActive {
                 return await AppleDirect.homeRecommend(
@@ -2467,14 +2480,36 @@ struct HomeView: View {
                 recommendSeenKeys = []
             }
         }
-        guard state.homeRecommendMode == "无限",
-              !more.isEmpty else { return }
+        guard state.homeRecommendMode == "无限" else { return }
         var seen = Set<String>()
-        let batch = Array(more.filter {
+        var batch = Array(more.filter {
             !currentKeys.contains($0.key)
-                && seen.insert($0.key).inserted
+                && !currentIds.contains(identity($0))
+                && seen.insert(identity($0)).inserted
         }.prefix(30))
-        guard !batch.isEmpty else { return }
+        if batch.count < 30 {
+            // 新批拿不够（甚至一首没拿到）也不能把旧的
+            // 32 首原样留着：用手边真歌池子补满 30，
+            // 整批换掉，下拉永远换一批、永远 30 首
+            let pool = dailySongs + radarSongs + roamSongs
+                + similarSongs + accountLikedSongs + likedSongs
+                + state.favorites + state.recent
+            for song in pool.shuffled() {
+                if batch.count >= 30 { break }
+                guard !currentKeys.contains(song.key),
+                      !currentIds.contains(identity(song)),
+                      seen.insert(identity(song)).inserted
+                else { continue }
+                batch.append(song)
+            }
+        }
+        guard !batch.isEmpty else {
+            // 实在没歌可换，也先截到 30，不摆 32
+            if recommend.count > 30 {
+                recommend = Array(recommend.prefix(30))
+            }
+            return
+        }
         recommendSeenKeys.formUnion(currentKeys)
         recommendSeenKeys.formUnion(batch.map(\.key))
         recommend = batch
@@ -2995,6 +3030,12 @@ struct HomeView: View {
         return clean.sorted { $0.key.hashValue < $1.key.hashValue }
     }
     private func load() async {
+        // 无限模式主页永远 30 首：缓存里留着每日那份
+        // 32 首也先截掉，不等下拉才变
+        if state.homeRecommendMode == "无限",
+           recommend.count > 30 {
+            recommend = Array(recommend.prefix(30))
+        }
         // 主页模式存了怪值、或选的歌单被删了，就回到推荐，
         // 不让主页整页消失；同步歌单还没同步回来时先留着等
         let mode = state.homeMode
@@ -3098,8 +3139,9 @@ struct HomeView: View {
                 let fresh = await freshDefault
                 guard state.uid == uid else { return }
                 if !fresh.isEmpty {
-                    recommend = fresh
-                    HomeCache.saveRecommend(fresh, uid: uid)
+                    recommend = state.homeRecommendMode == "无限"
+                        ? Array(fresh.prefix(30)) : fresh
+                    HomeCache.saveRecommend(recommend, uid: uid)
                 }
             } else {
                 // 新拿的我喜欢为空就用缓存那份算风格，
@@ -3197,6 +3239,9 @@ struct SongListView: View {
     // 列表和点歌队列会一直停在旧缓存那版
     let songs: [Song]
     var numbered = false
+    // 歌单页顶部左对齐：封面、歌单名、首数、播放全部都靠左；
+    // 艺人页照旧居中，不跟着改
+    var headerLeading = true
     var loading = false
     var onRetry: (() -> Void)? = nil
     @Binding var showPlayer: Bool
@@ -3204,7 +3249,8 @@ struct SongListView: View {
         ScrollViewReader { proxy in
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                VStack(spacing: 10) {
+                VStack(alignment: headerLeading ? .leading : .center,
+                       spacing: 10) {
                     if let localCoverId {
                         LocalCoverImage(playlistId: localCoverId, fallbackURL: cover, size: 180)
                     } else if (cover.isEmpty
@@ -3217,7 +3263,8 @@ struct SongListView: View {
                         CoverImage(url: cover, size: 180)
                     }
                     Text(title).font(.title3.bold()).foregroundStyle(G.ink)
-                        .lineLimit(2).multilineTextAlignment(.center)
+                        .lineLimit(2)
+                        .multilineTextAlignment(headerLeading ? .leading : .center)
                     Text("\(songs.count) 首").font(.caption).foregroundStyle(G.inkSoft)
                     Button {
                         player.play(songs: sortedSongs, startAt: 0); showPlayer = true
@@ -3233,7 +3280,8 @@ struct SongListView: View {
                     .tint(G.ink)
                     .systemGlassButton(prominent: true).disabled(songs.isEmpty)
                 }
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: .infinity,
+                       alignment: headerLeading ? .leading : .center)
                 .padding(.top, 14).padding(.bottom, 6)
                 if !songs.isEmpty {
                     SystemSearchBar(text: $query,
@@ -3871,7 +3919,7 @@ struct PlaylistsView: View {
     private func groupHead(_ title: String) -> some View {
         Text(title)
             .font(.system(size: 13)).foregroundStyle(G.inkSoft)
-            .padding(.leading, 16).padding(.top, 22).padding(.bottom, 8)
+            .padding(.top, 22).padding(.bottom, 8)
     }
     private func groupCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         VStack(spacing: 0) { content() }
@@ -4020,6 +4068,7 @@ struct ArtistView: View {
     var body: some View {
         // 有缓存第一帧就摆歌；没缓存先摆头像名字 + 骨架，不整页转圈
         SongListView(title: artist.name, cover: cover, songs: songs,
+                     headerLeading: false,
                      loading: !loaded,
                      onRetry: { loaded = false; Task { await load() } },
                      showPlayer: $showPlayer)

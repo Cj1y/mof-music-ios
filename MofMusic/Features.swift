@@ -2862,13 +2862,14 @@ struct LocalPlaylistDetailView: View {
         ScrollViewReader { proxy in
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                VStack(spacing: 10) {
+                // 歌单页顶部左对齐：封面、名字、首数、播放全部靠左
+                VStack(alignment: .leading, spacing: 10) {
                     // 大图在上、歌单名在下；自定义封面优先
                     LocalCoverImage(playlistId: playlistId,
                                     fallbackURL: playlist?.songs.first?.cover ?? "", size: 180)
                     Text(playlist?.name ?? "Mof歌单")
                         .font(.title3.bold()).foregroundStyle(G.ink)
-                        .lineLimit(2).multilineTextAlignment(.center)
+                        .lineLimit(2).multilineTextAlignment(.leading)
                     Text("\(state.isSynced ? "已同步" : "未同步") · \(songs.count) 首")
                         .font(.caption).foregroundStyle(G.inkSoft)
                     Button {
@@ -2885,7 +2886,7 @@ struct LocalPlaylistDetailView: View {
                     .tint(G.ink)
                     .systemGlassButton(prominent: true).disabled(songs.isEmpty)
                 }
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, 14).padding(.bottom, 6)
                 if !songs.isEmpty {
                     SystemSearchBar(text: $query,
