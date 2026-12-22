@@ -10454,139 +10454,192 @@ struct WebLoginView: UIViewRepresentable {
     }
 }
 
-/// Apple 真卡详情：照视频点开的样子，头图/紫底/电台底，
-/// 随机、播放、加号，下面是这张卡的真曲目。
+/// Apple 真卡详情：照艺人页样式。头图铺满宽、到屏顶，
+/// 下半段渐变化进底色，标题左下大字，播放按钮紧跟标题下，
+/// 随机/加号是标题下同一行的小圆钮，不再居中摆大按钮，
+/// 上方也不留白条。电台/精选集没头图，用它们自己的
+/// 红橙/紫渐变铺满当头图；艺人/专辑/歌单用真图铺满。
 struct AppleCardDetailView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
     let card: AppleDirect.HomeCard
     @Binding var showPlayer: Bool
     var body: some View {
-        ScrollView {
-            VStack(spacing: 0) {
-                header
-                HStack(spacing: 14) {
-                    Button {
-                        player.setMode(.shuffle)
-                        player.play(songs: card.songs, startAt: 0)
-                        showPlayer = true
-                    } label: {
-                        Image(systemName: "shuffle")
-                            .font(.system(size: 17, weight: .semibold))
-                            .frame(width: 46, height: 46)
-                    }
-                    .systemGlassButton()
-                    Button {
-                        player.play(songs: card.songs, startAt: 0)
-                        showPlayer = true
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "play.fill")
-                            Text("播放")
-                                .font(.system(size: 16,
-                                              weight: .semibold))
-                        }
-                        .frame(width: 150, height: 46)
-                    }
-                    .systemGlassButton(prominent: true)
-                    Button {
-                        if let target = state.localPlaylists.first {
-                            for song in card.songs {
-                                state.addToLocalPlaylist(
-                                    target.id, song: song)
+        GeometryReader { geo in
+            let landscape = geo.size.width > geo.size.height
+            let heroH = landscape ? geo.size.height * 0.72
+                : geo.size.width * 1.02
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    StretchyHero(width: geo.size.width,
+                                 height: heroH) { h in
+                        ZStack(alignment: .bottomLeading) {
+                            heroBackground(width: geo.size.width,
+                                           height: h,
+                                           heroH: heroH)
+                            HeroFade()
+                                .frame(width: geo.size.width,
+                                       height: h)
+                            VStack(alignment: .leading,
+                                   spacing: 10) {
+                                Text(card.title)
+                                    .font(.system(size: 34,
+                                                  weight: .heavy))
+                                    .foregroundStyle(.white)
+                                    .shadow(color: .black
+                                        .opacity(0.45),
+                                            radius: 6, y: 2)
+                                    .lineLimit(2)
+                                if !card.subtitle.isEmpty {
+                                    Text(card.subtitle)
+                                        .font(.system(size: 14))
+                                        .foregroundStyle(.white
+                                            .opacity(0.9))
+                                        .shadow(color: .black
+                                            .opacity(0.4),
+                                                radius: 4, y: 1)
+                                        .lineLimit(2)
+                                }
+                                HStack(spacing: 10) {
+                                    Button {
+                                        player.play(
+                                            songs: card.songs,
+                                            startAt: 0)
+                                        showPlayer = true
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            PlayPauseIcon(
+                                                isPlaying: false,
+                                                size: 16)
+                                            Text("播放全部")
+                                        }
+                                        .font(.system(
+                                            size: 14,
+                                            weight: .semibold))
+                                        .foregroundStyle(G.bg)
+                                    }
+                                    .tint(G.ink)
+                                    .systemGlassButton(
+                                        prominent: true)
+                                    .disabled(card.songs.isEmpty)
+                                    Button {
+                                        player.setMode(.shuffle)
+                                        player.play(
+                                            songs: card.songs,
+                                            startAt: 0)
+                                        showPlayer = true
+                                    } label: {
+                                        Image(systemName: "shuffle")
+                                            .font(.system(
+                                                size: 15,
+                                                weight: .semibold))
+                                            .foregroundStyle(G.ink)
+                                            .frame(width: 36,
+                                                   height: 36)
+                                    }
+                                    .systemGlassButton(circle: true)
+                                    .disabled(card.songs.isEmpty)
+                                    .accessibilityLabel("随机播放")
+                                    Button {
+                                        if let target = state
+                                            .localPlaylists.first {
+                                            for song in card.songs {
+                                                state
+                                                  .addToLocalPlaylist(
+                                                    target.id,
+                                                    song: song)
+                                            }
+                                            state.showToast(
+                                                "已添加到歌单")
+                                        }
+                                    } label: {
+                                        Image(systemName: "plus")
+                                            .font(.system(
+                                                size: 15,
+                                                weight: .semibold))
+                                            .foregroundStyle(G.ink)
+                                            .frame(width: 36,
+                                                   height: 36)
+                                    }
+                                    .systemGlassButton(circle: true)
+                                    .accessibilityLabel("添加到歌单")
+                                }
                             }
-                            state.showToast("已添加到歌单")
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 18)
                         }
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 17, weight: .semibold))
-                            .frame(width: 46, height: 46)
+                        .frame(width: geo.size.width, height: h)
+                        .clipped()
                     }
-                    .systemGlassButton()
-                }
-                .padding(.vertical, 16)
-                if !card.detail.isEmpty {
-                    Text(card.detail)
-                        .font(.system(size: 13))
-                        .foregroundStyle(G.inkSoft)
-                        .frame(maxWidth: .infinity,
-                               alignment: .leading)
+                    if !card.detail.isEmpty {
+                        Text(card.detail)
+                            .font(.system(size: 13))
+                            .foregroundStyle(G.inkSoft)
+                            .frame(maxWidth: .infinity,
+                                   alignment: .leading)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 14)
+                            .padding(.bottom, 4)
+                    }
+                    HStack(alignment: .firstTextBaseline,
+                           spacing: 8) {
+                        Text("全部歌曲")
+                            .font(.system(size: 17,
+                                          weight: .semibold))
+                            .foregroundStyle(G.ink)
+                        if !card.songs.isEmpty {
+                            Text("\(card.songs.count) 首")
+                                .font(.system(size: 13))
+                                .foregroundStyle(G.inkFaint)
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 16).padding(.bottom, 10)
+                    SongCardList(songs: card.songs,
+                                 numbered: card.numbered,
+                                 showPlayer: $showPlayer)
                         .padding(.horizontal, 16)
-                        .padding(.bottom, 10)
+                    Color.clear.frame(height: 120)
                 }
-                SongCardList(songs: card.songs,
-                             numbered: card.numbered,
-                             showPlayer: $showPlayer)
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 120)
             }
+            .background(G.bg)
+            .ignoresSafeArea(edges: .top)
         }
-        .background(G.bg)
-        .navigationBarTitleDisplayMode(.inline)
+        .iosGlassBack()
     }
     @ViewBuilder
-    private var header: some View {
+    private func heroBackground(width: CGFloat,
+                                height h: CGFloat,
+                                heroH: CGFloat) -> some View {
         switch card.kind {
         case "favorites", "station":
-            ZStack {
-                LinearGradient(
-                    colors: card.kind == "favorites"
-                        ? [Color(red: 0.16, green: 0.10, blue: 0.75),
-                           Color(red: 0.55, green: 0.12, blue: 0.85),
-                           Color(red: 0.95, green: 0.30, blue: 0.55)]
-                        : [Color(red: 0.98, green: 0.36, blue: 0.05),
-                           Color(red: 0.92, green: 0.05, blue: 0.28)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing)
-                VStack(spacing: 6) {
-                    Text(card.title)
-                        .font(.system(size: 30, weight: .bold))
-                        .foregroundStyle(.white)
-                    Text("Apple Music")
-                        .font(.system(size: 15))
-                        .foregroundStyle(.white.opacity(0.85))
-                }
-                .padding(.top, 40)
-            }
-            .frame(height: 330)
-        case "artist":
+            LinearGradient(
+                colors: card.kind == "favorites"
+                    ? [Color(red: 0.16, green: 0.10, blue: 0.75),
+                       Color(red: 0.55, green: 0.12, blue: 0.85),
+                       Color(red: 0.95, green: 0.30, blue: 0.55)]
+                    : [Color(red: 0.98, green: 0.36, blue: 0.05),
+                       Color(red: 0.92, green: 0.05, blue: 0.28)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing)
+                .frame(width: width, height: h)
+        default:
             ZStack {
                 Color(hex: card.bgHex)
-                VStack(spacing: 12) {
-                    CoverImage(url: card.mainArt, size: 170,
-                               cornerRadius: 85)
-                        .clipShape(Circle())
-                        .padding(.top, 36)
-                    Text(card.title)
-                        .font(.system(size: 22, weight: .bold))
-                        .foregroundStyle(.white)
-                    Text(card.eyebrow)
-                        .font(.system(size: 14))
-                        .foregroundStyle(.white.opacity(0.85))
-                }
+                CoverImage(url: card.mainArt.isEmpty
+                               ? card.cover : card.mainArt,
+                           size: width, cornerRadius: 0,
+                           onDark: true)
+                    .frame(width: width, height: heroH)
+                    .clipped()
+                    .scaleEffect(h / heroH, anchor: .top)
+                    .frame(width: width, height: h,
+                           alignment: .top)
+                    .clipped()
             }
-            .frame(height: 360)
-        default:
-            VStack(spacing: 12) {
-                CoverImage(url: card.cover, size: 240,
-                           cornerRadius: 12)
-                    .shadow(color: .black.opacity(0.18),
-                            radius: 16, y: 8)
-                    .padding(.top, 24)
-                Text(card.title)
-                    .font(.system(size: 20, weight: .bold))
-                    .foregroundStyle(G.ink)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 24)
-                Text(card.eyebrow)
-                    .font(.system(size: 16))
-                    .foregroundStyle(Color.red)
-                if !card.subtitle.isEmpty {
-                    Text(card.subtitle)
-                        .font(.system(size: 13))
-                        .foregroundStyle(G.inkSoft)
-                }
-            }
+            .frame(width: width, height: h)
+            .clipped()
         }
     }
 }
