@@ -125,6 +125,29 @@ enum HomeCache {
         UserDefaults.standard.set(data, forKey: key)
     }
 
+    // Apple 首页推荐单独一份缓存，不和网易云那份混：
+    // 切到 Apple 冷启动第一帧就摆 Apple 的，不先露网易云的
+    private static let appleRecommendKey = "homeAppleRecommendCacheV1"
+    static var appleRecommend: [Song] {
+        cachedRecommend(appleRecommendKey)
+    }
+    static func saveAppleRecommend(_ songs: [Song]) {
+        var seen = Set<String>()
+        let clean = songs.filter {
+            !$0.title.isEmpty && seen.insert($0.key).inserted
+        }
+        guard !clean.isEmpty,
+              let data = try? JSONEncoder().encode(clean) else { return }
+        UserDefaults.standard.set(data, forKey: appleRecommendKey)
+    }
+    static func initialRecommend() -> [Song] {
+        if AccountStore.active()?.platform == "apple" {
+            let apple = appleRecommend
+            if !apple.isEmpty { return apple }
+        }
+        return recommend(uid: storedUID)
+    }
+
     static func savePlaylists(_ list: [PlaylistInfo]) {
         var seen = Set<Int64>()
         let clean = list.filter { !$0.name.isEmpty && seen.insert($0.id).inserted }
@@ -6220,6 +6243,66 @@ enum AppleDirect {
                               mediaMid: region.uppercased()))
         }
         return ("Apple Music · 热门歌曲", songs, songs)
+    }
+
+    /// Apple 首页推荐同步：免费自签这条路拿不到 Apple
+    /// 官方个性化推荐（那要 MusicKit），就按她资料库
+    /// 常听歌手出歌（播放次数/评分算口味，每天轮换一批），
+    /// 再用 Apple 热门歌曲补满。切到 Apple 主页就换这份。
+    static func homeRecommend() async -> [Song] {
+        var personal: [Song] = []
+        if authorizationStatus() == .authorized {
+            let items = (MPMediaQuery.songs().items ?? [])
+                .filter { !($0.title ?? "").isEmpty }
+            var artistScore: [String: Int] = [:]
+            for item in items {
+                let artist = hans(item.artist ?? "")
+                    .lowercased()
+                artistScore[artist, default: 0]
+                    += item.playCount + item.rating * 3
+            }
+            let ranked = items.sorted {
+                let a = artistScore[hans($0.artist ?? "")
+                    .lowercased()] ?? 0
+                let b = artistScore[hans($1.artist ?? "")
+                    .lowercased()] ?? 0
+                if a != b { return a > b }
+                if $0.playCount != $1.playCount {
+                    return $0.playCount > $1.playCount
+                }
+                return ($0.lastPlayedDate ?? .distantPast)
+                    > ($1.lastPlayedDate ?? .distantPast)
+            }
+            // 常听池里每天轮换起点，不天天同一批
+            let pool = Array(ranked.prefix(80))
+            if !pool.isEmpty {
+                let day = Calendar.current.ordinality(
+                    of: .day, in: .year, for: Date()) ?? 0
+                let start = day % pool.count
+                let rotated = Array(pool[start...])
+                    + Array(pool[..<start])
+                var perArtist: [String: Int] = [:]
+                for item in rotated {
+                    let artist = hans(item.artist ?? "")
+                        .lowercased()
+                    guard (perArtist[artist] ?? 0) < 2 else { continue }
+                    perArtist[artist, default: 0] += 1
+                    personal.append(song(from: item))
+                    if personal.count >= 18 { break }
+                }
+            }
+        }
+        let chart = await searchHome().1
+        var seen: Set<String> = []
+        var out: [Song] = []
+        for song in personal + chart {
+            let key = API.cleanTitlePublic(hans(song.title))
+                + "|" + hans(song.artist).lowercased()
+            guard seen.insert(key).inserted else { continue }
+            out.append(song)
+            if out.count >= 30 { break }
+        }
+        return out
     }
 
     // MARK: 歌单同步（读资料库歌单）

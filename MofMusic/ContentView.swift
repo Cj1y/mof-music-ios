@@ -1951,7 +1951,7 @@ struct HomeView: View {
     @Binding var showPlayer: Bool
     // 打开先摆上次缓存的那版，后台刷新好了再换，不先空着。
     // 同步了只摆这个用户自己的缓存，没同步才摆默认的，两份不混。
-    @State private var recommend: [Song] = HomeCache.recommend(uid: HomeCache.storedUID)
+    @State private var recommend: [Song] = HomeCache.initialRecommend()
     @State private var recommendUID: String = HomeCache.storedUID
     @State private var playlists: [PlaylistInfo] = HomeCache.playlists
     @State private var likedSongs: [Song] = []
@@ -2127,10 +2127,14 @@ struct HomeView: View {
                             cover: similarSongs.first?.cover ?? "",
                             songs: similarSongs)
                 }
-                // 前面已有私人雷达大图，推荐歌单里的雷达不再重复摆
-                ForEach(Array(playlists.filter {
-                    neteaseAccount == nil || !$0.name.contains("雷达")
-                }.enumerated()), id: \.offset) { _, pl in
+                // 前面已有私人雷达大图，推荐歌单里的雷达不再重复摆；
+                // 切到 Apple 时大图换 Apple 歌单（我喜欢已单独摆）
+                ForEach(Array((appleActive
+                    ? state.accountPlaylists.filter { !$0.liked }
+                    : playlists.filter {
+                        neteaseAccount == nil
+                            || !$0.name.contains("雷达")
+                    }).enumerated()), id: \.offset) { _, pl in
                     NavigationLink {
                         RemotePlaylistView(playlist: pl, showPlayer: $showPlayer)
                     } label: {
@@ -2145,16 +2149,27 @@ struct HomeView: View {
     }
     // 网易云登录账号：当前账号是网易云就用它，
     // 不是就用最近登录的网易云账号（凭证从 Keychain 拿最新一份）
+    /// 当前账号切到 Apple：首页推荐同步 Apple，
+    /// 网易云大图那几份先收起来，切回去再回来
+    private var appleActive: Bool {
+        state.activeAccount?.platform == "apple"
+    }
     private var neteaseAccount: MusicAccount? {
-        guard state.accounts.contains(where: { $0.platform == "netease" })
+        guard !appleActive,
+              state.accounts.contains(where: { $0.platform == "netease" })
         else { return nil }
         return AccountStore.account(for: "netease")
     }
     private var likedCardSongs: [Song] {
-        !accountLikedSongs.isEmpty ? accountLikedSongs : likedSongs
+        if appleActive { return state.accountLikedSongs }
+        return !accountLikedSongs.isEmpty ? accountLikedSongs : likedSongs
     }
     private var showLikedCard: Bool {
-        neteaseAccount != nil || !likedCardSongs.isEmpty
+        if appleActive {
+            return state.accountLikedPlaylist != nil
+                || !likedCardSongs.isEmpty
+        }
+        return neteaseAccount != nil || !likedCardSongs.isEmpty
     }
     private var likedCardCover: String {
         if let cover = state.accountLikedPlaylist?.cover,
@@ -2164,7 +2179,9 @@ struct HomeView: View {
         return likedCardSongs.first?.cover ?? ""
     }
     private var hasBigCards: Bool {
-        showLikedCard || !playlists.isEmpty
+        showLikedCard
+            || !(appleActive ? state.accountPlaylists : playlists)
+                .isEmpty
     }
     @ViewBuilder
     private func bigCard(title: String, cover: String,
@@ -2282,6 +2299,22 @@ struct HomeView: View {
             }
         }
     }
+    /// Apple 首页推荐：先摆上次缓存的那份马上出，
+    /// 后台拿新的（资料库常听 + Apple 热门）再换；
+    /// 歌单大图走已同步的 Apple 歌单，没同步先触发一次。
+    private func loadAppleHome() async {
+        let cached = HomeCache.appleRecommend
+        if !cached.isEmpty { recommend = cached }
+        if state.accountPlaylists.isEmpty {
+            state.refreshAccountData()
+        }
+        let fresh = await AppleDirect.homeRecommend()
+        guard appleActive else { return }
+        if !fresh.isEmpty {
+            recommend = fresh
+            HomeCache.saveAppleRecommend(fresh)
+        }
+    }
     private var waterfallSongs: [Song] {
         let base: [Song]
         if state.homeMode == "我喜欢的音乐" || state.homeMode == "liked" {
@@ -2309,6 +2342,11 @@ struct HomeView: View {
         }
         loading = true
         defer { loading = false }
+        // 切到 Apple：首页推荐同步 Apple，不拿网易云那份
+        if appleActive, state.homeMode == "推荐" {
+            await loadAppleHome()
+            return
+        }
         // 网易云登录大图那几份并行拿，不挡主页其他部分
         Task { await loadNeteaseExtras() }
         // 这次加载认准开始时的 UID：中途同步/登出/换号，
@@ -2321,6 +2359,11 @@ struct HomeView: View {
             recommendUID = uid
             recommend = HomeCache.recommend(uid: uid)
             likedSongs = []
+        }
+        // 从 Apple 切回来：别留着 Apple 推荐，先摆回网易云缓存那份，
+        // 每日推荐拿到了再换（loadNeteaseExtras 里）
+        if !appleActive, recommend.first?.source == "apple" {
+            recommend = HomeCache.recommend(uid: uid)
         }
         // 冷启动先摆缓存的我喜欢整单，后台刷新好了再换
         if likedSongs.isEmpty, let pl = state.likedPlaylist,
