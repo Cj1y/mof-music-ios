@@ -10329,6 +10329,13 @@ enum VoiceCommand {
                      "播放今日推荐"]
         if clear.contains(cmd) { return false }
         if isAppCommandText(cmd) { return false }
+        // 风格/心情来点歌本地组队列播，不问大模型、
+        // 不开搜索页：播一首，其余进播放列表
+        let genreMood = ["旋律说唱", "emo", "说唱", "rap",
+                         "惬意", "随便来点", "轻松", "舒缓"]
+        if genreMood.contains(where: {
+            cmd.lowercased().contains($0.lowercased())
+        }) { return false }
         if cmd.hasPrefix("搜索") || cmd.hasPrefix("搜") { return false }
         let markers = ["天气", "下雨吗", "冷不冷", "热不热", "带伞",
                        "心情", "开心", "难过", "不高兴", "想哭",
