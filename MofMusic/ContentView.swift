@@ -4029,10 +4029,75 @@ struct SettingsView: View {
                      + (names.isEmpty ? "" : "（\(names.joined(separator: "、"))）"))
         show()
 
-        let term = player.current.map { "\($0.title) \($0.artist)" }
-            ?? "晴天 周杰伦"
-        // 先按她账号的地区搜，搜不到再换港/台/美，
-        // 状态行写明最后用的哪个地区
+        // 认歌照全软件的严格规矩：歌名本体 + 歌手整名 +
+        // 版本标记 + 时长差 ≤6 秒（短歌名 ≤4 秒）都对上才播。
+        // 以前只认歌名、认不到就播搜索第一条，经常播错人/错版。
+        let target = player.current ?? Song(
+            key: "apple:trial", title: "晴天", artist: "周杰伦",
+            durationMs: 0, cover: "", source: "apple", remoteId: "")
+        // 港台目录常是繁体（周杰倫），先转简体再认，
+        // 不然歌手整名对不上、严格认歌会把原唱也拒掉
+        func hans(_ s: String) -> String {
+            let t = NSMutableString(string: s)
+            CFStringTransform(t, nil, "Hant-Hans" as CFString, false)
+            return t as String
+        }
+        let wantTitle = hans(target.title)
+        let wantArtist = hans(target.artist)
+        let cleanWant = API.cleanTitlePublic(wantTitle)
+        let primaryArtist = wantArtist
+            .components(separatedBy: "/").first?
+            .trimmingCharacters(in: .whitespaces) ?? wantArtist
+        var terms: [String] = []
+        for t in ["\(cleanWant) \(primaryArtist)",
+                  "\(primaryArtist) \(cleanWant)", cleanWant]
+        where !t.trimmingCharacters(in: .whitespaces).isEmpty
+            && !terms.contains(t) {
+            terms.append(t)
+        }
+        func appleScore(_ r: [String: Any]) -> Int? {
+            if let kind = r["kind"] as? String, kind != "song" {
+                return nil
+            }
+            let title = hans(r["trackName"] as? String ?? "")
+            let artist = hans(r["artistName"] as? String ?? "")
+            guard API.cleanTitlePublic(title) == cleanWant,
+                  API.versionMatches(title, wantTitle)
+            else { return nil }
+            let mine = Set(API.artistTokens(wantArtist))
+            let theirs = Set(API.artistTokens(artist))
+            let exactArtist = !mine.intersection(theirs).isEmpty
+            // 艾志恒Asen 和 Asen 这种一边带全名一边只有艺名，
+            // 整名对不上但一个含着另一个；时长还得严格对上才认
+            let containArtist = mine.contains { a in
+                theirs.contains { b in
+                    min(a.count, b.count) >= 3
+                        && (a.contains(b) || b.contains(a))
+                }
+            }
+            guard exactArtist || containArtist else { return nil }
+            let streamable = (r["isStreamable"] as? NSNumber)?
+                .boolValue ?? true
+            let dur = (r["trackTimeMillis"] as? NSNumber)?.intValue ?? 0
+            if target.durationMs > 0, dur > 0 {
+                let limit = cleanWant.count <= 2 ? 4000 : 6000
+                let diff = abs(target.durationMs - dur)
+                guard diff <= limit else { return nil }
+                return diff + (exactArtist ? 0 : 2000)
+                    + (streamable ? 0 : 500)
+            }
+            // 一边没时长：歌手整名对上、歌名不短才认
+            guard exactArtist, cleanWant.count > 2 else { return nil }
+            return 10000 + (streamable ? 0 : 500)
+        }
+        func pickApple(_ results: [[String: Any]]) -> [String: Any]? {
+            results.compactMap { r in
+                appleScore(r).map { (score: $0, item: r) }
+            }.min { $0.score < $1.score }?.item
+        }
+        // 先按她账号的地区搜，认不到同一首再换港/台/美，
+        // 状态行写明最后用的哪个地区。以前一个地区只要有
+        // 结果就停、拿第一条播，账号地区没这首时必播错。
         let accountRegion = await withCheckedContinuation {
             (cont: CheckedContinuation<String?, Never>) in
             controller.requestStorefrontCountryCode { code, _ in
@@ -4045,38 +4110,62 @@ struct SettingsView: View {
                   "HK", "TW", "US"] {
             if let r, !r.isEmpty, !regions.contains(r) { regions.append(r) }
         }
-        lines.append("搜歌：\(term)"); show()
+        lines.append("搜歌：\(target.title) - \(target.artist)"); show()
         do {
-            var results: [[String: Any]] = []
+            var picked: [String: Any]? = nil
+            var pickedRegion = ""
+            var seen: [[String: Any]] = []
+            var seenIds = Set<String>()
             for region in regions {
-                var comps = URLComponents(
-                    string: "https://itunes.apple.com/search")!
-                comps.queryItems = [
-                    URLQueryItem(name: "term", value: term),
-                    URLQueryItem(name: "media", value: "music"),
-                    URLQueryItem(name: "entity", value: "song"),
-                    URLQueryItem(name: "limit", value: "10"),
-                    URLQueryItem(name: "country", value: region),
-                ]
-                let (data, _) = try await URLSession.shared
-                    .data(from: comps.url!)
-                let obj = try JSONSerialization.jsonObject(with: data)
-                    as? [String: Any]
-                results = obj?["results"] as? [[String: Any]] ?? []
-                if !results.isEmpty {
-                    lines[lines.count - 1] = "搜歌：\(term)（\(region)）"
-                    show()
+                var regionResults: [[String: Any]] = []
+                for term in terms {
+                    var comps = URLComponents(
+                        string: "https://itunes.apple.com/search")!
+                    comps.queryItems = [
+                        URLQueryItem(name: "term", value: term),
+                        URLQueryItem(name: "media", value: "music"),
+                        URLQueryItem(name: "entity", value: "song"),
+                        URLQueryItem(name: "limit", value: "50"),
+                        URLQueryItem(name: "country", value: region),
+                    ]
+                    guard let url = comps.url,
+                          let (data, _) = try? await URLSession.shared
+                            .data(from: url),
+                          let obj = (try? JSONSerialization
+                            .jsonObject(with: data)) as? [String: Any]
+                    else { continue }
+                    for r in obj["results"] as? [[String: Any]] ?? [] {
+                        let id = (r["trackId"] as? NSNumber)?
+                            .stringValue ?? ""
+                        if !id.isEmpty, seenIds.insert(id).inserted {
+                            regionResults.append(r)
+                            seen.append(r)
+                        }
+                    }
+                    if pickApple(regionResults) != nil { break }
+                }
+                if let hit = pickApple(regionResults) {
+                    picked = hit
+                    pickedRegion = region
                     break
                 }
             }
-            let picked = results.first {
-                ($0["trackName"] as? String) == player.current?.title
-            } ?? results.first
             guard let picked,
                   let trackId = (picked["trackId"] as? NSNumber)?.stringValue
             else {
-                lines.append("搜歌：没搜到"); show(); return
+                // 认不到同一首宁可不播，也不拿第一条凑数；
+                // 把搜到的前几条摆出来，真机能看差在哪
+                lines.append("搜歌：没找到同一首，不播")
+                for r in seen.prefix(3) {
+                    let n = r["trackName"] as? String ?? ""
+                    let a = r["artistName"] as? String ?? ""
+                    lines.append("搜到：\(n) - \(a)")
+                }
+                show(); return
             }
+            lines[lines.count - 1] =
+                "搜歌：\(target.title) - \(target.artist)（\(pickedRegion)）"
+            show()
             let name = picked["trackName"] as? String ?? ""
             let artist = picked["artistName"] as? String ?? ""
             lines.append("歌曲：\(name) - \(artist)"); show()
@@ -4086,7 +4175,16 @@ struct SettingsView: View {
             system.setQueue(with: [trackId])
             lines.append("播放：加载中"); show()
             system.play()
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            // 等系统真播起来再核对：正在播的歌名和选的
+            // 对不上就摆明说，编号跨地区串歌也能看出来
+            for _ in 0..<10 {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                if system.playbackState == .playing,
+                   let nowTitle = system.nowPlayingItem?.title,
+                   API.cleanTitlePublic(hans(nowTitle)) == cleanWant {
+                    break
+                }
+            }
             let statusText: String
             switch system.playbackState {
             case .playing: statusText = "正在播放"
@@ -4098,7 +4196,11 @@ struct SettingsView: View {
             }
             lines[lines.count - 1] = "播放：\(statusText)"
             if let now = system.nowPlayingItem {
-                lines.append("系统正在播：\(now.title ?? "") - \(now.artist ?? "")")
+                let same = API.cleanTitlePublic(hans(now.title ?? ""))
+                    == cleanWant
+                lines.append("系统正在播：\(now.title ?? "") - "
+                             + "\(now.artist ?? "")"
+                             + (same ? "" : "（和选的不一样）"))
             }
             show()
         } catch {
@@ -4107,6 +4209,7 @@ struct SettingsView: View {
             show()
         }
     }
+
     private var rowDivider: some View {
         Divider().overlay(G.line).padding(.leading, 20)
     }
