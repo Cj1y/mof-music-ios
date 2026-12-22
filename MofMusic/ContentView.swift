@@ -2033,7 +2033,7 @@ struct HomeView: View {
                     .task { await load() }
                     .onChange(of: state.uid) { _ in Task { await load() } }
 .onChange(of: state.activeAccountId) { _ in resetForAccountChange(); Task { await load() } }
-.onChange(of: "\(state.accountLikedSongs.count)|\(state.accountLikedSongs.first?.key ?? "")") { _ in
+.onChange(of: likedIdentity) { _ in
                         // 账号我喜欢晚到：无限推荐按这个账号风格重推，
                         // 不留刚切过来时拿的平台热门那批
                         if state.homeRecommendMode == "无限",
@@ -2195,7 +2195,7 @@ struct HomeView: View {
                 }
                 .onChange(of: state.uid) { _ in Task { await load() } }
                 .onChange(of: state.activeAccountId) { _ in resetForAccountChange(); Task { await load() } }
-.onChange(of: "\(state.accountLikedSongs.count)|\(state.accountLikedSongs.first?.key ?? "")") { _ in
+.onChange(of: likedIdentity) { _ in
                         // 账号我喜欢晚到：无限推荐按这个账号风格重推，
                         // 不留刚切过来时拿的平台热门那批
                         if state.homeRecommendMode == "无限",
@@ -2228,6 +2228,10 @@ struct HomeView: View {
     // 每张卡点进去就是它自己那份：艺人卡进艺人混单、
     // 歌单卡进那个歌单、歌曲卡直接播那首，
     // 不拿一张卡冒充另一张。
+    private var likedIdentity: String {
+        String(state.accountLikedSongs.count) + "|"
+            + (state.accountLikedSongs.first?.key ?? "")
+    }
     private var appleRecentSongs: [Song] {
         // 整页跟账号走：Apple 主页最近播放只摆 Apple 的，
         // 不拿其他平台最近播放顶
@@ -2482,39 +2486,38 @@ struct HomeView: View {
                                    excluding: Set<String> = [],
                                    limit: Int = 30,
                                    styled: Bool) async -> [Song] {
-        var out: [Song] = []
-        var seen = Set<String>()
-        func add(_ songs: [Song]) {
-            for song in songs
-            where song.source == account.platform
-                && !excluding.contains(song.key)
-                && seen.insert(song.key).inserted {
-                out.append(song)
-                if out.count >= limit { return }
-            }
-        }
+        var buckets: [[Song]] = []
         if styled, !state.accountLikedSongs.isEmpty,
            state.activeAccountId == account.id {
-            add(await API.styleRecommend(
+            buckets.append(await API.styleRecommend(
                 liked: state.accountLikedSongs,
                 excluding: excluding, limit: limit,
                 source: account.platform))
         }
-        if out.count < limit {
-            let home = await API.searchHome(
-                source: account.platform)
-            add(home.recommend)
-            add(home.chart)
-        }
-        if out.count < limit, !styled,
-           !state.accountLikedSongs.isEmpty,
+        let home = await API.searchHome(source: account.platform)
+        buckets.append(home.recommend)
+        buckets.append(home.chart)
+        if !styled, !state.accountLikedSongs.isEmpty,
            state.activeAccountId == account.id {
-            add(await API.styleRecommend(
+            buckets.append(await API.styleRecommend(
                 liked: state.accountLikedSongs,
-                excluding: excluding.union(seen), limit: limit,
+                excluding: excluding, limit: limit,
                 source: account.platform))
         }
-        return Array(out.prefix(limit))
+        var out: [Song] = []
+        var seen = Set<String>()
+        for bucket in buckets {
+            for song in bucket {
+                if out.count >= limit { break }
+                guard song.source == account.platform,
+                      !excluding.contains(song.key),
+                      !seen.contains(song.key) else { continue }
+                seen.insert(song.key)
+                out.append(song)
+            }
+            if out.count >= limit { break }
+        }
+        return out
     }
     /// 无限推荐下拉换一批：拿新的 30 首整批换掉
     /// 现在摆着的，不往后累加，主页永远就 30 首。
@@ -2582,13 +2585,14 @@ struct HomeView: View {
             // 32 首原样留着：用手边真歌池子补满 30，
             // 整批换掉，下拉永远换一批、永远 30 首
             // 补批也只用当前账号平台的歌池
-            let pool: [Song]
+            var pool: [Song] = []
             if let account {
-                pool = account.platform == "netease"
-                    ? dailySongs + radarSongs + roamSongs
-                        + similarSongs + state.accountLikedSongs
-                        + accountRecentSongs
-                    : state.accountLikedSongs + accountRecentSongs
+                if account.platform == "netease" {
+                    pool = dailySongs + radarSongs + roamSongs
+                        + similarSongs
+                }
+                pool += state.accountLikedSongs
+                pool += accountRecentSongs
             } else {
                 pool = likedSongs + state.favorites + state.recent
             }
@@ -3331,8 +3335,8 @@ struct HomeView: View {
                 }
                 return await API.recommendPlaylists()
             }()
-            let likedId = (account == nil
-                           || account?.platform == "netease")
+            let likedId: Int64? = (account == nil
+                || account?.platform == "netease")
                 && !uid.isEmpty ? state.likedPlaylist?.id : nil
             async let freshLiked: [Song] = {
                 guard let likedId else { return [] }
@@ -3486,6 +3490,23 @@ struct SongListView: View {
     var loading = false
     var onRetry: (() -> Void)? = nil
     @Binding var showPlayer: Bool
+    @ViewBuilder
+    private func heroCover(width: CGFloat) -> some View {
+        if let localCoverId {
+            LocalCoverImage(playlistId: localCoverId,
+                            fallbackURL: cover,
+                            size: width, cornerRadius: 0)
+        } else if cover.isEmpty
+                    || AppleDirect.isLibraryCover(cover),
+                  let first = songs.first {
+            // 头图记号抽不到真图就用第一首补封面，不摆灰头图
+            SongCoverImage(song: first, size: width,
+                           cornerRadius: 0, onDark: true)
+        } else {
+            CoverImage(url: cover, size: width,
+                       cornerRadius: 0, onDark: true)
+        }
+    }
     var body: some View {
         GeometryReader { geo in
             let landscape = geo.size.width > geo.size.height
@@ -3506,32 +3527,7 @@ struct SongListView: View {
                             endPoint: .bottom)
                             .frame(width: geo.size.width,
                                    height: h)
-                        Group {
-                            if let localCoverId {
-                                LocalCoverImage(
-                                    playlistId: localCoverId,
-                                    fallbackURL: cover,
-                                    size: geo.size.width,
-                                    cornerRadius: 0)
-                            } else if (cover.isEmpty
-                                || AppleDirect
-                                    .isLibraryCover(cover)),
-                                let first = songs.first {
-                                // 头图记号抽不到真图就用
-                                // 第一首补封面，不摆灰头图
-                                SongCoverImage(
-                                    song: first,
-                                    size: geo.size.width,
-                                    cornerRadius: 0,
-                                    onDark: true)
-                            } else {
-                                CoverImage(
-                                    url: cover,
-                                    size: geo.size.width,
-                                    cornerRadius: 0,
-                                    onDark: true)
-                            }
-                        }
+                        heroCover(width: geo.size.width)
                         .frame(width: geo.size.width,
                                height: heroH)
                         .clipped()
@@ -3591,7 +3587,7 @@ struct SongListView: View {
                     .frame(width: geo.size.width, height: h)
                     .clipped()
                 }
-                VStack(alignment: .leading, spacing: 0)
+                VStack(alignment: .leading, spacing: 0) {
                 if !songs.isEmpty {
                     SystemSearchBar(text: $query,
                                     placeholder: "搜索歌单内歌曲",
