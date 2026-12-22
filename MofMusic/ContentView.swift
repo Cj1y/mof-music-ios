@@ -4423,8 +4423,6 @@ struct SettingsView: View {
     @State private var customText = ""
     @State private var coverCustomText = ""
     @State private var statsTick = 0
-    @State private var appleStatus = ""
-    @State private var appleBusy = false
 
     // 分组页配色走 G.groupedBg/groupedCard：浅色白底、
     // 深色苹果黑底，不要纯黑整页、不要系统分组灰底
@@ -4462,22 +4460,6 @@ struct SettingsView: View {
                               selected: state.homeStyle) { state.homeStyle = $0; state.persist() }
                 }
 
-                settingsGroup("更多") {
-                    Toggle("灵动岛团子", isOn: $state.islandMascotOn)
-                        .font(.system(size: 17))
-                        .onChange(of: state.islandMascotOn) { _ in
-                            state.persist()
-                        }
-                        .settingsRow()
-                    rowDivider
-                    choiceRow("团子眼睛", value: state.islandEyeSize,
-                              options: [("小眼睛", "小眼睛"),
-                                        ("大眼睛", "大眼睛")],
-                              selected: state.islandEyeSize) {
-                        state.islandEyeSize = $0; state.persist()
-                    }
-                }
-
                 settingsGroup("播放音源") {
                     ForEach(Array(MusicSource.all.enumerated()),
                             id: \.element) { i, source in
@@ -4487,38 +4469,6 @@ struct SettingsView: View {
                                 get: { state.selectedSources.contains(source) },
                                 set: { state.setSource(source, enabled: $0) }))
                             .font(.system(size: 17))
-                            .settingsRow()
-                    }
-                }
-
-                // Apple Music 免费自签试播：只试授权/会员/搜歌/真播放，
-                // 不进播放音源、不动现有五路。结果逐行摆出来，
-                // 卡在哪一步真机一眼能看。
-                settingsGroup("Apple Music") {
-                    Button {
-                        Task { await appleTrial() }
-                    } label: {
-                        HStack {
-                            Text("试播").font(.system(size: 17)).foregroundStyle(G.ink)
-                            Spacer()
-                            if appleBusy { ProgressView() }
-                        }.settingsRow()
-                    }
-                    .disabled(appleBusy)
-                    rowDivider
-                    Button("停止") {
-                        MPMusicPlayerController.systemMusicPlayer.pause()
-                        if !appleStatus.isEmpty {
-                            appleStatus += "\n播放：已停止"
-                        }
-                    }
-                    .font(.system(size: 17))
-                    .settingsRow()
-                    if !appleStatus.isEmpty {
-                        rowDivider
-                        Text(appleStatus)
-                            .font(.system(size: 13)).foregroundStyle(G.inkSoft)
-                            .textSelection(.enabled)
                             .settingsRow()
                     }
                 }
@@ -4628,6 +4578,22 @@ struct SettingsView: View {
                             .settingsRow()
                     }
                 }.id(statsTick)
+
+                settingsGroup("更多") {
+                    Toggle("灵动岛团子", isOn: $state.islandMascotOn)
+                        .font(.system(size: 17))
+                        .onChange(of: state.islandMascotOn) { _ in
+                            state.persist()
+                        }
+                        .settingsRow()
+                    rowDivider
+                    choiceRow("团子眼睛", value: state.islandEyeSize,
+                              options: [("小眼睛", "小眼睛"),
+                                        ("大眼睛", "大眼睛")],
+                              selected: state.islandEyeSize) {
+                        state.islandEyeSize = $0; state.persist()
+                    }
+                }
             }
             // 横屏别把卡片拉满整屏宽：限宽居中，和竖屏同一列，
             // 不和左右安全区/返回键错位重叠；竖屏宽不够限宽，
@@ -4646,289 +4612,6 @@ struct SettingsView: View {
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .iosGlassBack()
-    }
-
-    /// Apple Music 试播（老路）：授权 → 会员 → 读资料库歌单 →
-    /// 公开搜歌拿编号 → 系统播放器按编号真播放。
-    /// 不走 MusicKit：那条要付费开发者后台按包名开通，
-    /// 免费自签开不了。这条只靠她自己的会员和授权，
-    /// 能不能通只能真机验。每一步结果都写进状态行，
-    /// 卡在哪步、错误原文是什么，一眼能看。
-    @MainActor
-    private func appleTrial() async {
-        appleBusy = true
-        defer { appleBusy = false }
-        var lines: [String] = []
-        func show() { appleStatus = lines.joined(separator: "\n") }
-
-        lines.append("授权：请求中"); show()
-        let auth = await withCheckedContinuation { cont in
-            SKCloudServiceController.requestAuthorization {
-                cont.resume(returning: $0)
-            }
-        }
-        let authText: String
-        switch auth {
-        case .authorized: authText = "已允许"
-        case .denied: authText = "已拒绝"
-        case .restricted: authText = "受限"
-        case .notDetermined: authText = "未决定"
-        @unknown default: authText = "未知"
-        }
-        lines[0] = "授权：\(authText)"; show()
-        guard auth == .authorized else { return }
-
-        let controller = SKCloudServiceController()
-        let (caps, capsError) = await withCheckedContinuation {
-            (cont: CheckedContinuation<(SKCloudServiceCapability, Error?), Never>) in
-            controller.requestCapabilities { caps, error in
-                cont.resume(returning: (caps, error))
-            }
-        }
-        withExtendedLifetime(controller) {}
-        if let capsError {
-            lines.append("会员：失败")
-            lines.append("错误：\(capsError.localizedDescription)")
-        } else {
-            lines.append("会员：\(caps.contains(.musicCatalogPlayback) ? "可播完整歌曲" : "不能播完整歌曲")")
-            lines.append("云资料库：\(caps.contains(.addToCloudMusicLibrary) ? "开" : "关")")
-        }
-        show()
-
-        let playlists = MPMediaQuery.playlists().collections ?? []
-        let names = playlists.prefix(3).compactMap {
-            ($0 as? MPMediaPlaylist)?.name
-        }
-        lines.append("资料库歌单：\(playlists.count) 个"
-                     + (names.isEmpty ? "" : "（\(names.joined(separator: "、"))）"))
-        show()
-
-        // 认歌照全软件的严格规矩：歌名本体 + 歌手整名 +
-        // 版本标记 + 时长差 ≤6 秒（短歌名 ≤4 秒）都对上才播。
-        // 以前只认歌名、认不到就播搜索第一条，经常播错人/错版。
-        let target = player.current ?? Song(
-            key: "apple:trial", title: "晴天", artist: "周杰伦",
-            durationMs: 0, cover: "", source: "apple", remoteId: "")
-        // 港台目录常是繁体（周杰倫），先转简体再认，
-        // 不然歌手整名对不上、严格认歌会把原唱也拒掉
-        func hans(_ s: String) -> String {
-            let t = NSMutableString(string: s)
-            CFStringTransform(t, nil, "Hant-Hans" as CFString, false)
-            return t as String
-        }
-        let wantTitle = hans(target.title)
-        let wantArtist = hans(target.artist)
-        let cleanWant = API.cleanTitlePublic(wantTitle)
-        let primaryArtist = wantArtist
-            .components(separatedBy: "/").first?
-            .trimmingCharacters(in: .whitespaces) ?? wantArtist
-        var terms: [String] = []
-        for t in ["\(cleanWant) \(primaryArtist)",
-                  "\(primaryArtist) \(cleanWant)", cleanWant]
-        where !t.trimmingCharacters(in: .whitespaces).isEmpty
-            && !terms.contains(t) {
-            terms.append(t)
-        }
-        func appleScore(_ r: [String: Any]) -> Int? {
-            if let kind = r["kind"] as? String, kind != "song" {
-                return nil
-            }
-            let title = hans(r["trackName"] as? String ?? "")
-            let artist = hans(r["artistName"] as? String ?? "")
-            guard API.cleanTitlePublic(title) == cleanWant,
-                  API.versionMatches(title, wantTitle)
-            else { return nil }
-            let mine = Set(API.artistTokens(wantArtist))
-            let theirs = Set(API.artistTokens(artist))
-            let exactArtist = !mine.intersection(theirs).isEmpty
-            // 艾志恒Asen 和 Asen 这种一边带全名一边只有艺名，
-            // 整名对不上但一个含着另一个；时长还得严格对上才认
-            let containArtist = mine.contains { a in
-                theirs.contains { b in
-                    min(a.count, b.count) >= 3
-                        && (a.contains(b) || b.contains(a))
-                }
-            }
-            guard exactArtist || containArtist else { return nil }
-            let streamable = (r["isStreamable"] as? NSNumber)?
-                .boolValue ?? true
-            if !streamable { return nil }
-            let dur = (r["trackTimeMillis"] as? NSNumber)?.intValue ?? 0
-            if target.durationMs > 0, dur > 0 {
-                let limit = cleanWant.count <= 2 ? 4000 : 6000
-                let diff = abs(target.durationMs - dur)
-                guard diff <= limit else { return nil }
-                return diff + (exactArtist ? 0 : 2000)
-            }
-            // 一边没时长：歌手整名对上就认，短歌名也认
-            // （以前短歌名不认，《晴天》永远播不了）
-            guard exactArtist else { return nil }
-            return 10000
-        }
-        func pickApple(_ results: [[String: Any]]) -> [String: Any]? {
-            results.compactMap { r in
-                appleScore(r).map { (score: $0, item: r) }
-            }.min { $0.score < $1.score }?.item
-        }
-        // 先按她账号的地区搜，认不到同一首再换港/台/美，
-        // 状态行写明最后用的哪个地区。以前一个地区只要有
-        // 结果就停、拿第一条播，账号地区没这首时必播错。
-        let accountRegion = await withCheckedContinuation {
-            (cont: CheckedContinuation<String?, Never>) in
-            controller.requestStorefrontCountryCode { code, _ in
-                cont.resume(returning: code)
-            }
-        }
-        withExtendedLifetime(controller) {}
-        var regions: [String] = []
-        for r in [accountRegion, Locale.current.region?.identifier,
-                  "HK", "TW", "US"] {
-            if let r, !r.isEmpty, !regions.contains(r) { regions.append(r) }
-        }
-        lines.append("搜歌：\(target.title) - \(target.artist)"); show()
-        do {
-            var picked: [String: Any]? = nil
-            var pickedRegion = ""
-            var seen: [[String: Any]] = []
-            var seenIds = Set<String>()
-            for region in regions {
-                var regionResults: [[String: Any]] = []
-                for term in terms {
-                    var comps = URLComponents(
-                        string: "https://itunes.apple.com/search")!
-                    comps.queryItems = [
-                        URLQueryItem(name: "term", value: term),
-                        URLQueryItem(name: "media", value: "music"),
-                        URLQueryItem(name: "entity", value: "song"),
-                        URLQueryItem(name: "limit", value: "50"),
-                        URLQueryItem(name: "country", value: region),
-                    ]
-                    guard let url = comps.url,
-                          let (data, _) = try? await URLSession.shared
-                            .data(from: url),
-                          let obj = (try? JSONSerialization
-                            .jsonObject(with: data)) as? [String: Any]
-                    else { continue }
-                    for r in obj["results"] as? [[String: Any]] ?? [] {
-                        let id = (r["trackId"] as? NSNumber)?
-                            .stringValue ?? ""
-                        if !id.isEmpty, seenIds.insert(id).inserted {
-                            regionResults.append(r)
-                            seen.append(r)
-                        }
-                    }
-                    if pickApple(regionResults) != nil { break }
-                }
-                if let hit = pickApple(regionResults) {
-                    picked = hit
-                    pickedRegion = region
-                    break
-                }
-            }
-            guard let picked,
-                  let trackId = (picked["trackId"] as? NSNumber)?.stringValue
-            else {
-                // 认不到同一首宁可不播，也不拿第一条凑数；
-                // 把搜到的前几条摆出来，真机能看差在哪
-                lines.append("搜歌：没找到同一首，不播")
-                for r in seen.prefix(3) {
-                    let n = r["trackName"] as? String ?? ""
-                    let a = r["artistName"] as? String ?? ""
-                    lines.append("搜到：\(n) - \(a)")
-                }
-                show(); return
-            }
-            lines[lines.count - 1] =
-                "搜歌：\(target.title) - \(target.artist)（\(pickedRegion)）"
-            show()
-            let name = picked["trackName"] as? String ?? ""
-            let artist = picked["artistName"] as? String ?? ""
-            lines.append("歌曲：\(name) - \(artist)"); show()
-
-            if player.isPlaying { player.toggle() }
-            let system = MPMusicPlayerController.systemMusicPlayer
-            // 先暂停系统原来的队列再换歌：编号在她账号地区
-            // 播不了时，系统会接着播原来的歌，看着像播错歌
-            // （搜《晴天》播成《回到过去》就是这样）。
-            system.pause()
-            system.setQueue(with: [trackId])
-            lines.append("播放：加载中"); show()
-            let prepError = await withCheckedContinuation {
-                (cont: CheckedContinuation<Error?, Never>) in
-                system.prepareToPlay { cont.resume(returning: $0) }
-            }
-            if let prepError {
-                lines[lines.count - 1] =
-                    "播放：加载失败（\(prepError.localizedDescription)）"
-                show(); return
-            }
-            system.play()
-            // 等系统真播起来再核对：正在播的歌名和选的
-            // 对不上就摆明说，编号跨地区串歌也能看出来
-            for _ in 0..<10 {
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                if system.playbackState == .playing,
-                   let nowTitle = system.nowPlayingItem?.title,
-                   API.cleanTitlePublic(hans(nowTitle)) == cleanWant {
-                    break
-                }
-            }
-            let statusText: String
-            switch system.playbackState {
-            case .playing: statusText = "正在播放"
-            case .paused: statusText = "已暂停"
-            case .stopped: statusText = "已停止"
-            case .interrupted: statusText = "被打断"
-            case .seekingForward, .seekingBackward: statusText = "快进快退中"
-            @unknown default: statusText = "未知"
-            }
-            lines[lines.count - 1] = "播放：\(statusText)"
-            if let now = system.nowPlayingItem {
-                let same = API.cleanTitlePublic(hans(now.title ?? ""))
-                    == cleanWant
-                lines.append("系统正在播：\(now.title ?? "") - "
-                             + "\(now.artist ?? "")"
-                             + (same ? "" : "（和选的不一样，已停）"))
-                // 播的不是选的就停掉，不让错歌接着响
-                if !same, system.playbackState == .playing {
-                    system.pause()
-                }
-            }
-            // 编号播不了/播错：资料库有同一首就播资料库那份
-            let playingRight = system.playbackState == .playing
-                && API.cleanTitlePublic(
-                    hans(system.nowPlayingItem?.title ?? ""))
-                    == cleanWant
-            if !playingRight,
-               let item = AppleDirect.libraryMatch(
-                   title: target.title, artist: target.artist) {
-                system.setQueue(with: MPMediaItemCollection(
-                    items: [item]))
-                let libError = await withCheckedContinuation {
-                    (cont: CheckedContinuation<Error?, Never>) in
-                    system.prepareToPlay {
-                        cont.resume(returning: $0)
-                    }
-                }
-                if libError == nil {
-                    system.play()
-                    for _ in 0..<10 {
-                        try? await Task.sleep(
-                            nanoseconds: 500_000_000)
-                        if system.playbackState == .playing {
-                            break
-                        }
-                    }
-                    lines[lines.count - 1] =
-                        "播放：\(system.playbackState == .playing ? "正在播放（资料库）" : "已停止")"
-                }
-            }
-            show()
-        } catch {
-            lines.append("错误：\(error.localizedDescription)")
-            lines.append("\(error)")
-            show()
-        }
     }
 
     private var rowDivider: some View {
