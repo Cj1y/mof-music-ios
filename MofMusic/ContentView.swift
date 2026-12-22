@@ -10702,6 +10702,11 @@ struct LoginSheet: View {
             }
             .onDisappear { pollTask?.cancel() }
         }
+        // 网页里滑动/点登录面板不能把整个登录页拖收掉，
+        // 只能点取消或登录成功后关
+        .presentationDetents([.large])
+        .presentationDragIndicator(.hidden)
+        .interactiveDismissDisabled(true)
     }
     @ViewBuilder private var appleArea: some View {
         VStack(spacing: 14) {
@@ -10895,6 +10900,7 @@ struct WebLoginView: UIViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         var parent: WebLoginView
         var sent = false
+        var timer: Timer? = nil
         var lastHash = ""
         var lastSentAt = Date.distantPast
         // QQ 登录点开是弹窗，WKWebView 默认拦掉，
@@ -10989,13 +10995,20 @@ struct WebLoginView: UIViewRepresentable {
             view.load(URLRequest(url: url))
         }
         // 登录后页面不一定整页跳转，定时查一次 cookie
-        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { timer in
-            context.coordinator.check(view)
+        context.coordinator.timer = Timer.scheduledTimer(
+            withTimeInterval: 2, repeats: true) { [weak view] _ in
+            if let view { context.coordinator.check(view) }
         }
         return view
     }
     func updateUIView(_ uiView: WKWebView, context: Context) {
         context.coordinator.parent = self
+    }
+    static func dismantleUIView(_ uiView: WKWebView,
+                                coordinator: Coordinator) {
+        coordinator.timer?.invalidate()
+        coordinator.timer = nil
+        uiView.stopLoading()
     }
 }
 

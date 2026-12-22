@@ -7440,7 +7440,7 @@ enum ProviderAPI {
     /// 各平台支持的登录方式
     static func loginMethods(_ platform: String) -> [String] {
         switch platform {
-        case "netease": return ["扫码登录", "短信登录", "网页登录", "Cookie 登录"]
+        case "netease": return ["网页登录"]
         case "qq": return ["网页扫码"]
         case "kugou": return ["扫码登录", "短信登录", "Cookie 登录"]
         case "qishui": return ["扫码登录", "短信登录", "网页登录", "Cookie 登录"]
