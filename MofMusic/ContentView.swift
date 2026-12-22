@@ -2022,6 +2022,9 @@ struct HomeView: View {
     @State private var similarSeedId: String = ""
     @State private var extrasKey: String = ""
     @State private var extrasLoading = false
+    // 切账号后旧平台那路还没回来的加载作废，
+    // 不许晚到把新账号主页盖回旧平台
+    @State private var homeLoadEpoch = 0
     var body: some View {
         NavigationStack {
             if state.homeStyle == "瀑布" {
@@ -2029,7 +2032,17 @@ struct HomeView: View {
                     .toolbar(.hidden, for: .navigationBar)
                     .task { await load() }
                     .onChange(of: state.uid) { _ in Task { await load() } }
-.onChange(of: state.activeAccountId) { _ in Task { await load() } }
+.onChange(of: state.activeAccountId) { _ in resetForAccountChange(); Task { await load() } }
+.onChange(of: "\(state.accountLikedSongs.count)|\(state.accountLikedSongs.first?.key ?? "")") { _ in
+                        // 账号我喜欢晚到：无限推荐按这个账号风格重推，
+                        // 不留刚切过来时拿的平台热门那批
+                        if state.homeRecommendMode == "无限",
+                           state.homeMode == "推荐",
+                           recommendSeenKeys.isEmpty,
+                           !state.accountLikedSongs.isEmpty {
+                            Task { await load() }
+                        }
+                    }
                     .onChange(of: state.homeMode) { _ in Task { await load() } }
                     .onChange(of: state.homeRecommendMode) { _ in
                         recommendSeenKeys = []
@@ -2042,8 +2055,8 @@ struct HomeView: View {
                         PageTitleRow(title: "主页") {
                             withAnimation { proxy.scrollTo("top", anchor: .top) }
                         } menu: {
-                            if appleActive,
-                               let account = state.activeAccount {
+                            // 主页整页跟账号走，右上头像也摆当前账号
+                            if let account = state.activeAccount {
                                 AccountAvatarView(account: account,
                                                   size: 38)
                             }
@@ -2053,7 +2066,7 @@ struct HomeView: View {
                             if appleActive {
                                 appleHomeSections
                             } else if hasBigCards {
-                                SectionHead(title: "推荐歌单")
+                                SectionHead(title: bigCardsTitle)
                                 bigCardsRow
                             }
                             // Apple 主页不摆歌曲推荐列表，
@@ -2125,8 +2138,11 @@ struct HomeView: View {
                             }
                             }
                         } else if state.homeMode == "我喜欢的音乐" || state.homeMode == "liked" {
-                            SectionHead(title: "我喜欢的音乐", count: "\(likedSongs.count) 首")
-                            if !state.isSynced {
+                            // 我喜欢跟账号换：有账号只摆当前账号那份，
+                            // 没账号才摆 UID 同步那份
+                            SectionHead(title: "我喜欢的音乐",
+                                        count: "\(likedCardSongs.count) 首")
+                            if state.activeAccount == nil, !state.isSynced {
                                 Text("尚未同步“我喜欢的音乐”，去「我的」同步后显示")
                                     .font(.subheadline).foregroundStyle(G.inkSoft)
                                     .frame(maxWidth: .infinity).padding(.vertical, 28)
@@ -2136,8 +2152,14 @@ struct HomeView: View {
                                             .strokeBorder(G.line, lineWidth: 1)
                                     }
                                     .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                            } else if !likedSongs.isEmpty {
-                                SongCardList(songs: likedSongs, showPlayer: $showPlayer)
+                            } else if !likedCardSongs.isEmpty {
+                                SongCardList(songs: likedCardSongs,
+                                             showPlayer: $showPlayer)
+                            } else if state.accountLoading || loading {
+                                Text("加载中").font(.subheadline)
+                                    .foregroundStyle(G.inkSoft)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 28)
                             }
                         } else if let pl = state.homeLocalPlaylist {
                             SectionHead(title: pl.name, count: "\(pl.songs.count) 首")
@@ -2172,7 +2194,17 @@ struct HomeView: View {
                     }
                 }
                 .onChange(of: state.uid) { _ in Task { await load() } }
-                .onChange(of: state.activeAccountId) { _ in Task { await load() } }
+                .onChange(of: state.activeAccountId) { _ in resetForAccountChange(); Task { await load() } }
+.onChange(of: "\(state.accountLikedSongs.count)|\(state.accountLikedSongs.first?.key ?? "")") { _ in
+                        // 账号我喜欢晚到：无限推荐按这个账号风格重推，
+                        // 不留刚切过来时拿的平台热门那批
+                        if state.homeRecommendMode == "无限",
+                           state.homeMode == "推荐",
+                           recommendSeenKeys.isEmpty,
+                           !state.accountLikedSongs.isEmpty {
+                            Task { await load() }
+                        }
+                    }
                 .onChange(of: state.homeMode) { _ in Task { await load() } }
                 .onChange(of: state.homeRecommendMode) { _ in
                     recommendSeenKeys = []
@@ -2197,8 +2229,15 @@ struct HomeView: View {
     // 歌单卡进那个歌单、歌曲卡直接播那首，
     // 不拿一张卡冒充另一张。
     private var appleRecentSongs: [Song] {
-        let apple = state.recent.filter { $0.source == "apple" }
-        return apple.isEmpty ? state.recent : apple
+        // 整页跟账号走：Apple 主页最近播放只摆 Apple 的，
+        // 不拿其他平台最近播放顶
+        state.recent.filter { $0.source == "apple" }
+    }
+    /// 当前账号平台的最近播放；没账号摆全部
+    private var accountRecentSongs: [Song] {
+        guard let platform = state.activeAccount?.platform
+        else { return state.recent }
+        return state.recent.filter { $0.source == platform }
     }
     /// 常听艺人混单：我喜欢+推荐里出现最多的歌手，
     /// 照视频「周杰伦与类似艺人」那张卡的做法。
@@ -2435,6 +2474,48 @@ struct HomeView: View {
             .padding(.horizontal, -16)
         }
     }
+    /// 当前账号平台自己的推荐：先按这个账号我喜欢的风格
+    /// 在这个平台里找，不够用这个平台搜索首页的推荐/排行补。
+    /// 切酷狗全是酷狗歌、切 QQ 全是 QQ 歌，不混其他平台，
+    /// 也不拿网易云推荐顶。
+    private func platformRecommend(account: MusicAccount,
+                                   excluding: Set<String> = [],
+                                   limit: Int = 30,
+                                   styled: Bool) async -> [Song] {
+        var out: [Song] = []
+        var seen = Set<String>()
+        func add(_ songs: [Song]) {
+            for song in songs
+            where song.source == account.platform
+                && !excluding.contains(song.key)
+                && seen.insert(song.key).inserted {
+                out.append(song)
+                if out.count >= limit { return }
+            }
+        }
+        if styled, !state.accountLikedSongs.isEmpty,
+           state.activeAccountId == account.id {
+            add(await API.styleRecommend(
+                liked: state.accountLikedSongs,
+                excluding: excluding, limit: limit,
+                source: account.platform))
+        }
+        if out.count < limit {
+            let home = await API.searchHome(
+                source: account.platform)
+            add(home.recommend)
+            add(home.chart)
+        }
+        if out.count < limit, !styled,
+           !state.accountLikedSongs.isEmpty,
+           state.activeAccountId == account.id {
+            add(await API.styleRecommend(
+                liked: state.accountLikedSongs,
+                excluding: excluding.union(seen), limit: limit,
+                source: account.platform))
+        }
+        return Array(out.prefix(limit))
+    }
     /// 无限推荐下拉换一批：拿新的 30 首整批换掉
     /// 现在摆着的，不往后累加，主页永远就 30 首。
     /// 避开这轮已经摆过的，不在两批之间来回换；
@@ -2446,6 +2527,7 @@ struct HomeView: View {
               !appleRecommendMoreBusy else { return }
         appleRecommendMoreBusy = true
         defer { appleRecommendMoreBusy = false }
+        let account = state.activeAccount
         let currentKeys = Set(recommend.map(\.key))
         // 同一首换个音源 key 就变了，只认 key 会把
         // 刚摆过的歌又摆回来；歌名+歌手一起认
@@ -2459,14 +2541,15 @@ struct HomeView: View {
                 return await AppleDirect.homeRecommend(
                     excluding: excluding, limit: 30)
             }
-            // 按当前账号我喜欢推：哪个平台账号就用哪个的，
-            // 拿不到才退 UID 我喜欢/本地收藏
-            let basis = !state.accountLikedSongs.isEmpty
-                ? state.accountLikedSongs
-                : (!accountLikedSongs.isEmpty
-                   ? accountLikedSongs
-                   : (!likedSongs.isEmpty ? likedSongs
-                      : state.favorites + state.recent))
+            // 有账号只推当前账号平台的：切酷狗下拉换的
+            // 还是酷狗歌，不退 UID/本地/其他平台
+            if let account {
+                return await platformRecommend(
+                    account: account, excluding: excluding,
+                    limit: 30, styled: true)
+            }
+            let basis = !likedSongs.isEmpty ? likedSongs
+                : state.favorites + state.recent
             if !basis.isEmpty {
                 return await API.styleRecommend(
                     liked: basis, excluding: excluding, limit: 30)
@@ -2484,7 +2567,10 @@ struct HomeView: View {
                 recommendSeenKeys = []
             }
         }
-        guard state.homeRecommendMode == "无限" else { return }
+        // 下拉途中切了账号，这批旧平台的作废
+        guard state.homeRecommendMode == "无限",
+              state.activeAccountId == (account?.id ?? "")
+        else { return }
         var seen = Set<String>()
         var batch = Array(more.filter {
             !currentKeys.contains($0.key)
@@ -2495,9 +2581,17 @@ struct HomeView: View {
             // 新批拿不够（甚至一首没拿到）也不能把旧的
             // 32 首原样留着：用手边真歌池子补满 30，
             // 整批换掉，下拉永远换一批、永远 30 首
-            let pool = dailySongs + radarSongs + roamSongs
-                + similarSongs + accountLikedSongs + likedSongs
-                + state.favorites + state.recent
+            // 补批也只用当前账号平台的歌池
+            let pool: [Song]
+            if let account {
+                pool = account.platform == "netease"
+                    ? dailySongs + radarSongs + roamSongs
+                        + similarSongs + state.accountLikedSongs
+                        + accountRecentSongs
+                    : state.accountLikedSongs + accountRecentSongs
+            } else {
+                pool = likedSongs + state.favorites + state.recent
+            }
             for song in pool.shuffled() {
                 if batch.count >= 30 { break }
                 guard !currentKeys.contains(song.key),
@@ -2519,6 +2613,9 @@ struct HomeView: View {
         recommend = batch
         if appleActive {
             HomeCache.saveAppleRecommend(batch)
+        } else if let account, account.platform != "netease" {
+            HomeCache.saveAccountRecommend(
+                batch, accountId: account.id)
         } else {
             HomeCache.saveRecommend(batch, uid: state.uid)
         }
@@ -2800,12 +2897,14 @@ struct HomeView: View {
                 if showLikedCard {
                     bigCard(title: "我喜欢的音乐",
                             cover: likedCardCover,
-                            songs: likedCardSongs)
+                            songs: likedCardSongs,
+                            loading: state.accountLoading
+                                && likedCardSongs.isEmpty)
                 }
-                if !state.recent.isEmpty {
+                if !accountRecentSongs.isEmpty {
                     bigCard(title: "最近播放",
-                            cover: state.recent.first?.cover ?? "",
-                            songs: state.recent)
+                            cover: accountRecentSongs.first?.cover ?? "",
+                            songs: accountRecentSongs)
                 }
                 if neteaseAccount != nil {
                     bigCard(title: "每日推荐",
@@ -2821,14 +2920,12 @@ struct HomeView: View {
                             cover: similarSongs.first?.cover ?? "",
                             songs: similarSongs)
                 }
-                // 前面已有私人雷达大图，推荐歌单里的雷达不再重复摆；
-                // 切到 Apple 时大图换 Apple 歌单（我喜欢已单独摆）
-                ForEach(Array((appleActive
-                    ? state.accountPlaylists.filter { !$0.liked }
-                    : playlists.filter {
-                        neteaseAccount == nil
-                            || !$0.name.contains("雷达")
-                    }).enumerated()), id: \.offset) { _, pl in
+                // 大卡歌单跟账号换：切酷狗摆酷狗歌单、
+                // 切 QQ 摆 QQ 歌单；只有当前是网易云账号
+                // （或没账号）才摆网易云推荐歌单，
+                // 前面已有私人雷达时雷达歌单不重复摆
+                ForEach(Array(bigCardPlaylists.enumerated()),
+                        id: \.offset) { _, pl in
                     NavigationLink {
                         RemotePlaylistView(playlist: pl, showPlayer: $showPlayer)
                     } label: {
@@ -2841,48 +2938,99 @@ struct HomeView: View {
         }
         .padding(.horizontal, -16)
     }
-    // 网易云登录账号：当前账号是网易云就用它，
-    // 不是就用最近登录的网易云账号（凭证从 Keychain 拿最新一份）
-    /// 当前账号切到 Apple：首页推荐同步 Apple，
-    /// 网易云大图那几份先收起来，切回去再回来
+    /// 主页整页跟当前账号走：切哪个平台账号，
+    /// 我喜欢、歌单大卡、歌曲推荐、最近播放全换那个平台的。
+    /// 以前只要登过网易云，切酷狗主页还是网易云大图和推荐。
     private var appleActive: Bool {
         state.activeAccount?.platform == "apple"
     }
+    /// 只有当前账号就是网易云，才摆网易云每日/雷达/漫游/相似
     private var neteaseAccount: MusicAccount? {
-        guard !appleActive,
-              state.accounts.contains(where: { $0.platform == "netease" })
-        else { return nil }
-        return AccountStore.account(for: "netease")
+        guard let account = state.activeAccount,
+              account.platform == "netease" else { return nil }
+        return AccountStore.account(for: "netease") ?? account
     }
+    /// 我喜欢跟账号换：有账号只认当前账号那份，
+    /// 拿不到先空着等它回来，不拿 UID/其他平台顶；
+    /// 没账号才摆 UID 同步那份
     private var likedCardSongs: [Song] {
-        if appleActive { return state.accountLikedSongs }
-        return !accountLikedSongs.isEmpty ? accountLikedSongs : likedSongs
+        if state.activeAccount != nil {
+            return state.accountLikedSongs
+        }
+        return likedSongs
     }
     private var showLikedCard: Bool {
-        if appleActive {
+        if state.activeAccount != nil {
             return state.accountLikedPlaylist != nil
                 || !likedCardSongs.isEmpty
+                || state.accountLoading
         }
-        return neteaseAccount != nil || !likedCardSongs.isEmpty
+        return !likedCardSongs.isEmpty
     }
     private var likedCardCover: String {
-        if let cover = state.accountLikedPlaylist?.cover,
-           !cover.isEmpty { return cover }
+        if state.activeAccount != nil {
+            if let cover = state.accountLikedPlaylist?.cover,
+               !cover.isEmpty { return cover }
+            return likedCardSongs.first?.cover ?? ""
+        }
         if let cover = state.likedPlaylist?.cover,
            !cover.isEmpty { return cover }
         return likedCardSongs.first?.cover ?? ""
     }
+    /// 大卡歌单：有账号摆当前账号歌单（我喜欢已单独摆），
+    /// 网易云账号摆每日推荐歌单，没账号摆公开推荐歌单
+    private var bigCardPlaylists: [PlaylistInfo] {
+        guard let account = state.activeAccount else {
+            return playlists
+        }
+        if account.platform == "netease" {
+            return playlists.filter { !$0.name.contains("雷达") }
+        }
+        return state.accountPlaylists.filter { !$0.liked }
+    }
+    private var bigCardsTitle: String {
+        guard let account = state.activeAccount,
+              account.platform != "netease" else {
+            return "推荐歌单"
+        }
+        return "\(MusicSource.name(account.platform))歌单"
+    }
     private var hasBigCards: Bool {
-        showLikedCard
-            || !(appleActive ? state.accountPlaylists : playlists)
-                .isEmpty
+        showLikedCard || !accountRecentSongs.isEmpty
+            || neteaseAccount != nil
+            || !bigCardPlaylists.isEmpty
+    }
+    /// 切账号立刻清掉上一平台主页内容，先摆新账号缓存，
+    /// 不让旧平台推荐/大卡在新主页上露脸
+    private func resetForAccountChange() {
+        homeLoadEpoch += 1
+        recommendSeenKeys = []
+        appleCards = []
+        accountLikedSongs = []
+        dailySongs = []; radarSongs = []
+        roamSongs = []; similarSongs = []
+        similarSeedId = ""; extrasKey = ""
+        if let account = state.activeAccount {
+            if account.platform == "apple" {
+                recommend = HomeCache.appleRecommend
+            } else if account.platform == "netease" {
+                recommend = HomeCache.recommend(uid: state.uid)
+            } else {
+                recommend = HomeCache.accountRecommend(
+                    accountId: account.id)
+            }
+        } else {
+            recommend = HomeCache.recommend(uid: state.uid)
+        }
     }
     @ViewBuilder
     private func bigCard(title: String, cover: String,
-                         songs: [Song]) -> some View {
+                         songs: [Song],
+                         loading: Bool = false) -> some View {
         NavigationLink {
             SongListView(title: title, cover: cover, songs: songs,
-                         loading: songs.isEmpty && extrasLoading,
+                         loading: songs.isEmpty
+                            && (loading || extrasLoading),
                          showPlayer: $showPlayer)
         } label: {
             bigCardLabel(title: title, cover: cover)
@@ -2967,7 +3115,8 @@ struct HomeView: View {
         let ro = await roam
         let si = await similar
         let li = await liked
-        guard extrasKey == key else { return }
+        guard extrasKey == key,
+              state.activeAccountId == account.id else { return }
         if !li.isEmpty { accountLikedSongs = li }
         if !d.isEmpty { dailySongs = d }
         if !r.isEmpty { radarSongs = r }
@@ -2987,8 +3136,10 @@ struct HomeView: View {
         if state.homeRecommendMode == "无限",
            recommendSeenKeys.isEmpty, !li.isEmpty {
             let styled = await API.styleRecommend(
-                liked: li, limit: 30)
-            if extrasKey == key, !styled.isEmpty,
+                liked: li, limit: 30, source: "netease")
+            if extrasKey == key,
+               state.activeAccountId == account.id,
+               !styled.isEmpty,
                state.homeRecommendMode == "无限",
                recommendSeenKeys.isEmpty {
                 recommend = styled
@@ -3001,7 +3152,9 @@ struct HomeView: View {
         }) {
             let si2 = await NeteaseDirect.similarSongs(
                 account: account, seedId: first.remoteId)
-            if extrasKey == key, !si2.isEmpty {
+            if extrasKey == key,
+               state.activeAccountId == account.id,
+               !si2.isEmpty {
                 similarSongs = si2
                 similarSeedId = first.remoteId
                 extrasKey = "\(account.id)|\(first.remoteId)"
@@ -3012,13 +3165,15 @@ struct HomeView: View {
     /// 后台拿新的（资料库常听 + Apple 热门）再换；
     /// 歌单大图走已同步的 Apple 歌单，没同步先触发一次。
     private func loadAppleHome() async {
+        let accountId = state.activeAccountId
         let cached = HomeCache.appleRecommend
         if !cached.isEmpty { recommend = cached }
         if state.accountPlaylists.isEmpty {
             state.refreshAccountData()
         }
         let fresh = await AppleDirect.homeRecommend()
-        guard appleActive else { return }
+        guard appleActive,
+              state.activeAccountId == accountId else { return }
         if !fresh.isEmpty {
             recommend = fresh
             HomeCache.saveAppleRecommend(fresh)
@@ -3028,13 +3183,14 @@ struct HomeView: View {
         let cards = await AppleDirect.homeCards(
             liked: state.accountLikedSongs,
             recommend: recommend)
-        guard appleActive else { return }
+        guard appleActive,
+              state.activeAccountId == accountId else { return }
         if !cards.isEmpty { appleCards = cards }
     }
     private var waterfallSongs: [Song] {
         let base: [Song]
         if state.homeMode == "我喜欢的音乐" || state.homeMode == "liked" {
-            base = likedSongs
+            base = likedCardSongs
         } else if let pl = state.homeLocalPlaylist {
             base = pl.songs
         } else if state.homeSyncedPlaylist != nil {
@@ -3064,33 +3220,80 @@ struct HomeView: View {
         }
         loading = true
         defer { loading = false }
+        // 这次加载认准开始时的账号：中途切账号，
+        // 旧平台晚回来的结果一律作废，不盖新主页
+        homeLoadEpoch += 1
+        let epoch = homeLoadEpoch
+        let account = state.activeAccount
+        let uid = state.uid
+        func stillCurrent() -> Bool {
+            epoch == homeLoadEpoch
+                && state.activeAccountId == (account?.id ?? "")
+                && state.uid == uid
+        }
+        // 当前账号歌单/我喜欢还没拉就马上拉：
+        // 切酷狗主页大卡和我喜欢等的是酷狗那份
+        if account != nil, state.accountPlaylists.isEmpty,
+           !state.accountLoading {
+            state.refreshAccountData()
+        }
         // 切到 Apple：首页推荐同步 Apple，不拿网易云那份
         if appleActive, state.homeMode == "推荐" {
             await loadAppleHome()
             return
         }
-        // 网易云登录大图那几份并行拿，不挡主页其他部分
-        Task { await loadNeteaseExtras() }
-        // 这次加载认准开始时的 UID：中途同步/登出/换号，
-        // 旧那路拿回来的推荐不许再摆上来和新的一份打架
-        let uid = state.uid
-        if recommendUID != uid {
-            // 刚同步（或登出/换号）：马上扔掉上一份推荐，
-            // 只摆当前这份的缓存；同步后没用户缓存就先空着，
-            // 绝不让默认推荐露脸
-            recommendUID = uid
-            recommend = HomeCache.recommend(uid: uid)
-            likedSongs = []
+        // 切 QQ/酷狗/汽水/波点：推荐只拿这个平台自己的，
+        // 大卡摆这个账号歌单（bigCardsRow），我喜欢摆
+        // 这个账号的，整页不留网易云那份
+        if let account, account.platform != "netease",
+           account.platform != "apple",
+           state.homeMode == "推荐" {
+            if recommend.first?.source != account.platform {
+                recommend = HomeCache.accountRecommend(
+                    accountId: account.id)
+            }
+            for attempt in 0..<2 {
+                let fresh = await platformRecommend(
+                    account: account, limit: 30,
+                    styled: state.homeRecommendMode == "无限")
+                guard stillCurrent() else { return }
+                if !fresh.isEmpty {
+                    recommend = fresh
+                    HomeCache.saveAccountRecommend(
+                        fresh, accountId: account.id)
+                    break
+                }
+                if attempt == 0 {
+                    try? await Task.sleep(
+                        nanoseconds: 1_000_000_000)
+                    guard stillCurrent() else { return }
+                }
+            }
+            return
         }
-        // 从 Apple 切回来：别留着 Apple 推荐，先摆回网易云缓存那份，
-        // 每日推荐拿到了再换（loadNeteaseExtras 里）
-        if !appleActive, recommend.first?.source == "apple" {
-            recommend = HomeCache.recommend(uid: uid)
+        // 只有当前是网易云账号才拿网易云大图那几份
+        if neteaseAccount != nil {
+            Task { await loadNeteaseExtras() }
         }
-        // 冷启动先摆缓存的我喜欢整单，后台刷新好了再换
-        if likedSongs.isEmpty, let pl = state.likedPlaylist,
-           let cached = await PlaylistCache.load("pl-\(pl.id)") {
-            if state.uid == uid { likedSongs = cached.songs }
+        if account == nil || account?.platform == "netease" {
+            if recommendUID != uid {
+                // 刚同步（或登出/换号）：马上扔掉上一份推荐，
+                // 只摆当前这份的缓存；同步后没用户缓存就先空着，
+                // 绝不让默认推荐露脸
+                recommendUID = uid
+                recommend = HomeCache.recommend(uid: uid)
+                likedSongs = []
+            }
+            // 从别的平台切回网易云/没账号：别留上一平台推荐
+            if let first = recommend.first,
+               first.source != "netease" {
+                recommend = HomeCache.recommend(uid: uid)
+            }
+            // 冷启动先摆缓存的我喜欢整单，后台刷新好了再换
+            if likedSongs.isEmpty, let pl = state.likedPlaylist,
+               let cached = await PlaylistCache.load("pl-\(pl.id)") {
+                if stillCurrent() { likedSongs = cached.songs }
+            }
         }
         // 主页选了网易云同步歌单：先摆缓存整单，再后台拿新的，
         // 换了歌单旧那份不许摆上来
@@ -3112,11 +3315,13 @@ struct HomeView: View {
                                    songs: fresh.songs)
             }
         }
-        // 并行拿，不排队。同步了只拿用户风格推荐，
-        // 默认推荐连请求都不发；没同步才拿默认推荐。
-        // 拿到空的留缓存；今日推荐还空就隔一秒再试一次。
+        // 主页模式不是推荐时，推荐不用再拿
+        guard state.homeMode == "推荐" else { return }
+        // 并行拿，不排队。拿到空的留缓存；
+        // 今日推荐还空就隔一秒再试一次。
         for attempt in 0..<2 {
-            // 网易云登录后推荐歌单用每日推荐歌单，拿不到再退回公开推荐
+            // 网易云账号推荐歌单用每日推荐歌单，
+            // 拿不到退公开推荐；没账号用公开推荐
             let neAccount = neteaseAccount
             async let freshPlaylists: [PlaylistInfo] = {
                 if let neAccount {
@@ -3126,22 +3331,25 @@ struct HomeView: View {
                 }
                 return await API.recommendPlaylists()
             }()
-            let likedId = uid.isEmpty ? nil : state.likedPlaylist?.id
+            let likedId = (account == nil
+                           || account?.platform == "netease")
+                && !uid.isEmpty ? state.likedPlaylist?.id : nil
             async let freshLiked: [Song] = {
                 guard let likedId else { return [] }
                 return await API.playlistSongs(id: likedId).songs
             }()
             async let freshDefault: [Song] = {
-                guard uid.isEmpty, neAccount == nil else { return [] }
+                guard account == nil, uid.isEmpty else { return [] }
                 return await API.recommendSongs()
             }()
             let pls = await freshPlaylists
+            guard stillCurrent() else { return }
             if !pls.isEmpty {
                 playlists = pls
                 HomeCache.savePlaylists(pls)
             }
             let liked = await freshLiked
-            guard state.uid == uid else { return }
+            guard stillCurrent() else { return }
             if !liked.isEmpty {
                 likedSongs = liked
                 // 顺手存进歌单缓存：点进「我喜欢的音乐」直接摆，不再重新拉整单
@@ -3152,15 +3360,17 @@ struct HomeView: View {
             }
             if neteaseAccount != nil,
                state.homeRecommendMode == "每日推荐" {
-                // 登录后今日推荐用每日推荐接口（loadNeteaseExtras 里），
-                // 这里不再拿默认/风格推荐盖掉它
-            } else if !state.accountLikedSongs.isEmpty {
-                // 主页按当前账号我喜欢推（QQ/酷狗/汽水/波点/
-                // 网易云无限都一样），不拿默认推荐顶
-                if recommendSeenKeys.isEmpty {
+                // 网易云每日推荐用每日推荐接口
+                // （loadNeteaseExtras 里），这里不盖它
+            } else if let account {
+                // 网易云无限：按这个账号我喜欢在这个平台推
+                let basis = !state.accountLikedSongs.isEmpty
+                    ? state.accountLikedSongs : accountLikedSongs
+                if recommendSeenKeys.isEmpty, !basis.isEmpty {
                     let styled = await API.styleRecommend(
-                        liked: state.accountLikedSongs, limit: 30)
-                    guard state.uid == uid else { return }
+                        liked: basis, limit: 30,
+                        source: account.platform)
+                    guard stillCurrent() else { return }
                     if !styled.isEmpty {
                         recommend = styled
                         HomeCache.saveRecommend(styled, uid: uid)
@@ -3168,19 +3378,19 @@ struct HomeView: View {
                 }
             } else if uid.isEmpty {
                 let fresh = await freshDefault
-                guard state.uid == uid else { return }
+                guard stillCurrent() else { return }
                 if !fresh.isEmpty {
                     recommend = state.homeRecommendMode == "无限"
                         ? Array(fresh.prefix(30)) : fresh
                     HomeCache.saveRecommend(recommend, uid: uid)
                 }
             } else {
-                // 新拿的我喜欢为空就用缓存那份算风格，
-                // 不因为一次没拿到就退回默认推荐
+                // 没账号、UID 同步：按同步我喜欢的风格推，
+                // 新拿的为空就用缓存那份，不退默认推荐
                 let basis = liked.isEmpty ? likedSongs : liked
                 if !basis.isEmpty {
                     let styled = await API.styleRecommend(liked: basis)
-                    guard state.uid == uid else { return }
+                    guard stillCurrent() else { return }
                     if !styled.isEmpty {
                         recommend = styled
                         HomeCache.saveRecommend(styled, uid: uid)
@@ -3190,7 +3400,7 @@ struct HomeView: View {
             if !recommend.isEmpty { break }
             if attempt == 0 {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
-                guard state.uid == uid else { return }
+                guard stillCurrent() else { return }
             }
         }
     }
@@ -4451,21 +4661,27 @@ struct FlowChips: View {
 
 // MARK: - 我的 / 设置 / 同步
 
-/// 「我的」页我喜欢：摆同步来的那份。
-/// 以前直接摆本地 favorites，登录/UID 同步了这边还是空的。
-/// 当前账号我喜欢优先，拿不到退 UID 同步歌单，再退本地收藏。
+/// 「我的」页我喜欢跟账号换：有账号只摆当前账号那份，
+/// 拿不到先空着等，不退 UID/本地收藏冒充这个账号的；
+/// 没账号才摆 UID 同步那份，再退本地收藏。
 struct MineLikedView: View {
     @EnvironmentObject var state: AppState
     @Binding var showPlayer: Bool
     @State private var syncedSongs: [Song] = []
     @State private var loading = false
     private var songs: [Song] {
-        if !state.accountLikedSongs.isEmpty { return state.accountLikedSongs }
+        if state.activeAccount != nil {
+            return state.accountLikedSongs
+        }
         if !syncedSongs.isEmpty { return syncedSongs }
         return state.favorites
     }
     private var cover: String {
-        if let c = state.accountLikedPlaylist?.cover, !c.isEmpty { return c }
+        if state.activeAccount != nil {
+            if let c = state.accountLikedPlaylist?.cover,
+               !c.isEmpty { return c }
+            return songs.first?.cover ?? ""
+        }
         if let c = state.likedPlaylist?.cover, !c.isEmpty { return c }
         return songs.first?.cover ?? ""
     }
@@ -4478,10 +4694,14 @@ struct MineLikedView: View {
             }
     }
     private func load() async {
-        // 账号我喜欢还没拿到就再拉一次，拿到后 state 变了列表自己换
-        if state.activeAccount != nil, state.accountLikedSongs.isEmpty,
-           !state.accountLoading {
-            state.refreshAccountData()
+        // 账号我喜欢还没拿到就再拉一次，拿到后 state 变了列表自己换；
+        // 有账号就不拉 UID 那份，切哪个账号看哪个账号的我喜欢
+        if state.activeAccount != nil {
+            if state.accountLikedSongs.isEmpty,
+               !state.accountLoading {
+                state.refreshAccountData()
+            }
+            return
         }
         guard let pl = state.likedPlaylist else { return }
         let uid = state.uid
@@ -9392,10 +9612,26 @@ enum VoiceCommand {
     private static func playLiked() {
         let state = AppState.shared
         Task { @MainActor in
-            var songs = state.favorites
-            if let playlist = state.likedPlaylist {
-                let result = await API.playlistSongs(id: playlist.id)
-                if !result.songs.isEmpty { songs = result.songs }
+            // 语音我喜欢也跟账号换：有账号播当前账号那份，
+            // 还没拉到就现拉这个账号的，不播 UID/本地那份
+            var songs: [Song] = []
+            if let account = state.activeAccount {
+                songs = state.accountLikedSongs
+                if songs.isEmpty {
+                    let pls = await ProviderAPI.playlists(
+                        account: account)
+                    if let liked = pls.first(where: { $0.liked }) {
+                        songs = await ProviderAPI.playlistSongs(
+                            account: account, playlist: liked)
+                    }
+                }
+            } else {
+                songs = state.favorites
+                if let playlist = state.likedPlaylist {
+                    let result = await API.playlistSongs(
+                        id: playlist.id)
+                    if !result.songs.isEmpty { songs = result.songs }
+                }
             }
             if songs.isEmpty {
                 state.showToast("先同步我喜欢的音乐")

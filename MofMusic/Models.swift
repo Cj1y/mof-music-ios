@@ -152,10 +152,36 @@ enum HomeCache {
                 timeStyle: .none),
             forKey: appleRecommendDayKey)
     }
+    // 非 Apple 账号首页推荐按账号单独缓存：切酷狗先摆酷狗
+    // 那份、切 QQ 先摆 QQ 那份，绝不先露上一平台的推荐。
+    // 按天存，昨天的每日推荐不冒充今天的。
+    private static func accountRecommendKey(_ accountId: String) -> String {
+        let day = DateFormatter.localizedString(
+            from: Date(), dateStyle: .short, timeStyle: .none)
+        return "homeAccountRecommendV1-\(accountId)-\(day)"
+    }
+    static func accountRecommend(accountId: String) -> [Song] {
+        cachedRecommend(accountRecommendKey(accountId))
+    }
+    static func saveAccountRecommend(_ songs: [Song],
+                                     accountId: String) {
+        var seen = Set<String>()
+        let clean = songs.filter {
+            !$0.title.isEmpty && seen.insert($0.key).inserted
+        }
+        guard !clean.isEmpty,
+              let data = try? JSONEncoder().encode(clean) else { return }
+        UserDefaults.standard.set(
+            data, forKey: accountRecommendKey(accountId))
+    }
     static func initialRecommend() -> [Song] {
-        if AccountStore.active()?.platform == "apple" {
-            let apple = appleRecommend
-            if !apple.isEmpty { return apple }
+        if let account = AccountStore.active() {
+            if account.platform == "apple" {
+                return appleRecommend
+            }
+            if account.platform != "netease" {
+                return accountRecommend(accountId: account.id)
+            }
         }
         return recommend(uid: storedUID)
     }
@@ -1508,7 +1534,8 @@ return ""
     /// limit：这一批拿几首（首页下拉一次 30）。
     static func styleRecommend(liked: [Song],
                                excluding: Set<String> = [],
-                               limit: Int = 30) async -> [Song] {
+                               limit: Int = 30,
+                               source: String? = nil) async -> [Song] {
         var freq: [String: Int] = [:]
         for s in liked {
             for part in s.artist.split(separator: "/") {
@@ -1528,8 +1555,10 @@ return ""
                 group.addTask {
                     var merged: [Song] = []
                     var seen = Set<String>()
-                    for source in enabledSources {
-                        let hits = await search(artist, source: source).filter {
+                    // 首页跟账号走时只搜当前账号平台：
+                    // 切酷狗推荐全是酷狗歌，不混其他平台
+                    for src in source.map({ [$0] }) ?? enabledSources {
+                        let hits = await search(artist, source: src).filter {
                             $0.artist.lowercased().contains(artist.lowercased()) && !likedKeys.contains($0.key) && !excluding.contains($0.key)
                         }
                         for hit in hits where seen.insert(hit.key).inserted {
@@ -10108,7 +10137,8 @@ final class AppState: ObservableObject {
             let playlists = await ProviderAPI.playlists(account: account)
             guard let self, epoch == self.accountEpoch else { return }
             self.accountPlaylists = playlists
-            self.accountLoading = false
+            // 我喜欢整单还没拉完，加载状态先别关：
+            // 主页/我的页我喜欢等的是当前账号那份
             if account.platform == "apple" {
                 // 切到 Apple 马上同步封面：歌单封面已随歌单
                 // 一起回来，歌曲封面后台全抓存本地
@@ -10133,6 +10163,9 @@ final class AppState: ObservableObject {
                 // 害得登录同步了那边还是本地空收藏
                 self.accountLikedSongs = songs
                 self.accountLikedKeys = Set(songs.map { $0.key })
+            }
+            if epoch == self.accountEpoch {
+                self.accountLoading = false
             }
         }
     }
