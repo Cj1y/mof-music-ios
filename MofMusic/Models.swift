@@ -2463,7 +2463,8 @@ return ""
     private static let lyricLock = NSLock()
 
     private static func lyricCacheKey(_ song: Song) -> String {
-        song.key + "|" + sourceSignature
+        // v2：旧缓存存的是没逐字的逐行版，换版重拿逐字
+        song.key + "|" + sourceSignature + "|lyricv2"
     }
 
     /// 同步读本地歌词（内存/磁盘），有就立刻摆，不等网络
@@ -2528,10 +2529,18 @@ return ""
                 return ([], false)
             }()
             async let matched: ([LyricLine]?, Bool) = {
-                let title = cleanTitle(song.title)
-                let artist = firstArtist(song)
+                // Apple 歌名歌手常是繁体，先转简体再认，
+                // 不然网易云同一首认不到、逐字拿不回来
+                var want = song
+                want.title = AppleDirect.hans(song.title)
+                want.artist = AppleDirect.hans(song.artist)
+                let title = cleanTitle(want.title)
+                let artist = firstArtist(want)
                 let hits = await search("\(title) \(artist)", source: "netease")
-                guard let hit = hits.first(where: { sourceMatch($0, as: song) })
+                guard let hit = hits.first(where: {
+                    sourceMatch($0, as: want)
+                        || sourceMatch($0, as: song)
+                })
                 else { return (nil, !hits.isEmpty) }
                 return await neteaseLyrics(id: hit.remoteId)
             }()
@@ -2565,9 +2574,16 @@ return ""
     private static func neteaseLyrics(id: String) async -> ([LyricLine]?, Bool) {
         let direct = await NeteaseDirect.lyrics(
             id: id, account: AccountStore.account(for: "netease"))
-        if !direct.isEmpty { return (direct, true) }
+        func hasWords(_ lines: [LyricLine]) -> Bool {
+            lines.filter { $0.words.count > 1 }.count >= 3
+        }
+        if hasWords(direct) { return (direct, true) }
+        // 直连只拿到逐行不算完：再去网页接口拿逐字版，
+        // 有逐字用逐字，没有才退回直连逐行
         let d = await get("/api/lyric?id=\(id)")
-        guard let d else { return (nil, false) }
+        guard let d else {
+            return direct.isEmpty ? (nil, false) : (direct, true)
+        }
         let lrc = d["lyric"] as? String ?? ""
         let tlrc = d["tlyric"] as? String ?? ""
         let yrc = d["yrc"] as? String ?? ""
@@ -2577,7 +2593,10 @@ return ""
         let useYrc = yrcLines.count >= 3
             && yrcLines.filter { $0.words.count > 1 }.count >= 3
         let base = useYrc ? yrcLines : parseLRC(lrc)
-        if base.isEmpty { return (nil, true) }
+        if base.isEmpty {
+            return direct.isEmpty ? (nil, true) : (direct, true)
+        }
+        if !useYrc, !direct.isEmpty { return (direct, true) }
         let transRaw = (useYrc && !parseLRC(ytlrc).isEmpty) ? ytlrc : tlrc
         let trans = parseLRC(transRaw)
         if trans.isEmpty { return (base, true) }
@@ -3079,9 +3098,11 @@ enum NeteaseDirect {
         let cookies = account?.cookies ?? [:]
         if let (json, _) = await eapi(
             "/song/lyric/v1",
-            payload: ["id": song.remoteId, "cp": false, "lv": 0,
-                      "kv": 0, "tv": 0, "rv": 0, "yv": 0,
-                      "ytv": 0, "yrv": 0],
+            // 版本号 -1 才回逐字 yrc，写 0 只回逐行，
+            // 逐字歌词就是这么没的
+            payload: ["id": song.remoteId, "cp": false, "lv": -1,
+                      "kv": -1, "tv": -1, "rv": -1, "yv": -1,
+                      "ytv": -1, "yrv": -1],
             cookies: cookies) {
             let yrc = PJSON.str(PJSON.dict(json["yrc"])["lyric"])
             let lrc = PJSON.str(PJSON.dict(json["lrc"])["lyric"])
