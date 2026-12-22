@@ -8946,7 +8946,7 @@ final class VoiceInput: ObservableObject {
             var didLoad = self.feedback == "已暂停" || self.feedback.hasPrefix("搜索")
             // OK 最多等约 6 秒出声：加载太久也不把岛挂死，
             // 超时走网络错误/加载失败动作
-            for _ in 0..<(waitsForSound ? 63 : 51) {
+            for _ in 0..<(waitsForSound ? 63 : 90) {
                 guard !Task.isCancelled else { return }
                 let player = AppState.shared.player
                 if self.feedback == "已暂停" { break }
@@ -8965,7 +8965,7 @@ final class VoiceInput: ObservableObject {
             guard !Task.isCancelled else { return }
             // 等到真出声才从「OK」换「开始播放」，
             // 停一下就消失；其他手动反馈停 1.2 秒看清
-            if didLoad && waitsForSound {
+            if didLoad && (waitsForSound || self.feedback == "开始播放") {
                 self.phase = "executing"
                 self.text = "开始播放"
                 try? await Task.sleep(nanoseconds: 600_000_000)
@@ -8995,6 +8995,32 @@ final class VoiceInput: ObservableObject {
         }
     }
 
+    /// 天气/心情的回话摆岛里停久一点能看完，
+    /// 不走等出声那套计时
+    func showSmartReply(_ reply: String, seconds: Double) {
+        feedbackTask?.cancel()
+        feedback = reply
+        text = reply
+        phase = "executing"
+        feedbackTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(
+                nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard let self = self, !Task.isCancelled else { return }
+            self.feedback = ""
+            self.phase = ""
+            self.text = ""
+        }
+    }
+
+    /// 智能层判完要放歌：岛回到 OK 等出声，
+    /// 出声换「开始播放」照旧
+    func markSmartPlaying() {
+        guard phase == "thinking" || phase == "executing" else { return }
+        feedback = "开始播放"
+        phase = "waitingOK"
+        text = "OK"
+    }
+
     /// 松手后岛上显示的反馈字
     private static func feedbackText(_ heard: String) -> String {
         if heard.contains("暂停") || heard == "停"
@@ -9020,6 +9046,7 @@ final class VoiceInput: ObservableObject {
                 return q.isEmpty ? "打开搜索" : "搜索" + q
             }
         }
+        if VoiceCommand.needsSmart(heard) { return "想一想" }
         return "开始播放"
     }
 
@@ -9275,7 +9302,8 @@ enum VoiceCommand {
         return previous[right.count]
     }
 
-    static func run(_ raw: String, wasPlaying: Bool) {
+    static func run(_ raw: String, wasPlaying: Bool,
+                    allowSmart: Bool = true) {
         let state = AppState.shared
         var cmd = corrected(raw, songs: playlistSongs())
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -9425,6 +9453,12 @@ enum VoiceCommand {
             }
             return
         }
+        // 说法绕、天气、心情：让大模型判，判不出退回本地
+        if allowSmart && needsSmart(cmd) {
+            runSmart(cmd, onlySource: onlySource,
+                     wasPlaying: wasPlaying)
+            return
+        }
         // 播放Asen的歌：按歌手播他的歌，不把「歌」当歌名搜
         if let artist = artistOnlyName(query) {
             searchArtistAndPlay(artist, wasPlaying: wasPlaying, onlySource: onlySource)
@@ -9568,6 +9602,250 @@ enum VoiceCommand {
 
 #endif
 
+    // MARK: - 智能层（大模型只判绕的说法/天气/心情）
+
+    /// 清楚指令本地马上执行；带场景、情绪、天气，
+    /// 或说法绕的才问大模型。判错了也只是多等一秒，
+    /// 大模型没回就退回本地原来的路。
+    static func needsSmart(_ raw: String) -> Bool {
+        var cmd = corrected(raw, songs: playlistSongs())
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        for mark in ["。", "，", ",", ".", "！", "!", "？", "?"] {
+            cmd = cmd.replacingOccurrences(of: mark, with: "")
+        }
+        if cmd.isEmpty { return false }
+        let clear = ["暂停", "停", "停止播放", "下一首", "下一曲",
+                     "切歌", "换一首", "上一首", "上一曲",
+                     "每日推荐", "播放每日推荐", "今日推荐",
+                     "播放今日推荐"]
+        if clear.contains(cmd) { return false }
+        if cmd.hasPrefix("搜索") || cmd.hasPrefix("搜") { return false }
+        let markers = ["天气", "下雨吗", "冷不冷", "热不热", "带伞",
+                       "心情", "开心", "难过", "不高兴", "想哭",
+                       "好累", "累了", "烦死", "无聊", "你好",
+                       "你是谁", "晚安", "早上好", "笑话",
+                       "不要现场", "不要live", "不要Live", "录音室版",
+                       "慢一点", "快一点", "适合", "那首", "那个",
+                       "安静", "治愈", "下雨天", "雨天", "睡前",
+                       "开车", "运动", "刚才", "再来一遍", "重播",
+                       "换个", "类似", "氛围", "轻快", "伤感",
+                       "热血", "怀旧", "别放", "不要放"]
+        if markers.contains(where: cmd.contains) { return true }
+        // 没点歌动词的整句话（我今天……/能不能……）多半是闲聊
+        let verbs = ["播放", "放", "听", "来一首", "来点", "点歌"]
+        if !verbs.contains(where: cmd.hasPrefix),
+           ["我", "今天", "能不能", "有没有", "怎么样", "吗"]
+            .contains(where: cmd.contains), cmd.count >= 4 {
+            return true
+        }
+        return false
+    }
+
+    private struct SmartIntent: Decodable {
+        var action: String
+        var artist: String?
+        var title: String?
+        var query: String?
+        var source: String?
+        var excludeLive: Bool?
+        var reply: String?
+        var mood: String?
+    }
+
+    /// 只发识别文字、当前歌曲、常听歌手名，
+    /// 不发账号凭证、不发歌单全量。4 秒没回就作废。
+    private static func fetchSmartIntent(
+        _ cmd: String) async -> SmartIntent? {
+        let state = AppState.shared
+        var body: [String: Any] = [
+            "text": String(cmd.prefix(80)),
+            "candidates": Array(artistNames(playlistSongs()).prefix(15)),
+            "hasLiked": !state.accountLikedSongs.isEmpty
+                || !state.favorites.isEmpty,
+        ]
+        if let current = state.player.current {
+            body["current"] = ["title": current.title,
+                               "artist": current.artist]
+        }
+        guard let url = URL(
+            string: "https://mmmmmof.us.ci/api/voice-intent"),
+              let data = try? JSONSerialization.data(
+                withJSONObject: body) else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json",
+                     forHTTPHeaderField: "Content-Type")
+        req.httpBody = data
+        req.timeoutInterval = 4
+        guard let (out, resp) = try? await URLSession.shared
+            .data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200
+        else { return nil }
+        return try? JSONDecoder().decode(SmartIntent.self, from: out)
+    }
+
+    private static func runSmart(_ cmd: String,
+                                 onlySource: String?,
+                                 wasPlaying: Bool) {
+        let state = AppState.shared
+        Task { @MainActor in
+            guard let intent = await fetchSmartIntent(cmd) else {
+                // 大模型没回/没额度：退回本地，不卡播放
+                VoiceInput.shared.markSmartPlaying()
+                run(cmd, wasPlaying: wasPlaying, allowSmart: false)
+                return
+            }
+            let source = (intent.source?.isEmpty == false)
+                ? intent.source : onlySource
+            let excludeLive = intent.excludeLive == true
+            switch intent.action {
+            case "weather":
+                VoiceInput.shared.showSmartReply(
+                    intent.reply ?? "天气没查到，等下再问我。",
+                    seconds: 5.5)
+                if wasPlaying && state.player.current != nil
+                    && !state.player.isPlaying {
+                    state.player.toggle()
+                }
+            case "chat":
+                VoiceInput.shared.showSmartReply(
+                    intent.reply ?? "嗯，我在听。", seconds: 4.5)
+                if intent.mood == "slow" {
+                    playSlowFromLiked()
+                } else if wasPlaying && state.player.current != nil
+                            && !state.player.isPlaying {
+                    state.player.toggle()
+                }
+            case "replay":
+                VoiceInput.shared.markSmartPlaying()
+                if state.player.current != nil {
+                    state.player.seek(to: 0)
+                    if !state.player.isPlaying {
+                        state.player.toggle()
+                    }
+                } else {
+                    run(cmd, wasPlaying: wasPlaying,
+                        allowSmart: false)
+                }
+            case "search":
+                let q = intent.query ?? intent.title ?? ""
+                state.pendingSearchQuery = q.isEmpty ? nil : q
+                state.pendingTab = 3
+                VoiceInput.shared.showSmartReply(
+                    q.isEmpty ? "打开搜索" : "搜索" + q, seconds: 1.5)
+                if wasPlaying && !state.player.isPlaying {
+                    state.player.toggle()
+                }
+            case "play":
+                VoiceInput.shared.markSmartPlaying()
+                let artist = intent.artist ?? ""
+                let title = intent.title ?? ""
+                let query = intent.query ?? ""
+                if !artist.isEmpty && !title.isEmpty {
+                    searchAndPlay(artist + "的" + title,
+                                  onlySource: source,
+                                  excludeLive: excludeLive)
+                } else if !artist.isEmpty {
+                    searchArtistAndPlay(artist,
+                                        wasPlaying: wasPlaying,
+                                        onlySource: source,
+                                        excludeLive: excludeLive)
+                } else if !title.isEmpty {
+                    searchAndPlay(title, onlySource: source,
+                                  excludeLive: excludeLive)
+                } else if !query.isEmpty {
+                    moodSearch(query, onlySource: source)
+                } else if excludeLive,
+                          let current = state.player.current {
+                    // 只说不要现场版：同一首换录音室版
+                    var name = current.title
+                    for mark in ["(Live)", "（Live）", "Live版",
+                                 "现场版", "(现场)"] {
+                        name = name.replacingOccurrences(
+                            of: mark, with: "",
+                            options: .caseInsensitive)
+                    }
+                    searchAndPlay(
+                        current.artist + "的"
+                            + name.trimmingCharacters(
+                                in: .whitespaces),
+                        onlySource: source, excludeLive: true)
+                } else {
+                    run(cmd, wasPlaying: wasPlaying,
+                        allowSmart: false)
+                }
+            default:
+                if let reply = intent.reply, !reply.isEmpty {
+                    VoiceInput.shared.showSmartReply(
+                        reply, seconds: 3.5)
+                    if wasPlaying && state.player.current != nil
+                        && !state.player.isPlaying {
+                        state.player.toggle()
+                    }
+                } else {
+                    VoiceInput.shared.markSmartPlaying()
+                    run(cmd, wasPlaying: wasPlaying,
+                        allowSmart: false)
+                }
+            }
+        }
+    }
+
+    /// 心情不好顺手放她喜欢里的慢歌：先挑标题看着安静的，
+    /// 没有就从我喜欢第一首放，不乱放外面的歌。
+    private static func playSlowFromLiked() {
+        let state = AppState.shared
+        Task { @MainActor in
+            var songs = state.accountLikedSongs
+            if songs.isEmpty { songs = state.favorites }
+            if songs.isEmpty { songs = state.recent }
+            songs = songs.filter { !isLiveTitle($0) }
+            if songs.isEmpty {
+                songs = await API.recommendSongs()
+                    .filter { !isLiveTitle($0) }
+            }
+            guard !songs.isEmpty else { return }
+            let calm = ["安静", "夜", "雨", "梦", "月", "慢",
+                        "治愈", "温柔", "星", "海", "风"]
+            let index = songs.firstIndex { song in
+                calm.contains(where: song.title.contains)
+            } ?? 0
+            state.player.play(songs: songs, startAt: index)
+        }
+    }
+
+    /// 场景点歌（适合下雨天听的）：按场景词搜，
+    /// 只留非 Live/非 DJ/非翻唱的整队列播。
+    private static func moodSearch(_ query: String,
+                                   onlySource: String?) {
+        let state = AppState.shared
+        Task { @MainActor in
+            for source in (onlySource.map { [$0] }
+                           ?? ["kuwo", "netease"]) {
+                let hits = await API.search(query, source: source,
+                                            timeout: 6)
+                let songs = hits.filter { song in
+                    let t = song.title.lowercased()
+                    return !isLiveTitle(song)
+                        && !t.contains("dj") && !t.contains("remix")
+                        && !t.contains("翻唱") && !t.contains("伴奏")
+                }
+                if !songs.isEmpty {
+                    state.player.play(songs: songs, startAt: 0)
+                    return
+                }
+            }
+            state.showToast("没找到合适的")
+            VoiceInput.shared.markConfused("没找到")
+        }
+    }
+
+    private static func isLiveTitle(_ song: Song) -> Bool {
+        let t = song.title.lowercased()
+        return t.contains("live") || t.contains("现场")
+            || t.contains("演唱会")
+    }
+
     /// 「Asen的歌 / Asen的歌曲 / 歌手Asen的歌」认成只说歌手；
     /// 单说 Asen / GALI 也按歌手播。带具体歌名的不走这里。
     private static func artistOnlyName(_ query: String) -> String? {
@@ -9640,16 +9918,21 @@ enum VoiceCommand {
     /// 的）、再她歌单、再网易云、QQ。
     private static func searchArtistAndPlay(_ rawArtist: String,
                                             wasPlaying: Bool,
-                                            onlySource: String? = nil) {
+                                            onlySource: String? = nil,
+                                            excludeLive: Bool = false) {
         let state = AppState.shared
         let artist = corrected(rawArtist)
             .trimmingCharacters(in: .whitespaces)
         let want = API.normalizeName(artist)
+        func ranked(_ songs: [Song]) -> [Song] {
+            let out = rankedArtistSongs(songs, want: want)
+            return excludeLive ? out.filter { !isLiveTitle($0) } : out
+        }
         Task { @MainActor in
             if let onlySource {
                 let hits = await API.search(artist, source: onlySource,
                                             timeout: 6)
-                let songs = rankedArtistSongs(hits, want: want)
+                let songs = ranked(hits)
                 if !songs.isEmpty {
                     state.player.play(songs: songs, startAt: 0)
                     return
@@ -9660,7 +9943,7 @@ enum VoiceCommand {
             }
             let kuwoHits = await API.search(artist, source: "kuwo",
                                             timeout: 6)
-            let kuwoSongs = rankedArtistSongs(kuwoHits, want: want)
+            let kuwoSongs = ranked(kuwoHits)
             if !kuwoSongs.isEmpty {
                 state.player.play(songs: kuwoSongs, startAt: 0)
                 return
@@ -9678,17 +9961,20 @@ enum VoiceCommand {
             })?.element {
                 let result = await API.artistSongs(
                     id: match.id, name: match.name, alias: match.alias)
-                let songs = rankedArtistSongs(result.songs, want: want)
+                let songs = ranked(result.songs)
                 if !songs.isEmpty {
                     state.player.play(songs: songs, startAt: 0)
                     return
                 }
-                if !result.songs.isEmpty {
-                    state.player.play(songs: result.songs, startAt: 0)
+                let rest = excludeLive
+                    ? result.songs.filter { !isLiveTitle($0) }
+                    : result.songs
+                if !rest.isEmpty {
+                    state.player.play(songs: rest, startAt: 0)
                     return
                 }
             }
-            let mine = rankedArtistSongs(playlistSongs(), want: want)
+            let mine = ranked(playlistSongs())
             if !mine.isEmpty {
                 state.player.play(songs: mine, startAt: 0)
                 return
@@ -9696,7 +9982,7 @@ enum VoiceCommand {
             for source in ["netease", "qq"] {
                 let hits = await API.search(artist, source: source,
                                             timeout: 6)
-                let songs = rankedArtistSongs(hits, want: want)
+                let songs = ranked(hits)
                 if !songs.isEmpty {
                     state.player.play(songs: songs, startAt: 0)
                     return
@@ -9749,7 +10035,8 @@ enum VoiceCommand {
     /// 罗言《红》都栽在这：酷我先回来一首同名别人的，
     /// 旧逻辑歌名满分就停、不再查别的源）。
     /// 先她歌单、再艺人曲库、再三源，都只认歌手整名对上。
-    private static func searchAndPlay(_ query: String, onlySource: String? = nil) {
+    private static func searchAndPlay(_ query: String, onlySource: String? = nil,
+                                      excludeLive: Bool = false) {
         let state = AppState.shared
         var artist = ""
         var title = query
@@ -9794,6 +10081,7 @@ enum VoiceCommand {
         }
         // 说了歌手就只认这个歌手的；没说歌手只认歌名
         func eligible(_ song: Song) -> Bool {
+            if excludeLive && isLiveTitle(song) { return false }
             if titleScore(song) == 0 { return false }
             if artist.isEmpty { return true }
             return artistRank(song, want: wantArtist) != nil
@@ -9805,6 +10093,7 @@ enum VoiceCommand {
                                              want: wantArtist)
                 if let hit = mine.first(where: {
                     API.normalizeName($0.title) == wantTitle
+                        && !(excludeLive && isLiveTitle($0))
                 }), let index = mine.firstIndex(where: {
                     $0.key == hit.key
                 }) {
@@ -9828,6 +10117,7 @@ enum VoiceCommand {
                     if let index = result.songs.firstIndex(where: {
                         API.normalizeName($0.title) == wantTitle
                             && artistRank($0, want: wantArtist) != nil
+                            && !(excludeLive && isLiveTitle($0))
                     }) {
                         state.player.play(songs: result.songs,
                                           startAt: index)
