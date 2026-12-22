@@ -2002,6 +2002,7 @@ struct HomeView: View {
     @State private var recommend: [Song] = HomeCache.initialRecommend()
     // Apple 真卡：电台/艺人/精选集/专辑/官方歌单
     @State private var appleCards: [AppleDirect.HomeCard] = []
+    @State private var appleRecommendMoreBusy = false
     @State private var recommendUID: String = HomeCache.storedUID
     @State private var playlists: [PlaylistInfo] = HomeCache.playlists
     @State private var likedSongs: [Song] = []
@@ -2148,7 +2149,15 @@ struct HomeView: View {
                 .background(G.bg)
                 .toolbar(.hidden, for: .navigationBar)
                 .task { await load() }
-                .refreshable { await load() }
+                .refreshable {
+                    // Apple 首页下拉刷新：再来 30 首，
+                    // 一直刷一直有；其他模式照旧整页刷新
+                    if appleActive {
+                        await loadAppleRecommendMore()
+                    } else {
+                        await load()
+                    }
+                }
                 .onChange(of: state.uid) { _ in Task { await load() } }
                 .onChange(of: state.activeAccountId) { _ in Task { await load() } }
                 .onChange(of: state.homeMode) { _ in Task { await load() } }
@@ -2381,7 +2390,7 @@ struct HomeView: View {
             .buttonStyle(.plain)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 14) {
-                    ForEach(Array(recommend.prefix(15)
+                    ForEach(Array(recommend
                         .enumerated()), id: \.offset) { i, song in
                         Button {
                             player.play(songs: recommend,
@@ -2394,12 +2403,32 @@ struct HomeView: View {
                                             song: song)
                         }
                         .buttonStyle(.plain)
+                        .onAppear {
+                            // 无限推荐：滑到快没了再拿 30 首
+                            if i >= recommend.count - 6 {
+                                Task {
+                                    await loadAppleRecommendMore()
+                                }
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal, 16).padding(.bottom, 8)
             }
             .padding(.horizontal, -16)
         }
+    }
+    /// 首页推荐下一批 30 首：不重复已经摆着的，
+    /// 下拉刷新和滑到底都走这里。
+    private func loadAppleRecommendMore() async {
+        guard appleActive, !appleRecommendMoreBusy else { return }
+        appleRecommendMoreBusy = true
+        defer { appleRecommendMoreBusy = false }
+        let more = await AppleDirect.homeRecommend(
+            excluding: Set(recommend.map(\.key)), limit: 30)
+        guard appleActive, !more.isEmpty else { return }
+        var seen = Set(recommend.map(\.key))
+        recommend += more.filter { seen.insert($0.key).inserted }
     }
     private func appleSectionHead(title: String,
                                   chevron: Bool = false) -> some View {

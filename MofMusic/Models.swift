@@ -128,8 +128,15 @@ enum HomeCache {
     // Apple 首页推荐单独一份缓存，不和网易云那份混：
     // 切到 Apple 冷启动第一帧就摆 Apple 的，不先露网易云的
     private static let appleRecommendKey = "homeAppleRecommendCacheV1"
+    private static let appleRecommendDayKey = "homeAppleRecommendDayV1"
     static var appleRecommend: [Song] {
-        cachedRecommend(appleRecommendKey)
+        // 每日一批：不是今天存的就不摆，拿今天的新批
+        let day = UserDefaults.standard
+            .string(forKey: appleRecommendDayKey) ?? ""
+        let today = DateFormatter.localizedString(
+            from: Date(), dateStyle: .short, timeStyle: .none)
+        guard day == today else { return [] }
+        return cachedRecommend(appleRecommendKey)
     }
     static func saveAppleRecommend(_ songs: [Song]) {
         var seen = Set<String>()
@@ -139,6 +146,11 @@ enum HomeCache {
         guard !clean.isEmpty,
               let data = try? JSONEncoder().encode(clean) else { return }
         UserDefaults.standard.set(data, forKey: appleRecommendKey)
+        UserDefaults.standard.set(
+            DateFormatter.localizedString(
+                from: Date(), dateStyle: .short,
+                timeStyle: .none),
+            forKey: appleRecommendDayKey)
     }
     static func initialRecommend() -> [Song] {
         if AccountStore.active()?.platform == "apple" {
@@ -6435,7 +6447,11 @@ enum AppleDirect {
     /// 官方个性化推荐（那要 MusicKit），就按她资料库
     /// 常听歌手出歌（播放次数/评分算口味，每天轮换一批），
     /// 再用 Apple 热门歌曲补满。切到 Apple 主页就换这份。
-    static func homeRecommend() async -> [Song] {
+    /// 每日一批 30 首；下拉刷新/滑到底再拿下一批 30，
+    /// excluding 是已经摆着的，不重复。池子够大，
+    /// 一直刷一直有（资料库常听 + 热门 + 常听艺人目录歌）。
+    static func homeRecommend(excluding: Set<String> = [],
+                              limit: Int = 30) async -> [Song] {
         var personal: [Song] = []
         if authorizationStatus() == .authorized {
             let items = (MPMediaQuery.songs().items ?? [])
@@ -6460,21 +6476,26 @@ enum AppleDirect {
                     > ($1.lastPlayedDate ?? .distantPast)
             }
             // 常听池里每天轮换起点，不天天同一批
-            let pool = Array(ranked.prefix(80))
+            let pool = Array(ranked.prefix(300))
             if !pool.isEmpty {
                 let day = Calendar.current.ordinality(
                     of: .day, in: .year, for: Date()) ?? 0
-                let start = day % pool.count
+                // 每天换起点；同一天刷下一批接着往后走
+                let start = (day + excluding.count)
+                    % pool.count
                 let rotated = Array(pool[start...])
                     + Array(pool[..<start])
                 var perArtist: [String: Int] = [:]
                 for item in rotated {
                     let artist = hans(item.artist ?? "")
                         .lowercased()
-                    guard (perArtist[artist] ?? 0) < 2 else { continue }
+                    guard (perArtist[artist] ?? 0) < 4 else { continue }
+                    let candidate = song(from: item)
+                    guard !excluding.contains(candidate.key)
+                    else { continue }
                     perArtist[artist, default: 0] += 1
-                    personal.append(song(from: item))
-                    if personal.count >= 18 { break }
+                    personal.append(candidate)
+                    if personal.count >= limit { break }
                 }
             }
         }
@@ -6487,9 +6508,37 @@ enum AppleDirect {
         for song in filledPersonal + chart {
             let key = API.cleanTitlePublic(hans(song.title))
                 + "|" + hans(song.artist).lowercased()
-            guard seen.insert(key).inserted else { continue }
+            guard !excluding.contains(song.key),
+                  seen.insert(key).inserted else { continue }
             out.append(song)
-            if out.count >= 30 { break }
+            if out.count >= limit { break }
+        }
+        // 还不够 30：常听艺人目录热门歌补，一直刷一直有
+        if out.count < limit {
+            let region = await catalogRegion()
+            for artist in topArtists(liked: [],
+                                     recommend: out).prefix(4) {
+                let search = await catalogGet(
+                    "/v1/catalog/\(region)/search?term="
+                    + encTerm(artist)
+                    + "&types=songs&limit=25&platform=web")
+                let items = ((search?["results"]
+                    as? [String: Any])?["songs"]
+                    as? [String: Any])?["data"]
+                    as? [[String: Any]] ?? []
+                for item in items {
+                    guard let song = catalogSong(item),
+                          !excluding.contains(song.key)
+                    else { continue }
+                    let key = API.cleanTitlePublic(
+                        hans(song.title)) + "|"
+                        + hans(song.artist).lowercased()
+                    guard seen.insert(key).inserted else { continue }
+                    out.append(song)
+                    if out.count >= limit { break }
+                }
+                if out.count >= limit { break }
+            }
         }
         return out
     }
