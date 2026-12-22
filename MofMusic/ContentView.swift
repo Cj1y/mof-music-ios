@@ -2003,6 +2003,9 @@ struct HomeView: View {
     // Apple 真卡：电台/艺人/精选集/专辑/官方歌单
     @State private var appleCards: [AppleDirect.HomeCard] = []
     @State private var appleRecommendMoreBusy = false
+    // 无限推荐这轮已经摆过的歌：下拉换一批时避开，
+    // 不在两批之间来回换；池子刷完才重新开始
+    @State private var recommendSeenKeys: Set<String> = []
     @State private var recommendUID: String = HomeCache.storedUID
     @State private var playlists: [PlaylistInfo] = HomeCache.playlists
     @State private var likedSongs: [Song] = []
@@ -2029,6 +2032,7 @@ struct HomeView: View {
 .onChange(of: state.activeAccountId) { _ in Task { await load() } }
                     .onChange(of: state.homeMode) { _ in Task { await load() } }
                     .onChange(of: state.homeRecommendMode) { _ in
+                        recommendSeenKeys = []
                         Task { await load() }
                     }
             } else {
@@ -2052,6 +2056,9 @@ struct HomeView: View {
                                 SectionHead(title: "推荐歌单")
                                 bigCardsRow
                             }
+                            // Apple 主页不摆歌曲推荐列表，
+                            // 只留专属精选/最近播放/为你推荐卡
+                            if !appleActive {
                             HStack(alignment: .center) {
                                 SectionHead(title: "歌曲推荐", count: "\(recommend.count) 首",
                                             countBesideTitle: true)
@@ -2075,10 +2082,7 @@ struct HomeView: View {
                             .padding(.top, hasBigCards ? -12 : 0)
                             if !recommend.isEmpty {
                                 SongCardList(songs: recommend,
-                                             showPlayer: $showPlayer,
-                                             onLastAppear: {
-                                    Task { await loadRecommendMore() }
-                                })
+                                             showPlayer: $showPlayer)
                             } else if loading {
                                 // 还没拿到先摆骨架行，主页不空着、不消失
                                 VStack(spacing: 0) {
@@ -2119,6 +2123,7 @@ struct HomeView: View {
                                 }
                                 .buttonStyle(.plain)
                             }
+                            }
                         } else if state.homeMode == "我喜欢的音乐" || state.homeMode == "liked" {
                             SectionHead(title: "我喜欢的音乐", count: "\(likedSongs.count) 首")
                             if !state.isSynced {
@@ -2157,10 +2162,11 @@ struct HomeView: View {
                 .toolbar(.hidden, for: .navigationBar)
                 .task { await load() }
                 .refreshable {
-                    // 无限：下拉一次再来 30 首接着往后摆；
-                    // 每日推荐：下拉只重拿每日那份，不往后加
+                    // 无限：下拉换一批 30 首，整批换掉，
+                    // 不往后累加，主页永远就 30 首；
+                    // 每日推荐：下拉只重拿每日那份
                     if state.homeRecommendMode == "无限" {
-                        await loadRecommendMore()
+                        await refreshInfiniteRecommend()
                     } else {
                         await load()
                     }
@@ -2169,6 +2175,7 @@ struct HomeView: View {
                 .onChange(of: state.activeAccountId) { _ in Task { await load() } }
                 .onChange(of: state.homeMode) { _ in Task { await load() } }
                 .onChange(of: state.homeRecommendMode) { _ in
+                    recommendSeenKeys = []
                     Task { await load() }
                 }
             }
@@ -2232,6 +2239,10 @@ struct HomeView: View {
     }
     @ViewBuilder
     private var appleHomeSections: some View {
+        // 混单/最近播放一次算好：以前 body 每刷一次
+        // 就重算几遍（播放进度一跳就刷），横滑必卡
+        let mixes = appleCards.isEmpty ? appleArtistMixes : []
+        let recent = appleRecentSongs
         appleSectionHead(title: "专属精选推荐")
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(alignment: .top, spacing: 14) {
@@ -2247,7 +2258,7 @@ struct HomeView: View {
                     .buttonStyle(.plain)
                 }
                 if appleCards.isEmpty {
-                ForEach(appleArtistMixes, id: \.artist) { mix in
+                ForEach(mixes, id: \.artist) { mix in
                     NavigationLink {
                         SongListView(
                             title: "\(mix.artist)与类似艺人",
@@ -2327,25 +2338,23 @@ struct HomeView: View {
                     }
                     .buttonStyle(.plain)
                 }
-                if appleArtistMixes.isEmpty, !showLikedCard,
+                if mixes.isEmpty, !showLikedCard,
                    state.accountPlaylists.isEmpty,
                    recommend.isEmpty {
-                    RoundedRectangle(cornerRadius: 18,
-                                     style: .continuous)
-                        .fill(G.cardSoft)
+                    Color.clear
                         .frame(width: 254, height: 386)
                 }
             }
             .padding(.horizontal, 16).padding(.bottom, 8)
         }
         .padding(.horizontal, -16)
-        if !appleRecentSongs.isEmpty
+        if !recent.isEmpty
             || !state.accountPlaylists.isEmpty {
             NavigationLink {
                 SongListView(
                     title: "最近播放",
-                    cover: appleRecentSongs.first?.cover ?? "",
-                    songs: appleRecentSongs,
+                    cover: recent.first?.cover ?? "",
+                    songs: recent,
                     showPlayer: $showPlayer)
             } label: {
                 appleSectionHead(title: "最近播放", chevron: true)
@@ -2353,10 +2362,10 @@ struct HomeView: View {
             .buttonStyle(.plain)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 14) {
-                    ForEach(Array(appleRecentSongs.prefix(12)
+                    ForEach(Array(recent.prefix(12)
                         .enumerated()), id: \.offset) { i, song in
                         Button {
-                            player.play(songs: appleRecentSongs,
+                            player.play(songs: recent,
                                         startAt: i)
                             showPlayer = true
                         } label: {
@@ -2413,16 +2422,6 @@ struct HomeView: View {
                                             song: song)
                         }
                         .buttonStyle(.plain)
-                        .onAppear {
-                            // 无限才滑到快没了再拿 30 首；
-                            // 每日推荐就每日那份，不往后加
-                            if state.homeRecommendMode == "无限",
-                               i >= recommend.count - 6 {
-                                Task {
-                                    await loadRecommendMore()
-                                }
-                            }
-                        }
                     }
                 }
                 .padding(.horizontal, 16).padding(.bottom, 8)
@@ -2430,37 +2429,60 @@ struct HomeView: View {
             .padding(.horizontal, -16)
         }
     }
-    /// 无限推荐下一批 30 首：不重复已经摆着的，
-    /// 首页下拉和滑到底都走这里，一直刷一直有。
+    /// 无限推荐下拉换一批：拿新的 30 首整批换掉
+    /// 现在摆着的，不往后累加，主页永远就 30 首。
+    /// 避开这轮已经摆过的，不在两批之间来回换；
+    /// 池子刷完拿不够 30，就重新开始一轮。
     /// Apple 按资料库常听风格，其余按我喜欢的风格。
-    private func loadRecommendMore() async {
+    private func refreshInfiniteRecommend() async {
         guard state.homeRecommendMode == "无限",
               state.homeMode == "推荐",
               !appleRecommendMoreBusy else { return }
         appleRecommendMoreBusy = true
         defer { appleRecommendMoreBusy = false }
-        let excluding = Set(recommend.map(\.key))
-        let more: [Song]
-        if appleActive {
-            more = await AppleDirect.homeRecommend(
-                excluding: excluding, limit: 30)
-        } else {
+        let currentKeys = Set(recommend.map(\.key))
+        func fetch(excluding: Set<String>) async -> [Song] {
+            if appleActive {
+                return await AppleDirect.homeRecommend(
+                    excluding: excluding, limit: 30)
+            }
             let basis = !accountLikedSongs.isEmpty
                 ? accountLikedSongs
                 : (!likedSongs.isEmpty ? likedSongs
                    : state.favorites + state.recent)
             if !basis.isEmpty {
-                more = await API.styleRecommend(
+                return await API.styleRecommend(
                     liked: basis, excluding: excluding, limit: 30)
-            } else {
-                more = await API.recommendSongs()
-                    .filter { !excluding.contains($0.key) }
+            }
+            return await API.recommendSongs()
+                .filter { !excluding.contains($0.key) }
+        }
+        var more = await fetch(
+            excluding: recommendSeenKeys.union(currentKeys))
+        if more.count < 30, !recommendSeenKeys.isEmpty {
+            // 这轮池子刷完了，重新开始，只避开当前这批
+            let retry = await fetch(excluding: currentKeys)
+            if retry.count > more.count {
+                more = retry
+                recommendSeenKeys = []
             }
         }
         guard state.homeRecommendMode == "无限",
               !more.isEmpty else { return }
-        var seen = excluding
-        recommend += more.filter { seen.insert($0.key).inserted }
+        var seen = Set<String>()
+        let batch = Array(more.filter {
+            !currentKeys.contains($0.key)
+                && seen.insert($0.key).inserted
+        }.prefix(30))
+        guard !batch.isEmpty else { return }
+        recommendSeenKeys.formUnion(currentKeys)
+        recommendSeenKeys.formUnion(batch.map(\.key))
+        recommend = batch
+        if appleActive {
+            HomeCache.saveAppleRecommend(batch)
+        } else {
+            HomeCache.saveRecommend(batch, uid: state.uid)
+        }
     }
     private func appleSectionHead(title: String,
                                   chevron: Bool = false) -> some View {
@@ -2486,12 +2508,20 @@ struct HomeView: View {
             // 有代表歌曲就走补封面那条路：资料库记号
             // 抽不到图时去 Apple 目录补，不灰卡
             Group {
+                // 卡片去灰底：没图时透明，不摆灰块；
+                // 解码按卡宽来，不解 1158px 大图拖横滑
                 if let song {
                     SongCoverImage(song: song, size: 386,
-                                   cornerRadius: 18)
+                                   cornerRadius: 18,
+                                   onDark: true,
+                                   maxPixelCap: 900,
+                                   minPixel: 450)
                 } else {
                     CoverImage(url: cover, size: 386,
-                               cornerRadius: 18)
+                               cornerRadius: 18,
+                               onDark: true,
+                               maxPixelCap: 900,
+                               minPixel: 450)
                 }
             }
             .frame(width: 254, height: 386)
@@ -2541,7 +2571,7 @@ struct HomeView: View {
             .padding(14)
         }
         .frame(width: 254, height: 386, alignment: .bottomLeading)
-        .shadow(color: .black.opacity(0.10), radius: 12, y: 6)
+        // 不带灰影：卡下灰底去掉，横滑也不用每帧算阴影
     }
     private func appleSquareCard(title: String, subtitle: String,
                                  cover: String,
@@ -2550,10 +2580,16 @@ struct HomeView: View {
             Group {
                 if let song {
                     SongCoverImage(song: song, size: 150,
-                                   cornerRadius: 12)
+                                   cornerRadius: 12,
+                                   onDark: true,
+                                   maxPixelCap: 450,
+                                   minPixel: 450)
                 } else {
                     CoverImage(url: cover, size: 150,
-                               cornerRadius: 12)
+                               cornerRadius: 12,
+                               onDark: true,
+                               maxPixelCap: 450,
+                               minPixel: 450)
                 }
             }
             .frame(width: 150, height: 150)
@@ -2609,10 +2645,15 @@ struct HomeView: View {
                                    blue: 0.55)],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing)
+                // 柔光用径向渐变画，不用 blur：
+                // 横滑时不用每帧算模糊
                 Circle()
-                    .fill(Color.pink.opacity(0.55))
-                    .frame(width: 190, height: 190)
-                    .blur(radius: 36)
+                    .fill(RadialGradient(
+                        colors: [Color.pink.opacity(0.55),
+                                 Color.pink.opacity(0)],
+                        center: .center,
+                        startRadius: 0, endRadius: 150))
+                    .frame(width: 300, height: 300)
                     .offset(x: 90, y: -120)
                 VStack {
                     Spacer()
@@ -2628,7 +2669,10 @@ struct HomeView: View {
                 Color(hex: card.bgHex)
                 VStack(spacing: 0) {
                     CoverImage(url: card.mainArt, size: 158,
-                               cornerRadius: 79)
+                               cornerRadius: 79,
+                               onDark: true,
+                               maxPixelCap: 474,
+                               minPixel: 474)
                         .clipShape(Circle())
                         .padding(.top, 34)
                     Spacer()
@@ -2640,7 +2684,10 @@ struct HomeView: View {
                         ForEach(Array(card.smallArts.enumerated()),
                                 id: \.offset) { i, art in
                             CoverImage(url: art, size: 62,
-                                       cornerRadius: 31)
+                                       cornerRadius: 31,
+                                       onDark: true,
+                                       maxPixelCap: 186,
+                                       minPixel: 186)
                                 .clipShape(Circle())
                                 .offset(x: CGFloat(i) * -46,
                                         y: CGFloat(i) * 26)
@@ -2653,7 +2700,10 @@ struct HomeView: View {
                        alignment: .bottomTrailing)
             default:
                 CoverImage(url: card.cover, size: 386,
-                           cornerRadius: 18)
+                           cornerRadius: 18,
+                           onDark: true,
+                           maxPixelCap: 900,
+                           minPixel: 450)
                 LinearGradient(
                     stops: [
                         .init(color: .clear, location: 0.42),
@@ -2703,7 +2753,7 @@ struct HomeView: View {
         .frame(width: 254, height: 386, alignment: .bottomLeading)
         .clipShape(RoundedRectangle(cornerRadius: 18,
                                     style: .continuous))
-        .shadow(color: .black.opacity(0.10), radius: 12, y: 6)
+        // 不带灰影：卡下灰底去掉，横滑也不用每帧算阴影
     }
     private var bigCardsRow: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -4522,7 +4572,7 @@ struct SettingsView: View {
                               selected: state.homeStyle) { state.homeStyle = $0; state.persist() }
                     rowDivider
                     // 首页歌曲推荐：每日推荐接每日推荐歌单那份；
-                    // 无限按风格一直推，首页下拉一次再来 30 首
+                    // 无限按风格推，首页下拉换一批 30 首不累加
                     choiceRow("首页歌曲推荐",
                               value: state.homeRecommendMode,
                               options: [("每日推荐", "每日推荐"),
