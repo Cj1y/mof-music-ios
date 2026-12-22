@@ -9201,9 +9201,10 @@ final class VoiceInput: ObservableObject {
             }
             var sawReset = startTime <= 0.3
             var didLoad = self.feedback == "已暂停" || self.feedback.hasPrefix("搜索")
-            // OK 最多等约 6 秒出声：加载太久也不把岛挂死，
-            // 超时走网络错误/加载失败动作
-            for _ in 0..<(waitsForSound ? 63 : 90) {
+            // 最多等约 15 秒出声：风格组队列/换源找歌
+            // 常要几秒，6 秒就报加载失败是误报，歌随后
+            // 明明播了。等满才走网络错误/加载失败动作
+            for _ in 0..<(waitsForSound ? 150 : 90) {
                 guard !Task.isCancelled else { return }
                 let player = AppState.shared.player
                 if self.feedback == "已暂停" { break }
@@ -9215,7 +9216,8 @@ final class VoiceInput: ObservableObject {
                 }
                 let loaded = player.isPlaying
                     && player.currentTime > 0.3
-                    && (player.current?.key != startKey || sawReset)
+                    && (player.current?.key != startKey || sawReset
+                        || player.currentTime > startTime + 0.3)
                 if loaded { didLoad = true; break }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
@@ -10397,7 +10399,8 @@ enum VoiceCommand {
     }
 
     /// 只发识别文字、当前歌曲、常听歌手名，
-    /// 不发账号凭证、不发歌单全量。4 秒没回就作废。
+    /// 不发账号凭证、不发歌单全量。9 秒没回就作废
+    /// （实测模型常 4 秒多才回，4 秒作废等于白问）。
     private static func fetchSmartIntent(
         _ cmd: String) async -> SmartIntent? {
         let state = AppState.shared
@@ -10420,7 +10423,7 @@ enum VoiceCommand {
         req.setValue("application/json",
                      forHTTPHeaderField: "Content-Type")
         req.httpBody = data
-        req.timeoutInterval = 4
+        req.timeoutInterval = 9
         guard let (out, resp) = try? await URLSession.shared
             .data(for: req),
               (resp as? HTTPURLResponse)?.statusCode == 200
