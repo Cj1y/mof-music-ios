@@ -2347,6 +2347,59 @@ extension AppState {
             }
             return "链接没认出来，换个链接试试"
         }
+        // 各平台分享链接：Spotify/Apple Music/QQ/酷狗/
+        // 汽水/波点，抓公开页歌名+歌手，再认准同一首导入
+        if trimmed.contains("open.spotify.com")
+            || trimmed.contains("music.apple.com")
+            || trimmed.contains("y.qq.com")
+            || trimmed.contains("kugou.com")
+            || trimmed.contains("qishui")
+            || trimmed.contains("bodian")
+            || trimmed.contains("kuwo.cn") {
+            progress("正在打开链接…")
+            let parsed = await Self.fetchLinkTracks(trimmed)
+            guard !parsed.items.isEmpty else {
+                return "链接没认出来，换个链接试试"
+            }
+            var found: [Song] = []
+            var done = 0
+            var idx = 0
+            while idx < parsed.items.count {
+                let chunk = Array(parsed.items[
+                    idx..<min(idx + 6, parsed.items.count)])
+                let results = await withTaskGroup(
+                    of: (Int, Song?).self) { group in
+                    for (j, item) in chunk.enumerated() {
+                        group.addTask {
+                            (j, await self.resolveImport(
+                                title: item.0, artist: item.1))
+                        }
+                    }
+                    var slots = Array<Song?>(
+                        repeating: nil, count: chunk.count)
+                    for await (j, song) in group { slots[j] = song }
+                    return slots
+                }
+                for song in results.compactMap({ $0 }) {
+                    if !found.contains(where: {
+                        $0.key == song.key
+                    }) { found.append(song) }
+                }
+                done += chunk.count
+                progress("正在导入：\(done)/\(parsed.items.count)")
+                idx += 6
+            }
+            guard !found.isEmpty else {
+                return "没找到能导入的歌"
+            }
+            let pl = LocalPlaylist(
+                id: UUID().uuidString,
+                name: parsed.name.isEmpty ? "导入歌单" : parsed.name,
+                songs: found)
+            localPlaylists.append(pl)
+            persist(); pushCloud()
+            return "导入好了：\(pl.name) \(found.count)/\(parsed.items.count) 首"
+        }
         // 文本：按【歌单名】分段
         var sections: [(String, [(String, String)])] = []
         var currentName = "导入歌单"
@@ -2413,7 +2466,101 @@ extension AppState {
         return report.joined(separator: "\n")
     }
 
-    /// 导入认歌：网易云优先、没有换酷我/QQ，歌名本体+歌手对上才算，
+    /// 各平台分享链接抓歌名+歌手：Spotify 走 embed 页，
+    /// Apple Music/QQ/酷狗/汽水/波点/酷我抓公开页里
+    /// 嵌的歌名歌手对。只读公开页，不用账号。
+    static func fetchLinkTracks(
+        _ text: String
+    ) async -> (name: String, items: [(String, String)]) {
+        // 从粘贴文字里抠出第一个链接
+        guard let range = text.range(
+            of: "https?://[^\\s]+",
+            options: .regularExpression) else { return ("", []) }
+        var link = String(text[range])
+        if link.contains("open.spotify.com"),
+           !link.contains("/embed/") {
+            link = link.replacingOccurrences(
+                of: "open.spotify.com/",
+                with: "open.spotify.com/embed/")
+        }
+        guard let url = URL(string: link) else { return ("", []) }
+        var req = URLRequest(url: url)
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 "
+                     + "like Mac OS X) AppleWebKit/605.1.15",
+                     forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 12
+        guard let (data, _) = try? await URLSession.shared
+            .data(for: req),
+              let html = String(data: data, encoding: .utf8)
+        else { return ("", []) }
+        func unescape(_ s: String) -> String {
+            var out = s
+            for (a, b) in [("\\u0026", "&"), ("\\u0027", "'"),
+                           ("\\/", "/"), ("&amp;", "&"),
+                           ("&quot;", "\\""), ("&#39;", "'")] {
+                out = out.replacingOccurrences(of: a, with: b)
+            }
+            return out.trimmingCharacters(in: .whitespaces)
+        }
+        func pairs(_ pattern: String) -> [(String, String)] {
+            guard let regex = try? NSRegularExpression(
+                pattern: pattern) else { return [] }
+            let ns = html as NSString
+            return regex.matches(
+                in: html,
+                range: NSRange(location: 0, length: ns.length)
+            ).compactMap { m in
+                guard m.numberOfRanges >= 3 else { return nil }
+                let title = unescape(ns.substring(
+                    with: m.range(at: 1)))
+                let artist = unescape(ns.substring(
+                    with: m.range(at: 2)))
+                return title.isEmpty ? nil : (title, artist)
+            }
+        }
+        var name = ""
+        if let r = html.range(of: "<title[^>]*>([^<]+)</title>",
+                              options: .regularExpression) {
+            name = unescape(String(html[r])
+                .replacingOccurrences(
+                    of: "<[^>]+>", with: "",
+                    options: .regularExpression))
+            for suffix in [" - Spotify", " | Spotify",
+                           " - Apple Music", " | Apple Music"] {
+                if name.hasSuffix(suffix) {
+                    name = String(name.dropLast(suffix.count))
+                }
+            }
+        }
+        // Spotify embed / 通用 title+subtitle
+        var items = pairs(
+            "\\\"title\\\":\\\"([^\\\"]+)\\\",\\\"subtitle\\\":\\\"([^\\\"]*)\\\"")
+        if items.count > 1,
+           items.first?.1 == "Spotify"
+            || items.first?.0 == name {
+            items.removeFirst()
+        }
+        if items.isEmpty {
+            items = pairs(
+                "\\\"name\\\":\\\"([^\\\"]+)\\\",\\\"artistName\\\":\\\"([^\\\"]*)\\\"")
+        }
+        if items.isEmpty {
+            items = pairs(
+                "\\\"songname\\\":\\\"([^\\\"]+)\\\"[^}]*?\\\"singername\\\":\\\"([^\\\"]*)\\\"")
+        }
+        if items.isEmpty {
+            items = pairs(
+                "\\\"songName\\\":\\\"([^\\\"]+)\\\"[^}]*?\\\"artistName\\\":\\\"([^\\\"]*)\\\"")
+        }
+        // 去重保序
+        var seen = Set<String>()
+        items = items.filter {
+            seen.insert($0.0 + "|" + $0.1).inserted
+        }
+        return (name, Array(items.prefix(500)))
+    }
+
+    /// 导入认歌：各选中音源依次认，歌名本体+歌手对上才算，
     /// 版本标记不一致不加（不拿翻唱顶）
     private func resolveImport(title: String, artist: String) async -> Song? {
         let probe = Song(key: "probe", title: title, artist: artist,
@@ -2433,7 +2580,9 @@ extension AppState {
             return true
         }
         _ = probe
-        for source in ["netease", "kuwo", "qq"] where MusicSource.isEnabled(source) {
+        for source in ["netease", "qq", "kugou", "qishui",
+                       "bodian", "apple"]
+        where MusicSource.isEnabled(source) {
             let q = artist.isEmpty ? title : "\(title) \(artist)"
             let hits = await API.search(q, source: source)
             if let hit = hits.first(where: ok) { return hit }
@@ -2451,7 +2600,7 @@ struct ImportSheet: View {
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 14) {
-                Text("粘贴歌单文字，或网易云分享链接")
+                Text("粘贴歌单文字，或各平台分享链接（网易云/QQ/酷狗/汽水/波点/Apple Music/Spotify）")
                     .font(.system(size: 14)).foregroundStyle(G.inkSoft)
                 TextEditor(text: $text)
                     .font(.system(size: 15))
