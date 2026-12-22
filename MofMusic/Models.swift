@@ -434,6 +434,32 @@ enum MusicSource {
 }
 
 
+/// 音质选择：默认标准（128K 小文件，出声最快，她定的不往下降）；
+/// 高品质/无损只在她主动选时才拿大文件，拿不到退回标准路。
+enum AudioQuality: String, CaseIterable {
+    case standard = "标准"
+    case high = "高品质"
+    case lossless = "无损"
+    static var current: AudioQuality {
+        AudioQuality(rawValue: UserDefaults.standard
+            .string(forKey: "audioQuality") ?? "") ?? .standard
+    }
+    var neteaseLevel: String {
+        switch self {
+        case .standard: return "standard"
+        case .high: return "exhigh"
+        case .lossless: return "lossless"
+        }
+    }
+    var bitrate: Int {
+        switch self {
+        case .standard: return 128
+        case .high: return 320
+        case .lossless: return 999
+        }
+    }
+}
+
 // MARK: - 登录账号（五平台多账号，凭证只存 Keychain）
 
 /// 一个登录账号。cookies 是平台凭证（等同登录态），
@@ -2253,7 +2279,7 @@ return ""
                 try? await Task.sleep(nanoseconds: 250_000_000)
             }
             if Task.isCancelled { return nil }
-            let u = "https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id=\(song.remoteId)&br=128"
+            let u = "https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id=\(song.remoteId)&br=\(AudioQuality.current.bitrate)"
             guard let url = URL(string: u) else { return nil }
             var req = URLRequest(url: url)
             req.setValue(ua, forHTTPHeaderField: "User-Agent")
@@ -2262,7 +2288,7 @@ return ""
                   let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                   let s = obj["url"] as? String,
                   let br = (obj["br"] as? NSNumber)?.intValue,
-                  br > 0, br <= 128, usableAudioURL(s)
+                  br > 0, br <= AudioQuality.current.bitrate, usableAudioURL(s)
             else { continue }
             return webURL(s)
         }
@@ -2271,8 +2297,14 @@ return ""
 
     static func usableAudioURL(_ s: String) -> Bool {
         let t = s.lowercased()
-        return (t.hasPrefix("http://") || t.hasPrefix("https://"))
-            && !t.contains(".flac") && !t.contains("/m800") && !t.contains("/f000")
+        guard t.hasPrefix("http://") || t.hasPrefix("https://")
+        else { return false }
+        // 标准档只要小文件；她选了高品质/无损才放行大文件
+        if AudioQuality.current == .standard {
+            return !t.contains(".flac") && !t.contains("/m800")
+                && !t.contains("/f000")
+        }
+        return true
     }
 
     // MARK: 预备（地址 + 开头音频，照网页 warm）
@@ -2483,7 +2515,7 @@ return ""
             return nil
         case "kuwo":
             let rid = song.remoteId.replacingOccurrences(of: "MUSIC_", with: "")
-            let u = "https://mobi.kuwo.cn/mobi.s?f=web&source=kwplayercar_ar_6.0.0.9_B_jiakong_vh.apk&from=PC&type=convert_url_with_sign&br=128kmp3&rid=\(rid)&user=C_APK_guanwang_\(Int(Date().timeIntervalSince1970))"
+            let u = "https://mobi.kuwo.cn/mobi.s?f=web&source=kwplayercar_ar_6.0.0.9_B_jiakong_vh.apk&from=PC&type=convert_url_with_sign&br=\(AudioQuality.current.bitrate)kmp3&rid=\(rid)&user=C_APK_guanwang_\(Int(Date().timeIntervalSince1970))"
             guard let url = URL(string: u) else { return nil }
             var req = URLRequest(url: url)
             req.setValue(ua, forHTTPHeaderField: "User-Agent")
@@ -3123,7 +3155,7 @@ enum NeteaseDirect {
             guard let (json, next) = await eapi(
                 "/song/enhance/player/url/v1",
                 payload: ["ids": "[\(song.remoteId)]",
-                          "level": "standard",
+                          "level": AudioQuality.current.neteaseLevel,
                           "encodeType": "flac"],
                 cookies: account?.cookies ?? [:], iosParams: ios)
             else { continue }
@@ -4484,7 +4516,7 @@ enum KugouDirect {
             "album_id": albumId.isEmpty ? "0" : albumId,
             "area_code": "1", "hash": hash.lowercased(),
             "ssa_flag": "is_fromtrack", "version": "11430",
-            "quality": "128", "IsFreePart": "0", "behavior": "play",
+            "quality": "\(AudioQuality.current.bitrate)", "IsFreePart": "0", "behavior": "play",
             "pid": concept ? "411" : "2", "pidversion": "3001",
             "cmd": "26",
             "page_id": concept ? "967177915" : "151369488",
@@ -4950,7 +4982,7 @@ enum BodianDirect {
         guard let audio = await call(
             "/api/play/music/v2/audioUrl",
             params: [("devId", deviceId()), ("musicId", song.remoteId),
-                     ("format", "mp3"), ("br", "128kmp3"),
+                     ("format", "mp3"), ("br", "\(AudioQuality.current.bitrate)kmp3"),
                      ("freeSign", freeSign)],
             signed: true, account: account)?["data"] as? [String: Any]
         else { return nil }
@@ -8253,6 +8285,25 @@ final class Player: ObservableObject {
     @Published var dynamicCoverKey: String = ""
     @Published var showTranslation = true
     @Published var message: String = ""
+    /// 定时关闭：到点暂停。语音和播放列表更多里都能设/取消。
+    @Published var sleepDeadline: Date? = nil
+    private var sleepTask: Task<Void, Never>? = nil
+    func setSleepTimer(minutes: Int?) {
+        sleepTask?.cancel()
+        guard let minutes, minutes > 0 else {
+            sleepDeadline = nil
+            return
+        }
+        sleepDeadline = Date().addingTimeInterval(
+            TimeInterval(minutes * 60))
+        sleepTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(
+                nanoseconds: UInt64(minutes) * 60_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.sleepDeadline = nil
+            if self.isPlaying { self.toggle() }
+        }
+    }
 
     var current: Song? { (index >= 0 && index < queue.count) ? queue[index] : nil }
 
@@ -10327,6 +10378,7 @@ final class AppState: ObservableObject {
     @Published var autoDownload: Bool = true    // 音频下载：播过的歌自动下载到本地，默认开
     @Published var islandMascotOn: Bool = true  // 灵动岛团子默认开
     @Published var islandEyeSize: String = "小眼睛"  // 团子眼睛默认小眼睛
+    @Published var audioQuality: String = "标准"  // 音质默认标准
     @Published var selectedSources: [String] = MusicSource.enabled() // 播放音源，默认全开
     @Published var toast: String = ""
     // 图标长按「搜索」等快捷菜单要切的页，ContentView 收到就切
@@ -10339,6 +10391,12 @@ final class AppState: ObservableObject {
     @Published var pendingQuickAction: String? = nil
     // 长按「搜索」要先关播放页才看得见搜索页；「我喜欢」播了打开播放页
     @Published var pendingPlayerVisible: Bool? = nil
+    /// 语音「打开设置/打开账号」：切到我的页后由 MineView 打开
+    @Published var pendingSettings = false
+    @Published var pendingAccounts = false
+    /// 语音「查看艺人/查看专辑」：根视图查当前歌艺人后打开
+    @Published var pendingVoiceArtist = false
+    @Published var pendingVoiceAlbums = false
     // 自定义歌单封面换了就 +1，列表/详情的封面图跟着重读本机文件，
     // 不然编辑保存后还摆旧图（歌单 id 没变，task 不会自己重跑）
     @Published var playlistCoverVersion: Int = 0
@@ -10763,6 +10821,7 @@ final class AppState: ObservableObject {
         let forceFullscreen = forceFullscreen
         let lyricLeft = lyricLeft, autoDownload = autoDownload
         let islandMascotOn = islandMascotOn, islandEyeSize = islandEyeSize
+        let audioQuality = audioQuality
         let selectedSources = selectedSources
         let searchHistory = searchHistory
         let syncedPlaylists = syncedPlaylists, syncEnabled = syncEnabled
@@ -10788,6 +10847,7 @@ final class AppState: ObservableObject {
             d.set(autoDownload, forKey: "autoDownload")
             d.set(islandMascotOn, forKey: "islandMascotOn")
             d.set(islandEyeSize, forKey: "islandEyeSize")
+            d.set(audioQuality, forKey: "audioQuality")
             d.set(selectedSources, forKey: "selectedMusicSources")
             d.set(searchHistory, forKey: "searchHistory")
             func put<T: Encodable>(_ v: T, _ k: String) {
@@ -10857,6 +10917,10 @@ final class AppState: ObservableObject {
         islandEyeSize = d.string(forKey: "islandEyeSize") ?? "小眼睛"
         if !["小眼睛", "大眼睛"].contains(islandEyeSize) {
             islandEyeSize = "小眼睛"
+        }
+        audioQuality = d.string(forKey: "audioQuality") ?? "标准"
+        if AudioQuality(rawValue: audioQuality) == nil {
+            audioQuality = "标准"
         }
         selectedSources = MusicSource.enabled()
         searchHistory = d.stringArray(forKey: "searchHistory") ?? []

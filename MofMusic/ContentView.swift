@@ -596,6 +596,9 @@ struct ContentView: View {
     @ObservedObject private var player = AppState.shared.player
     @State private var showPlayer = false
     @State private var tab = 0
+    @State private var voiceArtist: ArtistInfo? = nil
+    @State private var voiceAlbums: [AlbumInfo] = []
+    @State private var showVoiceAlbums = false
     // 每次打开换一个播放页身份，封面第一帧就按这次的屏幕/
     // 样式/迷你位置定好，不等出现后再调位置闪一下。
     @State private var playerPresentationID = 0
@@ -633,6 +636,39 @@ struct ContentView: View {
         var t = Transaction()
         t.disablesAnimations = true
         withTransaction(t) { showPlayer = visible }
+    }
+    /// 语音查看艺人/专辑：查当前歌歌手，真页打开
+    private func openVoiceArtist(albums: Bool) {
+        guard let song = state.player.current else {
+            state.showToast("还没有正在播放的歌")
+            return
+        }
+        let name = song.artist.split(separator: "/").first
+            .map { String($0).trimmingCharacters(in: .whitespaces) }
+            ?? song.artist
+        Task { @MainActor in
+            let hits = await API.searchArtists(name)
+            guard let hit = hits.first(where: {
+                API.normalizeName($0.name)
+                    == API.normalizeName(name)
+            }) ?? hits.first else {
+                state.showToast(albums ? "没找到专辑" : "没找到艺人")
+                return
+            }
+            setPlayerVisible(false)
+            if albums {
+                let detail = await API.artistDetail(
+                    id: hit.id, name: hit.name, alias: hit.alias)
+                if detail.albums.isEmpty {
+                    state.showToast("没找到专辑")
+                } else {
+                    voiceAlbums = detail.albums
+                    showVoiceAlbums = true
+                }
+            } else {
+                voiceArtist = hit
+            }
+        }
     }
     var body: some View {
         Group {
@@ -696,6 +732,34 @@ struct ContentView: View {
             if let target = state.pendingTab {
                 tab = target; state.pendingTab = nil
             }
+        }
+        .onChange(of: state.pendingVoiceArtist) { want in
+            if want {
+                state.pendingVoiceArtist = false
+                openVoiceArtist(albums: false)
+            }
+        }
+        .onChange(of: state.pendingVoiceAlbums) { want in
+            if want {
+                state.pendingVoiceAlbums = false
+                openVoiceArtist(albums: true)
+            }
+        }
+        .sheet(item: $voiceArtist) { artist in
+            NavigationStack {
+                ArtistView(artist: artist, showPlayer: playerBinding)
+            }
+            .environmentObject(state).environmentObject(state.player)
+            .environmentObject(state.player.clock)
+        }
+        .sheet(isPresented: $showVoiceAlbums) {
+            NavigationStack {
+                AlbumGridView(
+                    artistName: state.player.current?.artist ?? "",
+                    albums: voiceAlbums, showPlayer: playerBinding)
+            }
+            .environmentObject(state).environmentObject(state.player)
+            .environmentObject(state.player.clock)
         }
         .overlay(alignment: .top) { toastView }
         .overlay {
@@ -4816,6 +4880,7 @@ struct MineView: View {
     @Binding var showPlayer: Bool
     @State private var showLogout = false
     @State private var showAccounts = false
+    @State private var showSettings = false
     var body: some View {
         NavigationStack {
             ScrollViewReader { proxy in
@@ -4901,6 +4966,31 @@ struct MineView: View {
                 }
                 .background(G.bg)
                 .toolbar(.hidden, for: .navigationBar)
+                .navigationDestination(isPresented: $showSettings) {
+                    SettingsView()
+                }
+                .onChange(of: state.pendingSettings) { want in
+                    if want {
+                        showSettings = true
+                        state.pendingSettings = false
+                    }
+                }
+                .onChange(of: state.pendingAccounts) { want in
+                    if want {
+                        showAccounts = true
+                        state.pendingAccounts = false
+                    }
+                }
+                .onAppear {
+                    if state.pendingSettings {
+                        showSettings = true
+                        state.pendingSettings = false
+                    }
+                    if state.pendingAccounts {
+                        showAccounts = true
+                        state.pendingAccounts = false
+                    }
+                }
                 .sheet(isPresented: $showAccounts) { AccountsView().environmentObject(state).environmentObject(state.player).environmentObject(state.player.clock) }
                 .confirmationDialog("登出后只解绑 UID，已同步歌单保留。", isPresented: $showLogout) {
                     Button("登出", role: .destructive) { state.logout() }
@@ -4971,6 +5061,15 @@ struct SettingsView: View {
                                         ("无限", "无限")],
                               selected: state.homeRecommendMode) {
                         state.homeRecommendMode = $0; state.persist()
+                    }
+                    rowDivider
+                    choiceRow("音质选择", value: state.audioQuality,
+                              options: AudioQuality.allCases.map {
+                                  ($0.rawValue, $0.rawValue)
+                              },
+                              selected: state.audioQuality) {
+                        state.audioQuality = $0; state.persist()
+                        API.clearSourceCaches()
                     }
                 }
 
@@ -5741,6 +5840,9 @@ struct PlayerView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showLyrics = false
     @State private var showQueue = false
+    @State private var queueArtist: ArtistInfo? = nil
+    @State private var queueAlbums: [AlbumInfo] = []
+    @State private var showQueueAlbums = false
     @State private var dragDown: CGFloat = 0
     @State private var coverDragX: CGFloat = 0
     @State private var immersive = false
@@ -7303,18 +7405,108 @@ struct PlayerView: View {
                 }
                 .overlay(alignment: .bottom) {
                     // 播放模式在播放列表底部悬浮（照网页位置），
-                    // 系统真玻璃，播放页控件栏不放模式键
-                    Button {
-                        // 不带动画切：顺序一换只重摆附近几十首，
-                        // 带动画会让整列跟着动、更卡
-                        player.cycleMode()
-                    } label: {
-                        Text(player.mode.rawValue)
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(G.ink)
-                            .frame(maxWidth: .infinity).frame(height: 48)
+                    // 系统真玻璃，播放页控件栏不放模式键；
+                    // 模式旁三点更多：选模式、定时关闭、收藏
+                    HStack(spacing: 10) {
+                        Button {
+                            player.cycleMode()
+                        } label: {
+                            Text(player.mode.rawValue)
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(G.ink)
+                                .frame(maxWidth: .infinity).frame(height: 48)
+                        }
+                        .systemGlassButton()
+                        Menu {
+                            ForEach(PlayMode.allCases, id: \.self) { m in
+                                Button {
+                                    player.setMode(m)
+                                } label: {
+                                    if player.mode == m {
+                                        Label(m.rawValue,
+                                              systemImage: "checkmark")
+                                    } else {
+                                        Text(m.rawValue)
+                                    }
+                                }
+                            }
+                            Divider()
+                            // 定时关闭和音质选择同样子菜单打勾，
+                            // 不加倍速
+                            Menu("定时关闭") {
+                                ForEach([10, 15, 30, 45, 60],
+                                        id: \.self) { min in
+                                    Button {
+                                        player.setSleepTimer(
+                                            minutes: min)
+                                        state.showToast(
+                                            "\(min) 分钟后暂停")
+                                    } label: {
+                                        if let d = player.sleepDeadline,
+                                           abs(d.timeIntervalSinceNow
+                                               - Double(min * 60)) < 90 {
+                                            Label("\(min) 分钟后",
+                                                  systemImage: "checkmark")
+                                        } else {
+                                            Text("\(min) 分钟后")
+                                        }
+                                    }
+                                }
+                                if player.sleepDeadline != nil {
+                                    Button("取消定时",
+                                           role: .destructive) {
+                                        player.setSleepTimer(
+                                            minutes: nil)
+                                        state.showToast("已取消定时")
+                                    }
+                                }
+                            }
+                            Menu("音质选择") {
+                                ForEach(AudioQuality.allCases,
+                                        id: \.self) { q in
+                                    Button {
+                                        state.audioQuality = q.rawValue
+                                        state.persist()
+                                        API.clearSourceCaches()
+                                        state.showToast(
+                                            "音质：\(q.rawValue)")
+                                    } label: {
+                                        if state.audioQuality
+                                            == q.rawValue {
+                                            Label(q.rawValue,
+                                                  systemImage: "checkmark")
+                                        } else {
+                                            Text(q.rawValue)
+                                        }
+                                    }
+                                }
+                            }
+                            if let song = player.current {
+                                Divider()
+                                Button(state.isFavorite(song)
+                                       ? "取消收藏" : "收藏") {
+                                    state.toggleFavorite(song)
+                                }
+                                Button("查看艺人") {
+                                    openQueueArtist(song)
+                                }
+                                Button("查看专辑") {
+                                    openQueueAlbums(song)
+                                }
+                                ShareLink(
+                                    item: "\(song.title) - \(song.artist)") {
+                                    Text("分享")
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 17,
+                                              weight: .semibold))
+                                .foregroundStyle(G.ink)
+                                .frame(width: 48, height: 48)
+                        }
+                        .systemGlassButton()
                     }
-                    .systemGlassButton()
                     .padding(.horizontal, 16).padding(.bottom, 10)
                 }
                 .navigationTitle("播放列表").navigationBarTitleDisplayMode(.inline)
@@ -7333,8 +7525,70 @@ struct PlayerView: View {
             .presentationDetents([.medium, .large])
             .modifier(SheetTopCornerRadius(radius: 32))
         }
+        .sheet(item: $queueArtist) { artist in
+            NavigationStack {
+                ArtistView(artist: artist,
+                           showPlayer: .constant(true))
+            }
+            .environmentObject(state).environmentObject(player)
+            .environmentObject(player.clock)
+        }
+        .sheet(isPresented: $showQueueAlbums) {
+            NavigationStack {
+                AlbumGridView(
+                    artistName: player.current?.artist ?? "",
+                    albums: queueAlbums,
+                    showPlayer: .constant(true))
+            }
+            .environmentObject(state).environmentObject(player)
+            .environmentObject(player.clock)
+        }
     }
 
+    /// 更多里查看艺人：按当前歌歌手名查真艺人页
+    private func openQueueArtist(_ song: Song) {
+        let name = song.artist.split(separator: "/").first
+            .map { String($0).trimmingCharacters(in: .whitespaces) }
+            ?? song.artist
+        Task { @MainActor in
+            let hits = await API.searchArtists(name)
+            if let hit = hits.first(where: {
+                API.normalizeName($0.name)
+                    == API.normalizeName(name)
+            }) ?? hits.first {
+                showQueue = false
+                queueArtist = hit
+            } else {
+                state.showToast("没找到艺人")
+            }
+        }
+    }
+
+    /// 更多里查看专辑：查该艺人专辑列表，点进整张
+    private func openQueueAlbums(_ song: Song) {
+        let name = song.artist.split(separator: "/").first
+            .map { String($0).trimmingCharacters(in: .whitespaces) }
+            ?? song.artist
+        Task { @MainActor in
+            let hits = await API.searchArtists(name)
+            guard let hit = hits.first(where: {
+                API.normalizeName($0.name)
+                    == API.normalizeName(name)
+            }) ?? hits.first else {
+                state.showToast("没找到专辑")
+                return
+            }
+            let detail = await API.artistDetail(
+                id: hit.id, name: hit.name, alias: hit.alias)
+            if detail.albums.isEmpty {
+                state.showToast("没找到专辑")
+            } else {
+                queueAlbums = detail.albums
+                showQueue = false
+                showQueueAlbums = true
+            }
+        }
+    }
 
     /// 播放列表定位当前歌：按当前摆的顺序找位置，滚到居中，
     /// 上一首下一首都能看到。没摆到的地方有等高空位顶着，
@@ -9049,6 +9303,9 @@ final class VoiceInput: ObservableObject {
                 return q.isEmpty ? "打开搜索" : "搜索" + q
             }
         }
+        if VoiceCommand.isAppCommandText(heard) {
+            return heard.trimmingCharacters(in: .whitespaces)
+        }
         if VoiceCommand.needsSmart(heard) { return "想一想" }
         return "开始播放"
     }
@@ -9125,7 +9382,9 @@ enum VoiceCommand {
     nonisolated static func hints(songs: [Song]) -> [String] {
         var hints = ["播放", "播放我喜欢的音乐", "下一首", "上一首",
                      "下一曲", "上一曲", "前一首", "暂停",
-                     "随机播放", "单曲循环", "顺序播放"]
+                     "随机播放", "单曲循环", "顺序播放",
+                     "打开设置", "打开账号", "定时关闭",
+                     "收藏这首", "查看艺人", "查看专辑", "分享"]
         var seen = Set(hints.map { API.normalizeName($0) })
         func add(_ word: String) {
             let key = API.normalizeName(word)
@@ -9167,8 +9426,20 @@ enum VoiceCommand {
             "播放下一首", "放下一首", "听下一首", "下一手",
             "下一搜", "下首"]
         if nextCommands.contains(compact) { return "下一首" }
+        // 软件功能指令原样过，不拿歌单词表纠正、不当歌名
+        let appPrefixes = ["打开", "关闭", "开启", "切换", "切到",
+                           "换成", "定时", "收藏", "把这首",
+                           "查看", "分享", "新建歌单", "创建歌单",
+                           "清除", "清空", "只用", "快进", "快退"]
+        if appPrefixes.contains(where: plain.hasPrefix)
+            || plain.contains("分钟后") || plain.contains("音质")
+            || plain.contains("音源") || plain.contains("缓存上限") {
+            return plain
+        }
         // 其他指令词原样过，不拿歌单词表纠正
-        if ["切歌", "换一首",
+        if ["切歌", "换一首", "随机播放", "单曲循环", "顺序播放",
+            "打开设置", "设置", "查看艺人", "查看专辑", "分享",
+            "收藏", "取消收藏", "重播",
             "暂停", "继续播放", "随机播放", "单曲循环", "顺序播放",
             "打开搜索", "打开主页", "打开歌单", "打开我的"].contains(plain) {
             return plain
@@ -9350,6 +9621,20 @@ enum VoiceCommand {
             state.player.previous(force: true)
             return
         }
+        // 软件功能指令优先于搜歌/大模型：打开设置、随机播放、
+        // 单曲循环、定时关闭、改设置都在这里直接执行
+        if appCommand(cmd) {
+            if wasPlaying && !state.player.isPlaying
+                && state.player.current != nil
+                && !cmd.contains("暂停") {
+                // 说话时暂停的那首，指令执行完恢复播
+                // （切歌类指令自己会起播，不重复按）
+                let playsNew = cmd.hasPrefix("播放")
+                    || cmd.hasPrefix("播")
+                if !playsNew { state.player.toggle() }
+            }
+            return
+        }
         if cmd.contains("我喜欢") && !cmd.hasPrefix("搜索")
             && !cmd.hasPrefix("搜") {
             playLiked()
@@ -9484,6 +9769,15 @@ enum VoiceCommand {
                      wasPlaying: wasPlaying)
             return
         }
+        // 心情/氛围说法本地兜底（大模型没回也懂）：
+        // 「随便来点惬意的歌」从我喜欢挑安静的放，不当歌名搜
+        let moodWords = ["惬意", "随便来点", "随便放", "轻松",
+                         "舒缓", "慵懒", "放松", "悠闲", "安静",
+                         "治愈", "睡前", "慢歌", "抒情"]
+        if moodWords.contains(where: cmd.contains) {
+            playSlowFromLiked()
+            return
+        }
         // 播放Asen的歌：按歌手播他的歌，不把「歌」当歌名搜
         if let artist = artistOnlyName(query) {
             searchArtistAndPlay(artist, wasPlaying: wasPlaying, onlySource: onlySource)
@@ -9492,9 +9786,30 @@ enum VoiceCommand {
         searchAndPlay(query, onlySource: onlySource)
     }
 
-#if false
-    /// 应用内功能：打开页面、播歌单、换样式、收藏、快进快退。
-    /// 认出来就执行回 true，不认回 false 走点歌。
+    /// 是不是软件功能指令（反馈显示/不走大模型用）
+    static func isAppCommandText(_ raw: String) -> Bool {
+        let cmd = raw.trimmingCharacters(in: .whitespaces)
+        let exact = ["随机播放", "单曲循环", "顺序播放", "设置",
+                     "打开设置", "打开账号", "查看艺人", "查看专辑",
+                     "分享", "分享这首", "收藏", "收藏这首",
+                     "取消收藏", "重播", "极简模式", "经典模式",
+                     "瀑布模式", "默认主页", "取消定时", "关闭定时",
+                     "标准音质", "高品质", "无损", "打开播放列表",
+                     "播放列表", "打开主页", "打开歌单", "打开我的",
+                     "打开播放页", "关闭播放页", "最近播放"]
+        if exact.contains(cmd) { return true }
+        let prefixes = ["打开", "关闭", "开启", "切换", "切到",
+                        "换成", "定时", "收藏", "把这首", "查看",
+                        "分享", "新建歌单", "创建歌单", "清除",
+                        "清空", "只用", "快进", "快退", "加到"]
+        if prefixes.contains(where: cmd.hasPrefix) { return true }
+        return cmd.contains("分钟后") || cmd.contains("音质")
+            || cmd.contains("音源") || cmd.contains("缓存上限")
+    }
+
+    /// 应用内功能：打开页面/设置/账号、改设置、播放模式、
+    /// 定时关闭、播歌单、收藏、快进快退。语音能调用软件
+    /// 所有功能，认出来就执行回 true，不认回 false 走点歌。
     private static func appCommand(_ cmd: String) -> Bool {
         if cmd.isEmpty { return false }
         let state = AppState.shared
@@ -9511,8 +9826,37 @@ enum VoiceCommand {
             return go(0, "主页")
         case "打开歌单", "歌单", "打开歌单页", "我的歌单":
             return go(1, "歌单")
-        case "打开我的", "我的", "打开设置", "设置":
+        case "打开我的", "我的":
             return go(2, "我的")
+        case "打开设置", "设置", "去设置", "打开设置页":
+            state.pendingPlayerVisible = false
+            state.pendingTab = 2
+            state.pendingSettings = true
+            state.showToast("设置")
+            return true
+        case "打开账号", "账号", "切换账号", "登录", "打开登录",
+             "添加账号", "我的账号":
+            state.pendingPlayerVisible = false
+            state.pendingTab = 2
+            state.pendingAccounts = true
+            state.showToast("账号")
+            return true
+        case "随机播放", "打开随机", "开启随机播放", "随机":
+            state.player.setMode(.shuffle)
+            state.showToast("随机播放")
+            return true
+        case "单曲循环", "打开单曲循环", "开启单曲循环", "单曲":
+            state.player.setMode(.single)
+            state.showToast("单曲循环")
+            return true
+        case "顺序播放", "打开顺序播放", "关闭随机", "关闭单曲循环":
+            state.player.setMode(.sequence)
+            state.showToast("顺序播放")
+            return true
+        case "取消定时", "关闭定时", "取消定时关闭":
+            state.player.setSleepTimer(minutes: nil)
+            state.showToast("已取消定时")
+            return true
         case "打开播放页", "正在播放", "打开播放器":
             state.pendingPlayerVisible = true
             return true
@@ -9592,9 +9936,135 @@ enum VoiceCommand {
         case "关闭强制全屏":
             state.forceFullscreen = false; state.persist()
             return true
+        case "打开歌词居左", "歌词居左":
+            state.lyricLeft = true; state.persist()
+            state.showToast("歌词居左")
+            return true
+        case "关闭歌词居左", "歌词居中":
+            state.lyricLeft = false; state.persist()
+            state.showToast("歌词居中")
+            return true
+        case "打开歌单封面", "显示歌单封面", "打开歌曲封面":
+            state.songCoverOn = true; state.persist()
+            state.showToast("歌单内歌曲封面已打开")
+            return true
+        case "关闭歌单封面", "隐藏歌单封面", "关闭歌曲封面":
+            state.songCoverOn = false; state.persist()
+            state.showToast("歌单内歌曲封面已关闭")
+            return true
+        case "打开自动缓存", "开启自动缓存":
+            state.autoDownload = true; state.persist()
+            state.showToast("自动缓存已打开")
+            return true
+        case "关闭自动缓存":
+            state.autoDownload = false; state.persist()
+            state.showToast("自动缓存已关闭")
+            return true
+        case "打开灵动岛团子", "显示团子":
+            state.islandMascotOn = true; state.persist()
+            state.showToast("灵动岛团子已打开")
+            return true
+        case "关闭灵动岛团子", "隐藏团子", "去掉团子":
+            state.islandMascotOn = false; state.persist()
+            state.showToast("灵动岛团子已关闭")
+            return true
+        case "团子大眼睛", "大眼睛":
+            state.islandEyeSize = "大眼睛"; state.persist()
+            state.showToast("大眼睛")
+            return true
+        case "团子小眼睛", "小眼睛":
+            state.islandEyeSize = "小眼睛"; state.persist()
+            state.showToast("小眼睛")
+            return true
+        case "每日推荐模式", "首页每日推荐":
+            state.homeRecommendMode = "每日推荐"; state.persist()
+            state.showToast("每日推荐")
+            return true
+        case "无限推荐", "无限推荐模式", "首页无限推荐":
+            state.homeRecommendMode = "无限"; state.persist()
+            state.showToast("无限推荐")
+            return true
+        case "清除下载", "清空下载", "清除歌曲缓存":
+            state.player.songCache.clearAll()
+            state.showToast("已清除下载")
+            return true
+        case "清除封面", "清除封面缓存", "清空封面缓存":
+            state.coverCache.clearAll()
+            state.showToast("已清除封面")
+            return true
+        case "标准音质", "音质标准", "切换标准音质":
+            state.audioQuality = "标准"; state.persist()
+            API.clearSourceCaches()
+            state.showToast("音质：标准")
+            return true
+        case "高品质音质", "音质高品质", "切换高品质", "高品质":
+            state.audioQuality = "高品质"; state.persist()
+            API.clearSourceCaches()
+            state.showToast("音质：高品质")
+            return true
+        case "无损音质", "音质无损", "切换无损", "无损":
+            state.audioQuality = "无损"; state.persist()
+            API.clearSourceCaches()
+            state.showToast("音质：无损")
+            return true
+        case "查看艺人", "打开艺人", "艺人页", "这个歌手":
+            state.pendingVoiceArtist = true
+            return true
+        case "查看专辑", "打开专辑", "专辑页", "这张专辑":
+            state.pendingVoiceAlbums = true
+            return true
+        case "分享", "分享这首", "分享歌曲":
+            if let song = state.player.current {
+                presentShare("\(song.title) - \(song.artist)")
+            }
+            return true
+        case "打开播放列表", "播放列表", "查看播放列表":
+            state.pendingPlayerVisible = true
+            state.showToast("播放列表")
+            return true
+        case "重播", "再来一遍", "重新播放这首", "从头播放":
+            if state.player.current != nil {
+                state.player.seek(to: 0)
+                if !state.player.isPlaying { state.player.toggle() }
+            }
+            return true
         default:
             break
         }
+        // 定时关闭：「10分钟后关闭」「定时30分钟」「半小时后暂停」
+        if let minutes = sleepMinutes(cmd) {
+            state.player.setSleepTimer(minutes: minutes)
+            state.showToast("\(minutes) 分钟后暂停")
+            return true
+        }
+        // 快进/快退带秒数：「快进30秒」「往前10秒」
+        if let delta = seekDelta(cmd) {
+            state.player.seek(
+                to: max(0, state.player.currentTime + delta))
+            return true
+        }
+        // 音源开关：「打开酷狗音源」「关闭QQ音源」「只用网易云」
+        if sourceCommand(cmd) { return true }
+        // 缓存上限：「歌曲缓存上限3G」「封面缓存2G」
+        if cacheCommand(cmd) { return true }
+        // 切换账号：「切到酷狗账号」「换成QQ账号」
+        if accountCommand(cmd) { return true }
+        // 新建歌单：「新建歌单叫旅行」
+        for prefix in ["新建歌单叫", "新建歌单", "创建歌单叫",
+                       "创建歌单"] where cmd.hasPrefix(prefix) {
+            let name = String(cmd.dropFirst(prefix.count))
+                .trimmingCharacters(in: .whitespaces)
+            if !name.isEmpty {
+                state.localPlaylists.append(LocalPlaylist(
+                    id: "voice-\(Int(Date().timeIntervalSince1970))",
+                    name: name, songs: []))
+                state.persist()
+                state.showToast("已新建歌单\(name)")
+                return true
+            }
+        }
+        // 把这首加到某歌单 / 收藏到某歌单设为默认
+        if addToPlaylistCommand(cmd) { return true }
         // 播放<歌单名>：本地歌单和同步歌单都认
         for prefix in ["播放歌单", "播放"] where cmd.hasPrefix(prefix) {
             let name = String(cmd.dropFirst(prefix.count))
@@ -9625,7 +10095,206 @@ enum VoiceCommand {
         return false
     }
 
-#endif
+    /// 语音分享：弹系统分享面板
+    private static func presentShare(_ text: String) {
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene }).first,
+              let root = scene.windows.first(
+                where: { $0.isKeyWindow })?.rootViewController
+        else { return }
+        var top = root
+        while let presented = top.presentedViewController {
+            top = presented
+        }
+        let vc = UIActivityViewController(
+            activityItems: [text], applicationActivities: nil)
+        vc.popoverPresentationController?.sourceView = top.view
+        top.present(vc, animated: true)
+    }
+
+    /// 中文数字转整数（定时/快进秒数用）
+    private static func chineseNumber(_ s: String) -> Int? {
+        if let n = Int(s) { return n }
+        let digits: [Character: Int] = [
+            "零": 0, "一": 1, "二": 2, "两": 2, "三": 3,
+            "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9]
+        if s == "十" { return 10 }
+        if let i = s.firstIndex(of: "十") {
+            let left = String(s[..<i])
+            let right = String(s[s.index(after: i)...])
+            let tens = left.isEmpty ? 1 : (digits[left.first ?? " "] ?? 0)
+            let ones = right.isEmpty ? 0 : (digits[right.first ?? " "] ?? 0)
+            return tens * 10 + ones
+        }
+        if s.count == 1, let d = digits[s.first ?? " "] { return d }
+        return nil
+    }
+
+    /// 「10分钟后关闭/定时30分钟/半小时后暂停/1小时后关」
+    private static func sleepMinutes(_ cmd: String) -> Int? {
+        let verbs = ["关闭", "暂停", "停止", "关掉", "定时"]
+        guard verbs.contains(where: cmd.contains) else { return nil }
+        if cmd.contains("半小时") { return 30 }
+        for unit in ["分钟", "分", "小时"] {
+            guard let r = cmd.range(of: unit) else { continue }
+            let before = String(cmd[..<r.lowerBound])
+            let tail = String(before.suffix(4))
+            for len in stride(from: min(4, tail.count),
+                              through: 1, by: -1) {
+                if let n = chineseNumber(String(tail.suffix(len))),
+                   n > 0 {
+                    return unit == "小时" ? n * 60 : n
+                }
+            }
+        }
+        return nil
+    }
+
+    /// 「快进30秒/往后10秒/快退十五秒/往前5秒」
+    private static func seekDelta(_ cmd: String) -> Double? {
+        let forward = ["快进", "往后", "向后"]
+        let backward = ["快退", "往前", "向前", "后退"]
+        let isF = forward.contains(where: cmd.hasPrefix)
+        let isB = backward.contains(where: cmd.hasPrefix)
+        guard isF || isB else { return nil }
+        var rest = cmd
+        for p in forward + backward where rest.hasPrefix(p) {
+            rest = String(rest.dropFirst(p.count))
+            break
+        }
+        rest = rest.replacingOccurrences(of: "秒", with: "")
+        let seconds = chineseNumber(rest) ?? 15
+        return Double(isF ? seconds : -seconds)
+    }
+
+    private static let sourceAliases: [(String, String)] = [
+        ("网易云", "netease"), ("QQ音乐", "qq"), ("QQ", "qq"),
+        ("酷狗", "kugou"), ("汽水", "qishui"), ("波点", "bodian"),
+        ("Apple Music", "apple"), ("苹果音乐", "apple"),
+        ("苹果", "apple")]
+
+    /// 音源开关/只用某源/全部音源
+    private static func sourceCommand(_ cmd: String) -> Bool {
+        let state = AppState.shared
+        if ["打开全部音源", "全部音源", "开启全部音源"].contains(cmd) {
+            for s in MusicSource.all {
+                state.setSource(s, enabled: true)
+            }
+            state.showToast("全部音源已打开")
+            return true
+        }
+        for (alias, source) in sourceAliases {
+            if cmd == "只用\(alias)" || cmd == "只用\(alias)音源"
+                || cmd == "只听\(alias)" {
+                for s in MusicSource.all {
+                    state.setSource(s, enabled: s == source)
+                }
+                state.showToast("只用\(MusicSource.name(source))")
+                return true
+            }
+            if ["打开\(alias)音源", "开启\(alias)音源",
+                "打开\(alias)"].contains(cmd) {
+                state.setSource(source, enabled: true)
+                state.showToast("\(MusicSource.name(source))音源已打开")
+                return true
+            }
+            if ["关闭\(alias)音源", "关掉\(alias)音源",
+                "关闭\(alias)"].contains(cmd) {
+                state.setSource(source, enabled: false)
+                state.showToast("\(MusicSource.name(source))音源已关闭")
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 缓存上限：「歌曲缓存上限3G」「封面缓存2G」
+    private static func cacheCommand(_ cmd: String) -> Bool {
+        let state = AppState.shared
+        let isCover = cmd.contains("封面缓存")
+        let isSong = cmd.contains("歌曲缓存")
+            || cmd.contains("下载上限") || cmd.contains("缓存上限")
+        guard isCover || isSong else { return false }
+        let digits = cmd.filter { $0.isNumber || $0 == "." }
+        guard let gb = Double(digits), gb >= 0.1, gb <= 20
+        else { return false }
+        if isCover {
+            state.coverCacheGB = gb
+            state.coverCacheCustom = ![1, 2, 3, 4, 5].contains(gb)
+            state.applyCoverCacheLimit()
+            state.showToast("封面缓存上限 \(Int(gb))G")
+        } else {
+            state.cacheGB = gb
+            state.cacheCustom = ![1, 2, 3, 4, 5].contains(gb)
+            state.applyCacheLimit()
+            state.showToast("歌曲缓存上限 \(Int(gb))G")
+        }
+        state.persist()
+        return true
+    }
+
+    /// 切账号：「切到酷狗账号」「换成QQ账号」，
+    /// 没那个账号就打开账号页让她登
+    private static func accountCommand(_ cmd: String) -> Bool {
+        let state = AppState.shared
+        for lead in ["切到", "换成", "切换到", "换到"]
+        where cmd.hasPrefix(lead) {
+            let rest = String(cmd.dropFirst(lead.count))
+            for (alias, source) in sourceAliases
+            where rest.hasPrefix(alias) {
+                if let account = state.accounts.first(
+                    where: { $0.platform == source }) {
+                    state.switchAccount(account)
+                } else {
+                    state.pendingPlayerVisible = false
+                    state.pendingTab = 2
+                    state.pendingAccounts = true
+                    state.showToast(
+                        "还没登录\(MusicSource.name(source))")
+                }
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 「把这首加到旅行歌单」「收藏到Mof歌单」
+    private static func addToPlaylistCommand(
+        _ cmd: String) -> Bool {
+        let state = AppState.shared
+        for prefix in ["把这首收藏到", "把这首歌收藏到",
+                       "收藏这首到", "收藏这首歌到",
+                       "把这首加到", "把这首歌加到", "加到",
+                       "收藏到"] where cmd.hasPrefix(prefix) {
+            var name = String(cmd.dropFirst(prefix.count))
+                .trimmingCharacters(in: .whitespaces)
+            if name.hasSuffix("歌单") {
+                name = String(name.dropLast(2))
+            }
+            if name == "我喜欢" || name == "我喜欢的音乐" {
+                state.favTarget = "liked"
+                state.persist()
+                if let song = state.player.current,
+                   !state.isFavorite(song) {
+                    state.toggleFavorite(song)
+                }
+                state.showToast("已收藏到我喜欢的音乐")
+                return true
+            }
+            if let pl = state.localPlaylists.first(where: {
+                API.normalizeName($0.name)
+                    == API.normalizeName(name)
+                    || API.normalizeName($0.name)
+                    == API.normalizeName(name + "歌单")
+            }) {
+                if let song = state.player.current {
+                    state.addToLocalPlaylist(pl.id, song: song)
+                }
+                return true
+            }
+        }
+        return false
+    }
 
     // MARK: - 智能层（大模型只判绕的说法/天气/心情，GLM-4.7-Flash，免费额度）
 
@@ -9644,6 +10313,7 @@ enum VoiceCommand {
                      "每日推荐", "播放每日推荐", "今日推荐",
                      "播放今日推荐"]
         if clear.contains(cmd) { return false }
+        if isAppCommandText(cmd) { return false }
         if cmd.hasPrefix("搜索") || cmd.hasPrefix("搜") { return false }
         let markers = ["天气", "下雨吗", "冷不冷", "热不热", "带伞",
                        "心情", "开心", "难过", "不高兴", "想哭",
@@ -9651,7 +10321,9 @@ enum VoiceCommand {
                        "你是谁", "晚安", "早上好", "笑话",
                        "不要现场", "不要live", "不要Live", "录音室版",
                        "慢一点", "快一点", "适合", "那首", "那个",
-                       "安静", "治愈", "下雨天", "雨天", "睡前",
+                       "安静", "治愈", "下雨天", "雨天", "睡前", "惬意",
+                       "随便", "轻松", "舒缓", "慵懒", "放松",
+                       "舒服", "悠闲", "慢歌", "抒情", "温柔",
                        "开车", "运动", "刚才", "再来一遍", "重播",
                        "换个", "类似", "氛围", "轻快", "伤感",
                        "热血", "怀旧", "别放", "不要放"]
