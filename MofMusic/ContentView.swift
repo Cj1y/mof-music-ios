@@ -1943,6 +1943,40 @@ struct SectionHead: View {
     }
 }
 
+/// 账号头像：有真头像摆真头像；Apple 免费自签拿不到
+/// 用户头像，摆名字首字圆（照 Apple 主页右上角），
+/// 不拿歌单封面冒充头像。旧包存错的封面头像也不摆。
+struct AccountAvatarView: View {
+    let account: MusicAccount
+    let size: CGFloat
+    var body: some View {
+        if account.platform != "apple",
+           !account.avatar.isEmpty,
+           !AppleDirect.isLibraryCover(account.avatar) {
+            CoverImage(url: account.avatar, size: size)
+                .frame(width: size, height: size)
+                .clipShape(Circle())
+        } else {
+            ZStack {
+                Circle().fill(LinearGradient(
+                    colors: [Color(red: 0.45, green: 0.52,
+                                   blue: 0.95),
+                             Color(red: 0.62, green: 0.45,
+                                   blue: 0.92)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing))
+                Text(String(account.nickname
+                    .trimmingCharacters(in: .whitespaces)
+                    .first ?? "A"))
+                    .font(.system(size: size * 0.44,
+                                  weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: size, height: size)
+        }
+    }
+}
+
 // MARK: - 主页（照网页：大标题、推荐歌单网格、今日推荐列表）
 
 struct HomeView: View {
@@ -1984,13 +2018,10 @@ struct HomeView: View {
                         PageTitleRow(title: "主页") {
                             withAnimation { proxy.scrollTo("top", anchor: .top) }
                         } menu: {
-                            if appleActive {
-                                CoverImage(
-                                    url: state.activeAccount?.avatar
-                                        ?? "",
-                                    size: 38)
-                                    .frame(width: 38, height: 38)
-                                    .clipShape(Circle())
+                            if appleActive,
+                               let account = state.activeAccount {
+                                AccountAvatarView(account: account,
+                                                  size: 38)
                             }
                         }
                         .id("top")
@@ -4089,8 +4120,13 @@ struct MineView: View {
                         }
                         .id("top")
                         HStack(spacing: 14) {
-                            CoverImage(url: state.activeAccount?.avatar ?? state.avatar, size: 56)
-                                .clipShape(Circle())
+                            if let account = state.activeAccount {
+                                AccountAvatarView(account: account,
+                                                  size: 56)
+                            } else {
+                                CoverImage(url: state.avatar, size: 56)
+                                    .clipShape(Circle())
+                            }
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(state.activeAccount?.nickname ?? (state.isSynced ? state.nickname : "未登录"))
                                     .font(.system(size: 17, weight: .semibold))
@@ -10023,8 +10059,8 @@ struct AccountsView: View {
                                     id: \.element.id) { i, account in
                                 if i > 0 { divider }
                                 HStack(spacing: 12) {
-                                    CoverImage(url: account.avatar, size: 44)
-                                        .clipShape(Circle())
+                                    AccountAvatarView(
+                                        account: account, size: 44)
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(account.nickname.isEmpty
                                              ? MusicSource.name(account.platform)

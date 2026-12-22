@@ -6403,26 +6403,63 @@ enum AppleDirect {
         }
     }
 
+    /// 歌单封面真抓到才算：资料库歌曲有 artwork 对象
+    /// 不等于图抽得出来（云端歌没下载时抽出来是空），
+    /// 以前只记记号，界面抽不到就一直空着。
+    /// 先验资料库真图，抽不到就去 Apple 目录严格认
+    /// 歌单里同一首拿它的封面（还是 Apple 自己的封面）。
+    private static func playlistCover(
+        items: [MPMediaItem]) async -> String {
+        for item in items.prefix(8) {
+            let ref = coverRef(for: item)
+            if !ref.isEmpty, libraryCoverData(ref: ref) != nil {
+                return ref
+            }
+        }
+        for item in items.prefix(5) {
+            guard let title = item.title, !title.isEmpty,
+                  let hit = await accountRegionMatch(
+                    title: title, artist: item.artist ?? "",
+                    durationMs: Int(item.playbackDuration * 1000)),
+                  !hit.cover.isEmpty else { continue }
+            return hit.cover
+        }
+        return ""
+    }
+
     static func playlists(account: MusicAccount) async -> [PlaylistInfo] {
         guard authorizationStatus() == .authorized else { return [] }
         let collections = MPMediaQuery.playlists().collections ?? []
-        return collections.compactMap { collection in
-            guard let playlist = collection as? MPMediaPlaylist,
-                  let name = playlist.name, !name.isEmpty
-            else { return nil }
-            let remoteId = String(playlist.persistentID)
-            let liked = name.contains("最爱") || name.contains("喜欢")
-                || name.lowercased().contains("favorite")
-            // 歌单封面马上抓：歌单里第一首有封面的歌的封面，
-            // 切到 Apple 歌单页立刻有图，不等点进去
-            let cover = collection.items.lazy
-                .map { coverRef(for: $0) }
-                .first { !$0.isEmpty } ?? ""
-            return PlaylistInfo(
-                id: stableId("apple:" + remoteId), name: name,
-                cover: cover, count: collection.count, liked: liked,
-                source: "apple", remoteId: remoteId,
-                accountId: account.id, subtitle: "Apple Music")
+        let bases: [(Int, PlaylistInfo, [MPMediaItem])] =
+            collections.enumerated().compactMap { index, collection in
+                guard let playlist = collection as? MPMediaPlaylist,
+                      let name = playlist.name, !name.isEmpty
+                else { return nil }
+                let remoteId = String(playlist.persistentID)
+                let liked = name.contains("最爱")
+                    || name.contains("喜欢")
+                    || name.lowercased().contains("favorite")
+                let info = PlaylistInfo(
+                    id: stableId("apple:" + remoteId), name: name,
+                    cover: "", count: collection.count, liked: liked,
+                    source: "apple", remoteId: remoteId,
+                    accountId: account.id, subtitle: "Apple Music")
+                return (index, info, collection.items)
+            }
+        // 每个歌单封面并行抓，切到 Apple 马上有图，
+        // 不一个歌单一个歌单排队等
+        return await withTaskGroup(
+            of: (Int, PlaylistInfo).self) { group in
+            for (index, info, items) in bases {
+                group.addTask {
+                    var info = info
+                    info.cover = await playlistCover(items: items)
+                    return (index, info)
+                }
+            }
+            var out: [(Int, PlaylistInfo)] = []
+            for await pair in group { out.append(pair) }
+            return out.sorted { $0.0 < $1.0 }.map(\.1)
         }
     }
 
@@ -9446,15 +9483,14 @@ final class AppState: ObservableObject {
                 // 切到 Apple 马上同步封面：歌单封面已随歌单
                 // 一起回来，歌曲封面后台全抓存本地
                 AppleDirect.syncAllCovers()
-                // 头像也抓：免费自签这条路 Apple 不给用户头像，
-                // 先拿「我喜欢」/第一个歌单的封面当头像，不空着
-                let avatar = (playlists.first {
-                    $0.liked && !$0.cover.isEmpty
-                } ?? playlists.first { !$0.cover.isEmpty })?.cover ?? ""
-                if !avatar.isEmpty, account.avatar != avatar,
+                // 头像抓错了：免费自签这条路 Apple 不给用户
+                // 头像，以前拿歌单封面顶头像是错的。清掉那份
+                // 错头像，界面摆名字首字圆（照 Apple 主页），
+                // 不再拿任何封面冒充头像。
+                if !account.avatar.isEmpty,
                    self.activeAccountId == account.id {
                     var updated = account
-                    updated.avatar = avatar
+                    updated.avatar = ""
                     AccountStore.upsert(updated)
                     self.accounts = AccountStore.all()
                 }
