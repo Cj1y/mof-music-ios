@@ -3487,43 +3487,111 @@ struct SongListView: View {
     var onRetry: (() -> Void)? = nil
     @Binding var showPlayer: Bool
     var body: some View {
+        GeometryReader { geo in
+            let landscape = geo.size.width > geo.size.height
+            let heroH = landscape ? geo.size.height * 0.72
+                : geo.size.width * 1.02
         ScrollViewReader { proxy in
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                VStack(alignment: headerLeading ? .leading : .center,
-                       spacing: 10) {
-                    if let localCoverId {
-                        LocalCoverImage(playlistId: localCoverId, fallbackURL: cover, size: 180)
-                    } else if (cover.isEmpty
-                        || AppleDirect.isLibraryCover(cover)),
-                        let first = songs.first {
-                        // 头图记号抽不到真图就用第一首补封面，
-                        // 不摆灰头图
-                        SongCoverImage(song: first, size: 180)
-                    } else {
-                        CoverImage(url: cover, size: 180)
-                    }
-                    Text(title).font(.title3.bold()).foregroundStyle(G.ink)
-                        .lineLimit(2)
-                        .multilineTextAlignment(headerLeading ? .leading : .center)
-                    Text("\(songs.count) 首").font(.caption).foregroundStyle(G.inkSoft)
-                    Button {
-                        player.play(songs: sortedSongs, startAt: 0); showPlayer = true
-                    } label: {
-                        HStack(spacing: 5) {
-                            PlayPauseIcon(isPlaying: false, size: 16)
-                            Text("播放全部")
+                // 歌单内照艺人页：封面铺满宽、贴到屏顶，
+                // 下半段渐变化进底色，歌单名/首数/播放全部
+                // 压在头图下半段，不再小封面摆在下面留白
+                StretchyHero(width: geo.size.width,
+                             height: heroH) { h in
+                    ZStack(alignment: .bottomLeading) {
+                        LinearGradient(
+                            colors: [G.cardSoft, G.bg],
+                            startPoint: .top,
+                            endPoint: .bottom)
+                            .frame(width: geo.size.width,
+                                   height: h)
+                        Group {
+                            if let localCoverId {
+                                LocalCoverImage(
+                                    playlistId: localCoverId,
+                                    fallbackURL: cover,
+                                    size: geo.size.width,
+                                    cornerRadius: 0)
+                            } else if (cover.isEmpty
+                                || AppleDirect
+                                    .isLibraryCover(cover)),
+                                let first = songs.first {
+                                // 头图记号抽不到真图就用
+                                // 第一首补封面，不摆灰头图
+                                SongCoverImage(
+                                    song: first,
+                                    size: geo.size.width,
+                                    cornerRadius: 0,
+                                    onDark: true)
+                            } else {
+                                CoverImage(
+                                    url: cover,
+                                    size: geo.size.width,
+                                    cornerRadius: 0,
+                                    onDark: true)
+                            }
                         }
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(G.bg)
-                            .padding(.horizontal, 18)
+                        .frame(width: geo.size.width,
+                               height: heroH)
+                        .clipped()
+                        .scaleEffect(h / heroH, anchor: .top)
+                        .frame(width: geo.size.width,
+                               height: h, alignment: .top)
+                        .clipped()
+                        HeroFade()
+                            .frame(width: geo.size.width,
+                                   height: h)
+                        VStack(alignment: .leading,
+                               spacing: 8) {
+                            Text(title)
+                                .font(.system(size: 30,
+                                              weight: .heavy))
+                                .foregroundStyle(.white)
+                                .shadow(color: .black
+                                    .opacity(0.45),
+                                        radius: 6, y: 2)
+                                .lineLimit(2)
+                                .multilineTextAlignment(
+                                    .leading)
+                            Text("\(songs.count) 首")
+                                .font(.system(size: 14))
+                                .foregroundStyle(
+                                    .white.opacity(0.85))
+                                .shadow(color: .black
+                                    .opacity(0.4),
+                                        radius: 4, y: 1)
+                            Button {
+                                player.play(
+                                    songs: sortedSongs,
+                                    startAt: 0)
+                                showPlayer = true
+                            } label: {
+                                HStack(spacing: 5) {
+                                    PlayPauseIcon(
+                                        isPlaying: false,
+                                        size: 16)
+                                    Text("播放全部")
+                                }
+                                .font(.system(
+                                    size: 14,
+                                    weight: .semibold))
+                                .foregroundStyle(G.bg)
+                                .padding(.horizontal, 18)
+                            }
+                            .tint(G.ink)
+                            .systemGlassButton(
+                                prominent: true)
+                            .disabled(songs.isEmpty)
+                            .padding(.top, 4)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 18)
                     }
-                    .tint(G.ink)
-                    .systemGlassButton(prominent: true).disabled(songs.isEmpty)
+                    .frame(width: geo.size.width, height: h)
+                    .clipped()
                 }
-                .frame(maxWidth: .infinity,
-                       alignment: headerLeading ? .leading : .center)
-                .padding(.top, 14).padding(.bottom, 6)
+                VStack(alignment: .leading, spacing: 0)
                 if !songs.isEmpty {
                     SystemSearchBar(text: $query,
                                     placeholder: "搜索歌单内歌曲",
@@ -3583,9 +3651,12 @@ struct SongListView: View {
                         .padding(.top, 24)
                 }
                 Color.clear.frame(height: 56)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
             }
-            .padding(.horizontal, 16)
         }
+        .ignoresSafeArea(edges: .top)
         .overlay(alignment: .bottomTrailing) {
             if let key = player.current?.key,
                playlistFiltered(sortedSongs, query: query)
@@ -3607,6 +3678,7 @@ struct SongListView: View {
         // 定位钮不被输入法顶起：键盘弹起这页不跟着抬，
         // 定位钮停在原地（搜索框在页头，不靠键盘顶）
         .ignoresSafeArea(.keyboard, edges: .bottom)
+        }
         }
         .background(G.bg)
         .iosGlassBack {
