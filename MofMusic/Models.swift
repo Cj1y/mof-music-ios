@@ -1504,7 +1504,11 @@ return ""
     /// 同步后按喜欢的风格推荐：我喜欢里常听的歌手，每天换一批，
     /// 找这些歌手的歌，排除已喜欢的。只用用户风格的歌，
     /// 拿不够也不拿默认推荐补，免得两种推荐混在一起。
-    static func styleRecommend(liked: [Song]) async -> [Song] {
+    /// excluding：无限推荐下一批不重复已经摆着的；
+    /// limit：这一批拿几首（首页下拉一次 30）。
+    static func styleRecommend(liked: [Song],
+                               excluding: Set<String> = [],
+                               limit: Int = 30) async -> [Song] {
         var freq: [String: Int] = [:]
         for s in liked {
             for part in s.artist.split(separator: "/") {
@@ -1526,13 +1530,13 @@ return ""
                     var seen = Set<String>()
                     for source in enabledSources {
                         let hits = await search(artist, source: source).filter {
-                            $0.artist.lowercased().contains(artist.lowercased()) && !likedKeys.contains($0.key)
+                            $0.artist.lowercased().contains(artist.lowercased()) && !likedKeys.contains($0.key) && !excluding.contains($0.key)
                         }
                         for hit in hits where seen.insert(hit.key).inserted {
                             merged.append(hit)
                         }
                     }
-                    return (i, Array(merged.prefix(15)))
+                    return (i, Array(merged.prefix(30)))
                 }
             }
             var slots = Array(repeating: [Song](), count: rotated.count)
@@ -1542,12 +1546,12 @@ return ""
         var out: [Song] = []
         var seen = Set<String>()
         var round = 0
-        while out.count < 30 {
+        while out.count < limit {
             var added = false
             for bucket in buckets where round < bucket.count {
                 let s = bucket[round]
                 if seen.insert(s.key).inserted { out.append(s); added = true }
-                if out.count >= 30 { break }
+                if out.count >= limit { break }
             }
             if !added { break }
             round += 1
@@ -10038,6 +10042,7 @@ final class AppState: ObservableObject {
     @Published var favTarget: String = "mof" { didSet { rebuildFavoriteKeys() } }
     @Published var homeMode: String = "推荐"     // 主页模式默认推荐
     @Published var homeStyle: String = "默认"    // 主页样式默认「默认」
+    @Published var homeRecommendMode: String = "每日推荐"  // 首页歌曲推荐：每日推荐/无限
     @Published var playerStyle: String = "经典"  // 播放器样式默认经典
     @Published var landStyle: String = "跟随"    // 横屏播放样式默认跟随
     @Published var forceFullscreen: Bool = false  // 强制全屏隐藏状态栏，默认关
@@ -10472,6 +10477,7 @@ final class AppState: ObservableObject {
         let coverCacheCustom = coverCacheCustom
         let songCoverOn = songCoverOn, favTarget = favTarget
         let homeMode = homeMode, homeStyle = homeStyle
+        let homeRecommendMode = homeRecommendMode
         let playerStyle = playerStyle, landStyle = landStyle
         let forceFullscreen = forceFullscreen
         let lyricLeft = lyricLeft, autoDownload = autoDownload
@@ -10493,6 +10499,7 @@ final class AppState: ObservableObject {
             d.set(favTarget, forKey: "favTarget")
             d.set(homeMode, forKey: "homeMode")
             d.set(homeStyle, forKey: "homeStyle")
+            d.set(homeRecommendMode, forKey: "homeRecommendMode")
             d.set(playerStyle, forKey: "playerStyle")
             d.set(landStyle, forKey: "landStyle")
             d.set(forceFullscreen, forKey: "forceFullscreen")
@@ -10559,6 +10566,7 @@ final class AppState: ObservableObject {
         favTarget = d.string(forKey: "favTarget") ?? "mof"
         homeMode = d.string(forKey: "homeMode") ?? "推荐"
         homeStyle = d.string(forKey: "homeStyle") ?? "默认"
+        homeRecommendMode = d.string(forKey: "homeRecommendMode") ?? "每日推荐"
         playerStyle = d.string(forKey: "playerStyle") ?? "经典"
         landStyle = d.string(forKey: "landStyle") ?? "跟随"
         forceFullscreen = d.object(forKey: "forceFullscreen") as? Bool ?? false
@@ -10587,6 +10595,9 @@ final class AppState: ObservableObject {
             homeMode = "推荐"
         }
         if !["默认", "瀑布"].contains(homeStyle) { homeStyle = "默认" }
+        if !["每日推荐", "无限"].contains(homeRecommendMode) {
+            homeRecommendMode = "每日推荐"
+        }
         if !["经典", "极简"].contains(playerStyle) { playerStyle = "经典" }
         if !["跟随", "空间", "蒙太奇"].contains(landStyle) { landStyle = "跟随" }
         if !cacheGB.isFinite || cacheGB <= 0 || cacheGB > 20 { cacheGB = 2 }

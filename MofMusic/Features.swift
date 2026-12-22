@@ -2152,7 +2152,7 @@ struct MontagePlayerView: View {
         let m = measure(toks: toks, seq: seq, geo: geo)
         // 逐帧跟唱 + 镜头：句内进度推近、横移、轻转，
         // 幅度按剩余空隙收窄，整句不出安全边距（照网页 redCamTarget）
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { ctx in
+        TimelineView(.animation(minimumInterval: 1.0 / 120.0)) { ctx in
             let now = player.isPlaying
                 ? anchorTime + ctx.date.timeIntervalSince(anchorDate)
                 : clock.time

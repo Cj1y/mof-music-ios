@@ -938,7 +938,7 @@ private struct MiniMarqueeText: View {
 
     var body: some View {
         GeometryReader { geo in
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0,
+            TimelineView(.animation(minimumInterval: 1.0 / 120.0,
                                     paused: !playing || !needsScroll)) { ctx in
                 let cycle = textWidth + 28
                 let elapsed = max(0, ctx.date.timeIntervalSince(startedAt) - 1.2)
@@ -2028,6 +2028,9 @@ struct HomeView: View {
                     .onChange(of: state.uid) { _ in Task { await load() } }
 .onChange(of: state.activeAccountId) { _ in Task { await load() } }
                     .onChange(of: state.homeMode) { _ in Task { await load() } }
+                    .onChange(of: state.homeRecommendMode) { _ in
+                        Task { await load() }
+                    }
             } else {
             ScrollViewReader { proxy in
                 ScrollView {
@@ -2071,7 +2074,11 @@ struct HomeView: View {
                             }
                             .padding(.top, hasBigCards ? -12 : 0)
                             if !recommend.isEmpty {
-                                SongCardList(songs: recommend, showPlayer: $showPlayer)
+                                SongCardList(songs: recommend,
+                                             showPlayer: $showPlayer,
+                                             onLastAppear: {
+                                    Task { await loadRecommendMore() }
+                                })
                             } else if loading {
                                 // 还没拿到先摆骨架行，主页不空着、不消失
                                 VStack(spacing: 0) {
@@ -2150,10 +2157,10 @@ struct HomeView: View {
                 .toolbar(.hidden, for: .navigationBar)
                 .task { await load() }
                 .refreshable {
-                    // Apple 首页下拉刷新：再来 30 首，
-                    // 一直刷一直有；其他模式照旧整页刷新
-                    if appleActive {
-                        await loadAppleRecommendMore()
+                    // 无限：下拉一次再来 30 首接着往后摆；
+                    // 每日推荐：下拉只重拿每日那份，不往后加
+                    if state.homeRecommendMode == "无限" {
+                        await loadRecommendMore()
                     } else {
                         await load()
                     }
@@ -2161,6 +2168,9 @@ struct HomeView: View {
                 .onChange(of: state.uid) { _ in Task { await load() } }
                 .onChange(of: state.activeAccountId) { _ in Task { await load() } }
                 .onChange(of: state.homeMode) { _ in Task { await load() } }
+                .onChange(of: state.homeRecommendMode) { _ in
+                    Task { await load() }
+                }
             }
             }
         }
@@ -2404,10 +2414,12 @@ struct HomeView: View {
                         }
                         .buttonStyle(.plain)
                         .onAppear {
-                            // 无限推荐：滑到快没了再拿 30 首
-                            if i >= recommend.count - 6 {
+                            // 无限才滑到快没了再拿 30 首；
+                            // 每日推荐就每日那份，不往后加
+                            if state.homeRecommendMode == "无限",
+                               i >= recommend.count - 6 {
                                 Task {
-                                    await loadAppleRecommendMore()
+                                    await loadRecommendMore()
                                 }
                             }
                         }
@@ -2418,16 +2430,36 @@ struct HomeView: View {
             .padding(.horizontal, -16)
         }
     }
-    /// 首页推荐下一批 30 首：不重复已经摆着的，
-    /// 下拉刷新和滑到底都走这里。
-    private func loadAppleRecommendMore() async {
-        guard appleActive, !appleRecommendMoreBusy else { return }
+    /// 无限推荐下一批 30 首：不重复已经摆着的，
+    /// 首页下拉和滑到底都走这里，一直刷一直有。
+    /// Apple 按资料库常听风格，其余按我喜欢的风格。
+    private func loadRecommendMore() async {
+        guard state.homeRecommendMode == "无限",
+              state.homeMode == "推荐",
+              !appleRecommendMoreBusy else { return }
         appleRecommendMoreBusy = true
         defer { appleRecommendMoreBusy = false }
-        let more = await AppleDirect.homeRecommend(
-            excluding: Set(recommend.map(\.key)), limit: 30)
-        guard appleActive, !more.isEmpty else { return }
-        var seen = Set(recommend.map(\.key))
+        let excluding = Set(recommend.map(\.key))
+        let more: [Song]
+        if appleActive {
+            more = await AppleDirect.homeRecommend(
+                excluding: excluding, limit: 30)
+        } else {
+            let basis = !accountLikedSongs.isEmpty
+                ? accountLikedSongs
+                : (!likedSongs.isEmpty ? likedSongs
+                   : state.favorites + state.recent)
+            if !basis.isEmpty {
+                more = await API.styleRecommend(
+                    liked: basis, excluding: excluding, limit: 30)
+            } else {
+                more = await API.recommendSongs()
+                    .filter { !excluding.contains($0.key) }
+            }
+        }
+        guard state.homeRecommendMode == "无限",
+              !more.isEmpty else { return }
+        var seen = excluding
         recommend += more.filter { seen.insert($0.key).inserted }
     }
     private func appleSectionHead(title: String,
@@ -2855,7 +2887,8 @@ struct HomeView: View {
         similarSeedId = seed
         // 每日推荐拿到了，今日推荐列表也用真日推，
         // 不再用按歌手拼的那份
-        if !d.isEmpty {
+        // 无限模式不拿每日那份盖掉已经往后刷的列表
+        if !d.isEmpty, state.homeRecommendMode == "每日推荐" {
             recommend = d
             HomeCache.saveRecommend(d, uid: state.uid)
         }
@@ -4487,6 +4520,16 @@ struct SettingsView: View {
                     choiceRow("主页样式", value: state.homeStyle,
                               options: [("默认", "默认"), ("瀑布", "瀑布")],
                               selected: state.homeStyle) { state.homeStyle = $0; state.persist() }
+                    rowDivider
+                    // 首页歌曲推荐：每日推荐接每日推荐歌单那份；
+                    // 无限按风格一直推，首页下拉一次再来 30 首
+                    choiceRow("首页歌曲推荐",
+                              value: state.homeRecommendMode,
+                              options: [("每日推荐", "每日推荐"),
+                                        ("无限", "无限")],
+                              selected: state.homeRecommendMode) {
+                        state.homeRecommendMode = $0; state.persist()
+                    }
                 }
 
                 settingsGroup("播放音源") {
@@ -9779,7 +9822,7 @@ private struct LogoEyesView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+        TimelineView(.animation(minimumInterval: 1.0 / 120.0)) { ctx in
             let t = ctx.date.timeIntervalSinceReferenceDate
             let phase = voice.cancelArmed ? "cancel" : voice.phase
             let level = voice.levels.last ?? 0.08
