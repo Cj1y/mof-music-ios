@@ -9031,7 +9031,10 @@ final class VoiceInput: ObservableObject {
             || heard.contains("换一首") {
             return "下一首"
         }
-        if heard.contains("上一") { return "上一首" }
+        if heard.contains("上一") || heard.contains("前一首")
+            || heard.contains("前一曲") {
+            return "上一首"
+        }
         for (alias, name) in [("网易云", "网易云"), ("QQ音乐", "QQ音乐"),
                               ("酷狗", "酷狗"), ("汽水", "汽水"),
                               ("波点", "波点"), ("酷我", "酷我")]
@@ -9120,7 +9123,8 @@ enum VoiceCommand {
     /// 给识别器的词表：系统上限 100 个。先固定指令和点名的
     /// 三个歌手，再按出现次数排歌单歌手，最后按最近顺序补歌名。
     nonisolated static func hints(songs: [Song]) -> [String] {
-        var hints = ["播放", "播放我喜欢的音乐", "下一首", "上一首", "暂停",
+        var hints = ["播放", "播放我喜欢的音乐", "下一首", "上一首",
+                     "下一曲", "上一曲", "前一首", "暂停",
                      "随机播放", "单曲循环", "顺序播放"]
         var seen = Set(hints.map { API.normalizeName($0) })
         func add(_ word: String) {
@@ -9141,9 +9145,30 @@ enum VoiceCommand {
 
     nonisolated static func corrected(_ text: String,
                                       songs: [Song] = []) -> String {
-        // 指令词原样过，不拿歌单词表纠正，下一曲切歌不搜歌
+        // 切歌指令最优先：先认指令，再纠错、再搜歌。
+        // 「播放上一首」「上一首歌」「前一首」和同音听错的
+        // 「上一手/上一搜」都直接切上一首，绝不当歌名搜，
+        // 也不许歌单词表把它们改成某个相近歌名。
         let plain = text.trimmingCharacters(in: .whitespaces)
-        if ["下一首", "下一曲", "切歌", "换一首", "上一首", "上一曲",
+        var compact = plain
+        for mark in [" ", "　", "。", "，", ",", ".", "！", "!",
+                     "？", "?", "、", "吧", "啊", "呀"] {
+            compact = compact.replacingOccurrences(of: mark, with: "")
+        }
+        let previousCommands = [
+            "上一首", "上一曲", "上一首歌", "上一曲歌", "前一首",
+            "前一曲", "上首", "上一手", "上一搜", "上一守",
+            "切上一首", "切回上一首", "回上一首", "回到上一首",
+            "播放上一首", "放上一首", "听上一首", "播放前一首",
+            "放前一首", "切到上一首", "换上一首", "换回上一首"]
+        if previousCommands.contains(compact) { return "上一首" }
+        let nextCommands = [
+            "下一首", "下一曲", "下一首歌", "下一曲歌", "切下一首",
+            "播放下一首", "放下一首", "听下一首", "下一手",
+            "下一搜", "下首"]
+        if nextCommands.contains(compact) { return "下一首" }
+        // 其他指令词原样过，不拿歌单词表纠正
+        if ["切歌", "换一首",
             "暂停", "继续播放", "随机播放", "单曲循环", "顺序播放",
             "打开搜索", "打开主页", "打开歌单", "打开我的"].contains(plain) {
             return plain
