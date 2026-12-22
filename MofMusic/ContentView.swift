@@ -9178,11 +9178,14 @@ final class VoiceInput: ObservableObject {
         feedback = Self.feedbackText(heard)
         // 要等歌加载的，先回「OK」在岛里等，
         // 不再做思考三点和点头；真出声了再换「开始播放」
-        let waitsForSound = feedback == "开始播放"
-            || feedback == "下一首" || feedback == "上一首"
+        let waitsForSound = feedback.hasPrefix("好的")
+            || feedback.hasPrefix("好，")
+            || feedback.hasPrefix("来点")
+            || feedback.hasPrefix("给你放")
             || feedback.hasSuffix("播放")
         phase = waitsForSound ? "waitingOK" : "thinking"
-        text = waitsForSound ? "OK" : feedback
+        // 回话自然一点，不只回 OK：岛上直接说在放什么
+        text = feedback
         levels = Array(repeating: 0.08, count: 28)
         active = false
         VoiceCommand.run(heard, wasPlaying: wasPlaying)
@@ -9283,11 +9286,11 @@ final class VoiceInput: ObservableObject {
         }
         if heard.contains("下一") || heard.contains("切歌")
             || heard.contains("换一首") {
-            return "下一首"
+            return "好，下一首"
         }
         if heard.contains("上一") || heard.contains("前一首")
             || heard.contains("前一曲") {
-            return "上一首"
+            return "好，上一首"
         }
         for (alias, name) in [("网易云", "网易云"), ("QQ音乐", "QQ音乐"),
                               ("酷狗", "酷狗"), ("汽水", "汽水"),
@@ -9303,11 +9306,32 @@ final class VoiceInput: ObservableObject {
                 return q.isEmpty ? "打开搜索" : "搜索" + q
             }
         }
+        if heard.contains("上一") || heard.contains("前一") {
+            return "好，上一首"
+        }
+        if heard.contains("下一") || heard.contains("换一首") {
+            return "好，下一首"
+        }
+        let lower = heard.lowercased()
+        if lower.contains("emo") || heard.contains("说唱") {
+            return "来点说唱"
+        }
+        if heard.contains("惬意") || heard.contains("随便") {
+            return "给你放点惬意的"
+        }
         if VoiceCommand.isAppCommandText(heard) {
             return heard.trimmingCharacters(in: .whitespaces)
         }
         if VoiceCommand.needsSmart(heard) { return "想一想" }
-        return "开始播放"
+        var q = heard.trimmingCharacters(in: .whitespaces)
+        for prefix in ["请播放一下", "播放一下", "请播放",
+                       "我想听", "播放", "放", "听"]
+        where q.hasPrefix(prefix) {
+            q = String(q.dropFirst(prefix.count))
+                .trimmingCharacters(in: .whitespaces)
+            break
+        }
+        return q.isEmpty ? "好的" : "好的，放" + q
     }
 
     private func teardown(keepSession: Bool = false) {
