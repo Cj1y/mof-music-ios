@@ -2000,6 +2000,8 @@ struct HomeView: View {
     // 打开先摆上次缓存的那版，后台刷新好了再换，不先空着。
     // 同步了只摆这个用户自己的缓存，没同步才摆默认的，两份不混。
     @State private var recommend: [Song] = HomeCache.initialRecommend()
+    // Apple 真卡：电台/艺人/精选集/专辑/官方歌单
+    @State private var appleCards: [AppleDirect.HomeCard] = []
     @State private var recommendUID: String = HomeCache.storedUID
     @State private var playlists: [PlaylistInfo] = HomeCache.playlists
     @State private var likedSongs: [Song] = []
@@ -2214,6 +2216,18 @@ struct HomeView: View {
         appleSectionHead(title: "专属精选推荐")
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(alignment: .top, spacing: 14) {
+                // 真卡在前：电台/专辑/艺人/精选集/官方歌单，
+                // 点哪张进哪张的真曲目
+                ForEach(appleCards) { card in
+                    NavigationLink {
+                        AppleCardDetailView(card: card,
+                                            showPlayer: $showPlayer)
+                    } label: {
+                        appleRealCard(card)
+                    }
+                    .buttonStyle(.plain)
+                }
+                if appleCards.isEmpty {
                 ForEach(appleArtistMixes, id: \.artist) { mix in
                     NavigationLink {
                         SongListView(
@@ -2231,6 +2245,7 @@ struct HomeView: View {
                             song: mix.songs.first)
                     }
                     .buttonStyle(.plain)
+                }
                 }
                 if showLikedCard {
                     NavigationLink {
@@ -2274,7 +2289,7 @@ struct HomeView: View {
                 }
                 // 热门大卡也别一首凑：够 8 首才摆大卡，
                 // 不够只在下面为你推荐里摆歌曲卡
-                if recommend.count >= 8 {
+                if appleCards.isEmpty, recommend.count >= 8 {
                     NavigationLink {
                         SongListView(
                             title: "热门歌曲",
@@ -2494,6 +2509,141 @@ struct HomeView: View {
         }
         .frame(width: 150, alignment: .leading)
     }
+    /// 照视频的真卡：电台红橙箭头、精选集紫卡、
+    /// 艺人大圆+小圆、专辑/歌单封面满卡。
+    private func appleRealCard(
+        _ card: AppleDirect.HomeCard) -> some View {
+        ZStack(alignment: .bottomLeading) {
+            switch card.kind {
+            case "station":
+                LinearGradient(
+                    colors: [Color(red: 0.98, green: 0.36,
+                                   blue: 0.05),
+                             Color(red: 0.92, green: 0.05,
+                                   blue: 0.28)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing)
+                // 电台箭头：一层层往右的尖角
+                ForEach(0..<3, id: \.self) { i in
+                    Path { path in
+                        let x = CGFloat(i) * 52
+                        path.move(to: CGPoint(x: x, y: 40))
+                        path.addLine(to: CGPoint(x: x + 150,
+                                                 y: 193))
+                        path.addLine(to: CGPoint(x: x, y: 346))
+                        path.addLine(to: CGPoint(x: x + 62,
+                                                 y: 193))
+                        path.closeSubpath()
+                    }
+                    .fill(Color.orange.opacity(
+                        0.55 - Double(i) * 0.16))
+                }
+            case "favorites":
+                LinearGradient(
+                    colors: [Color(red: 0.16, green: 0.10,
+                                   blue: 0.75),
+                             Color(red: 0.55, green: 0.12,
+                                   blue: 0.85),
+                             Color(red: 0.95, green: 0.30,
+                                   blue: 0.55)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing)
+                Circle()
+                    .fill(Color.pink.opacity(0.55))
+                    .frame(width: 190, height: 190)
+                    .blur(radius: 36)
+                    .offset(x: 90, y: -120)
+                VStack {
+                    Spacer()
+                    Text("你的\n精选集")
+                        .font(.system(size: 34, weight: .bold))
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                    Spacer()
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity)
+            case "artist":
+                Color(hex: card.bgHex)
+                VStack(spacing: 0) {
+                    CoverImage(url: card.mainArt, size: 158,
+                               cornerRadius: 79)
+                        .clipShape(Circle())
+                        .padding(.top, 34)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity)
+                HStack {
+                    Spacer()
+                    ZStack {
+                        ForEach(Array(card.smallArts.enumerated()),
+                                id: \.offset) { i, art in
+                            CoverImage(url: art, size: 62,
+                                       cornerRadius: 31)
+                                .clipShape(Circle())
+                                .offset(x: CGFloat(i) * -46,
+                                        y: CGFloat(i) * 26)
+                        }
+                    }
+                    .padding(.trailing, 18)
+                    .padding(.bottom, 118)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity,
+                       alignment: .bottomTrailing)
+            default:
+                CoverImage(url: card.cover, size: 386,
+                           cornerRadius: 18)
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0.42),
+                        .init(color: .black.opacity(0.62),
+                              location: 1),
+                    ],
+                    startPoint: .top, endPoint: .bottom)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(card.eyebrow)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .lineLimit(1)
+                if card.kind != "favorites" {
+                    Text(card.title)
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
+                if !card.subtitle.isEmpty {
+                    Text(card.subtitle)
+                        .font(.system(size: card.kind == "favorites"
+                                      ? 12 : 14))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
+            }
+            .padding(16)
+            VStack {
+                HStack {
+                    Spacer()
+                    HStack(spacing: 2) {
+                        Image(systemName: "apple.logo")
+                        Text("music")
+                    }
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.35),
+                            radius: 4, y: 1)
+                }
+                Spacer()
+            }
+            .padding(14)
+        }
+        .frame(width: 254, height: 386, alignment: .bottomLeading)
+        .clipShape(RoundedRectangle(cornerRadius: 18,
+                                    style: .continuous))
+        .shadow(color: .black.opacity(0.10), radius: 12, y: 6)
+    }
     private var bigCardsRow: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(alignment: .top, spacing: 16) {
@@ -2708,6 +2858,13 @@ struct HomeView: View {
             recommend = fresh
             HomeCache.saveAppleRecommend(fresh)
         }
+        // 真卡走 Apple 目录真数据 + 她资料库常听，
+        // 拿到就换上，不拿拼的卡冒充
+        let cards = await AppleDirect.homeCards(
+            liked: state.accountLikedSongs,
+            recommend: recommend)
+        guard appleActive else { return }
+        if !cards.isEmpty { appleCards = cards }
     }
     private var waterfallSongs: [Song] {
         let base: [Song]
@@ -10582,5 +10739,157 @@ struct WebLoginView: UIViewRepresentable {
     }
     func updateUIView(_ uiView: WKWebView, context: Context) {
         context.coordinator.parent = self
+    }
+}
+
+/// Apple 真卡详情：照视频点开的样子，头图/紫底/电台底，
+/// 随机、播放、加号，下面是这张卡的真曲目。
+struct AppleCardDetailView: View {
+    @EnvironmentObject var state: AppState
+    @EnvironmentObject var player: Player
+    let card: AppleDirect.HomeCard
+    @Binding var showPlayer: Bool
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                header
+                HStack(spacing: 14) {
+                    Button {
+                        player.setMode(.shuffle)
+                        player.play(songs: card.songs, startAt: 0)
+                        showPlayer = true
+                    } label: {
+                        Image(systemName: "shuffle")
+                            .font(.system(size: 17, weight: .semibold))
+                            .frame(width: 46, height: 46)
+                    }
+                    .systemGlassButton()
+                    Button {
+                        player.play(songs: card.songs, startAt: 0)
+                        showPlayer = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "play.fill")
+                            Text("播放")
+                                .font(.system(size: 16,
+                                              weight: .semibold))
+                        }
+                        .frame(width: 150, height: 46)
+                    }
+                    .systemGlassButton(prominent: true)
+                    Button {
+                        if let target = state.localPlaylists.first {
+                            for song in card.songs {
+                                state.addToLocalPlaylist(
+                                    target.id, song: song)
+                            }
+                            state.showToast("已添加到歌单")
+                        }
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 17, weight: .semibold))
+                            .frame(width: 46, height: 46)
+                    }
+                    .systemGlassButton()
+                }
+                .padding(.vertical, 16)
+                if !card.detail.isEmpty {
+                    Text(card.detail)
+                        .font(.system(size: 13))
+                        .foregroundStyle(G.inkSoft)
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 10)
+                }
+                SongCardList(songs: card.songs,
+                             numbered: card.numbered,
+                             showPlayer: $showPlayer)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 120)
+            }
+        }
+        .background(G.bg)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+    @ViewBuilder
+    private var header: some View {
+        switch card.kind {
+        case "favorites", "station":
+            ZStack {
+                LinearGradient(
+                    colors: card.kind == "favorites"
+                        ? [Color(red: 0.16, green: 0.10, blue: 0.75),
+                           Color(red: 0.55, green: 0.12, blue: 0.85),
+                           Color(red: 0.95, green: 0.30, blue: 0.55)]
+                        : [Color(red: 0.98, green: 0.36, blue: 0.05),
+                           Color(red: 0.92, green: 0.05, blue: 0.28)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing)
+                VStack(spacing: 6) {
+                    Text(card.title)
+                        .font(.system(size: 30, weight: .bold))
+                        .foregroundStyle(.white)
+                    Text("Apple Music")
+                        .font(.system(size: 15))
+                        .foregroundStyle(.white.opacity(0.85))
+                }
+                .padding(.top, 40)
+            }
+            .frame(height: 330)
+        case "artist":
+            ZStack {
+                Color(hex: card.bgHex)
+                VStack(spacing: 12) {
+                    CoverImage(url: card.mainArt, size: 170,
+                               cornerRadius: 85)
+                        .clipShape(Circle())
+                        .padding(.top, 36)
+                    Text(card.title)
+                        .font(.system(size: 22, weight: .bold))
+                        .foregroundStyle(.white)
+                    Text(card.eyebrow)
+                        .font(.system(size: 14))
+                        .foregroundStyle(.white.opacity(0.85))
+                }
+            }
+            .frame(height: 360)
+        default:
+            VStack(spacing: 12) {
+                CoverImage(url: card.cover, size: 240,
+                           cornerRadius: 12)
+                    .shadow(color: .black.opacity(0.18),
+                            radius: 16, y: 8)
+                    .padding(.top, 24)
+                Text(card.title)
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(G.ink)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+                Text(card.eyebrow)
+                    .font(.system(size: 16))
+                    .foregroundStyle(Color.red)
+                if !card.subtitle.isEmpty {
+                    Text(card.subtitle)
+                        .font(.system(size: 13))
+                        .foregroundStyle(G.inkSoft)
+                }
+            }
+        }
+    }
+}
+
+extension Color {
+    init(hex: String) {
+        let clean = hex.trimmingCharacters(
+            in: CharacterSet.alphanumerics.inverted)
+        var value: UInt64 = 0
+        Scanner(string: clean).scanHexInt64(&value)
+        let r = Double((value >> 16) & 0xff) / 255
+        let g = Double((value >> 8) & 0xff) / 255
+        let b = Double(value & 0xff) / 255
+        self.init(red: clean.count == 6 ? r : 0.11,
+                  green: clean.count == 6 ? g : 0.16,
+                  blue: clean.count == 6 ? b : 0.42)
     }
 }

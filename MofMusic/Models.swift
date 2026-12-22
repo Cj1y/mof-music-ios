@@ -1032,7 +1032,7 @@ return ""
 
 // MARK: Apple Music 动态封面（专辑级）
 
-private static func appleWebToken() async -> String? {
+static func appleWebToken() async -> String? {
 dynLock.lock()
 if let t = appleToken, t.exp > Date().addingTimeInterval(120) {
 dynLock.unlock()
@@ -1083,7 +1083,7 @@ else { return nil}
 return String(s[r])
 }
 
-private static func appleGet(_ s: String, token: String) async
+static func appleGet(_ s: String, token: String) async
 -> [String: Any]? {
 guard let u = URL(string: s) else { return nil}
 var req = URLRequest(url: u)
@@ -6492,6 +6492,290 @@ enum AppleDirect {
             if out.count >= 30 { break }
         }
         return out
+    }
+
+    // MARK: Apple 真卡（照她视频：电台/艺人/精选集/专辑/官方歌单）
+    //
+    // 内容全是真数据：艺人图、艺人热门歌、专辑曲目、
+    // 官方歌单曲目走 Apple 目录（amp-api，账号地区）；
+    // 你的精选集/你的电台走她资料库常听+我喜欢。
+    // 官方个性化卡（她账号那张精选集/电台本体）要
+    // MusicKit 付费权限+用户令牌，免费自签拿不到，
+    // 这里用她真资料库按同样子做，不冒充官方那张。
+
+    struct HomeCard: Identifiable {
+        var id: String
+        var kind: String  // station/artist/favorites/album/playlist
+        var eyebrow: String
+        var title: String
+        var subtitle: String
+        var cover: String
+        var mainArt: String
+        var smallArts: [String]
+        var bgHex: String
+        var detail: String
+        var songs: [Song]
+        var numbered: Bool
+    }
+
+    private static func artworkURL(_ attrs: [String: Any],
+                                   size: Int = 600) -> String {
+        let art = attrs["artwork"] as? [String: Any] ?? [:]
+        let url = art["url"] as? String ?? ""
+        return url.replacingOccurrences(of: "{w}", with: "\(size)")
+            .replacingOccurrences(of: "{h}", with: "\(size)")
+    }
+
+    private static func catalogSong(_ item: [String: Any]) -> Song? {
+        let attrs = item["attributes"] as? [String: Any] ?? [:]
+        guard let id = item["id"] as? String, !id.isEmpty,
+              let title = attrs["name"] as? String, !title.isEmpty
+        else { return nil }
+        return Song(key: "apple:\(id)", title: title,
+                    artist: attrs["artistName"] as? String ?? "",
+                    durationMs: (attrs["durationInMillis"]
+                        as? NSNumber)?.intValue ?? 0,
+                    cover: artworkURL(attrs), source: "apple",
+                    remoteId: id)
+    }
+
+    private static func catalogRegion() async -> String {
+        let code = (await storefront() ?? "cn").lowercased()
+        return code.isEmpty ? "cn" : code
+    }
+
+    private static func catalogGet(_ path: String) async
+        -> [String: Any]? {
+        guard let token = await API.appleWebToken() else {
+            return nil
+        }
+        return await API.appleGet(
+            "https://amp-api.music.apple.com" + path, token: token)
+    }
+
+    private static func encTerm(_ s: String) -> String {
+        s.addingPercentEncoding(
+            withAllowedCharacters: .urlQueryAllowed) ?? s
+    }
+
+    /// 常听歌手：资料库播放次数/评分 + 我喜欢/推荐出现次数
+    private static func topArtists(liked: [Song],
+                                   recommend: [Song]) -> [String] {
+        var score: [String: Int] = [:]
+        if authorizationStatus() == .authorized {
+            for item in MPMediaQuery.songs().items ?? [] {
+                let artist = hans(item.artist ?? "")
+                    .components(separatedBy: "/").first?
+                    .trimmingCharacters(in: .whitespaces) ?? ""
+                guard !artist.isEmpty else { continue }
+                score[artist, default: 0]
+                    += item.playCount + item.rating * 3 + 1
+            }
+        }
+        for song in liked + recommend {
+            let artist = hans(song.artist)
+                .components(separatedBy: "/").first?
+                .trimmingCharacters(in: .whitespaces) ?? ""
+            guard !artist.isEmpty else { continue }
+            score[artist, default: 0] += 2
+        }
+        return score.sorted {
+            $0.value != $1.value ? $0.value > $1.value
+                : $0.key < $1.key
+        }.map(\.key)
+    }
+
+    static func homeCards(liked: [Song],
+                          recommend: [Song]) async -> [HomeCard] {
+        let region = await catalogRegion()
+        let artists = topArtists(liked: liked, recommend: recommend)
+        // 自己的歌池：我喜欢 + 推荐里的 Apple 歌，去重
+        var seenPool = Set<String>()
+        let pool = (liked + recommend).filter {
+            $0.source == "apple" && seenPool.insert($0.key).inserted
+        }
+        var cards: [HomeCard] = []
+
+        // 你的电台：红橙箭头卡，播常听池打乱
+        if pool.count >= 8 {
+            cards.append(HomeCard(
+                id: "station", kind: "station",
+                eyebrow: "专属电台", title: "你的电台",
+                subtitle: artists.prefix(3).joined(separator: "、"),
+                cover: "", mainArt: "", smallArts: [],
+                bgHex: "e8253c",
+                detail: "根据你常听的艺人和歌曲为你播放。",
+                songs: Array(pool.shuffled().prefix(50)),
+                numbered: false))
+        }
+
+        // 艺人卡：大圆艺人图 + 两个小圆，热门歌真曲目
+        var artistArts: [String] = []
+        var albumCard: HomeCard? = nil
+        for artist in artists.prefix(3) {
+            guard cards.filter({ $0.kind == "artist" }).count < 2
+            else { break }
+            let search = await catalogGet(
+                "/v1/catalog/\(region)/search?term="
+                + encTerm(artist)
+                + "&types=artists,songs&limit=25&platform=web")
+            let results = search?["results"] as? [String: Any] ?? [:]
+            let artistItems = (results["artists"]
+                as? [String: Any])?["data"] as? [[String: Any]] ?? []
+            guard let artistItem = artistItems.first(where: {
+                let name = ($0["attributes"] as? [String: Any])?["name"]
+                    as? String ?? ""
+                return hans(name).lowercased()
+                    == hans(artist).lowercased()
+            }) ?? artistItems.first,
+                  let artistId = artistItem["id"] as? String
+            else { continue }
+            let aAttrs = artistItem["attributes"]
+                as? [String: Any] ?? [:]
+            let mainArt = artworkURL(aAttrs)
+            if !mainArt.isEmpty { artistArts.append(mainArt) }
+            // 热门歌：艺人页 top-songs 在前，搜索结果补满
+            var songs: [Song] = []
+            var seen = Set<String>()
+            let view = await catalogGet(
+                "/v1/catalog/\(region)/artists/\(artistId)"
+                + "?views=top-songs,latest-release,featured-albums"
+                + "&platform=web")
+            let views = ((view?["data"] as? [[String: Any]])?.first?["views"]
+                as? [String: Any]) ?? [:]
+            let topItems = (views["top-songs"] as? [String: Any])?["data"]
+                as? [[String: Any]] ?? []
+            for item in topItems {
+                if let song = catalogSong(item),
+                   seen.insert(song.key).inserted {
+                    songs.append(song)
+                }
+            }
+            let songItems = (results["songs"] as? [String: Any])?["data"]
+                as? [[String: Any]] ?? []
+            for item in songItems {
+                guard let song = catalogSong(item),
+                      hans(song.artist).lowercased()
+                        .contains(hans(artist).lowercased()),
+                      seen.insert(song.key).inserted else { continue }
+                songs.append(song)
+                if songs.count >= 25 { break }
+            }
+            // 别一首凑：热门歌够 8 首才摆艺人卡
+            if songs.count >= 8, !mainArt.isEmpty {
+                let bg = (aAttrs["artwork"] as? [String: Any])?["bgColor"]
+                    as? String ?? "1c2a6b"
+                cards.append(HomeCard(
+                    id: "artist:\(artistId)", kind: "artist",
+                    eyebrow: "\(artist)参与的作品",
+                    title: "\(artist)与类似艺人",
+                    subtitle: songs.prefix(3).map(\.title)
+                        .joined(separator: "、"),
+                    cover: mainArt, mainArt: mainArt,
+                    smallArts: [], bgHex: bg,
+                    detail: "", songs: songs, numbered: false))
+            }
+            // 专辑卡：这位艺人最新发布/代表专辑，真曲目
+            if albumCard == nil {
+                let albumItems = (views["latest-release"]
+                    as? [String: Any])?["data"] as? [[String: Any]]
+                    ?? (views["featured-albums"] as? [String: Any])?["data"]
+                        as? [[String: Any]] ?? []
+                if let album = albumItems.first,
+                   let albumId = album["id"] as? String {
+                    let detail = await catalogGet(
+                        "/v1/catalog/\(region)/albums/\(albumId)"
+                        + "?include=tracks&platform=web")
+                    let data = (detail?["data"]
+                        as? [[String: Any]])?.first
+                    let attrs = data?["attributes"]
+                        as? [String: Any] ?? [:]
+                    let trackItems = (((data?["relationships"]
+                        as? [String: Any])?["tracks"]
+                        as? [String: Any])?["data"]
+                        as? [[String: Any]]) ?? []
+                    let tracks = trackItems.compactMap(catalogSong)
+                    // 单曲专辑一首不凑大卡
+                    if tracks.count >= 3 {
+                        let year = (attrs["releaseDate"] as? String ?? "")
+                            .prefix(4)
+                        let genre = (attrs["genreNames"] as? [String])?
+                            .first ?? ""
+                        albumCard = HomeCard(
+                            id: "album:\(albumId)", kind: "album",
+                            eyebrow: artist,
+                            title: attrs["name"] as? String ?? "",
+                            subtitle: [genre, String(year)]
+                                .filter { !$0.isEmpty }
+                                .joined(separator: " · "),
+                            cover: artworkURL(attrs),
+                            mainArt: artworkURL(attrs),
+                            smallArts: [], bgHex: "222222",
+                            detail: (attrs["editorialNotes"]
+                                as? [String: Any])?["short"]
+                                as? String ?? "",
+                            songs: tracks, numbered: true)
+                    }
+                }
+            }
+        }
+        // 艺人卡小圆：其他常听艺人的真图
+        for i in cards.indices where cards[i].kind == "artist" {
+            cards[i].smallArts = artistArts.filter {
+                $0 != cards[i].mainArt
+            }.prefix(2).map { $0 }
+        }
+        if let albumCard {
+            // 专辑卡摆电台后面，照视频顺序
+            cards.insert(albumCard, at: min(1, cards.count))
+        }
+
+        // 你的精选集：紫卡，底下常听艺人名单
+        if pool.count >= 8 {
+            cards.append(HomeCard(
+                id: "favorites", kind: "favorites",
+                eyebrow: "专属精选", title: "你的精选集",
+                subtitle: artists.prefix(6)
+                    .joined(separator: "、"),
+                cover: "", mainArt: "", smallArts: [],
+                bgHex: "5b2ee5",
+                detail: "为你量身打造的歌单，听得越多，"
+                    + "Apple Music 推荐的音乐就越符合你的口味。",
+                songs: Array(pool.prefix(50)), numbered: false))
+        }
+
+        // 官方歌单卡：Apple 目录热门歌单排行真歌单
+        let charts = await catalogGet(
+            "/v1/catalog/\(region)/charts?types=playlists"
+            + "&limit=5&platform=web")
+        let chartList = (charts?["results"] as? [String: Any])?["playlists"]
+            as? [[String: Any]] ?? []
+        let playlistItems = chartList.first?["data"]
+            as? [[String: Any]] ?? []
+        for item in playlistItems.prefix(2) {
+            guard let pid = item["id"] as? String else { continue }
+            let attrs = item["attributes"] as? [String: Any] ?? [:]
+            let tracksData = await catalogGet(
+                "/v1/catalog/\(region)/playlists/\(pid)/tracks"
+                + "?limit=50&platform=web")
+            let tracks = (tracksData?["data"] as? [[String: Any]] ?? [])
+                .compactMap(catalogSong)
+            guard tracks.count >= 8 else { continue }
+            cards.append(HomeCard(
+                id: "playlist:\(pid)", kind: "playlist",
+                eyebrow: "Apple Music",
+                title: attrs["name"] as? String ?? "",
+                subtitle: (attrs["curatorName"] as? String)
+                    ?? "Apple Music",
+                cover: artworkURL(attrs),
+                mainArt: artworkURL(attrs), smallArts: [],
+                bgHex: "1a7a3c",
+                detail: (attrs["description"] as? [String: Any])?["standard"]
+                    as? String ?? "",
+                songs: tracks, numbered: false))
+            break
+        }
+        return cards
     }
 
     // MARK: 歌单同步（读资料库歌单）
