@@ -1984,11 +1984,20 @@ struct HomeView: View {
                         PageTitleRow(title: "主页") {
                             withAnimation { proxy.scrollTo("top", anchor: .top) }
                         } menu: {
-                            EmptyView()
+                            if appleActive {
+                                CoverImage(
+                                    url: state.activeAccount?.avatar
+                                        ?? "",
+                                    size: 38)
+                                    .frame(width: 38, height: 38)
+                                    .clipShape(Circle())
+                            }
                         }
                         .id("top")
                         if state.homeMode == "推荐" {
-                            if hasBigCards {
+                            if appleActive {
+                                appleHomeSections
+                            } else if hasBigCards {
                                 SectionHead(title: "推荐歌单")
                                 bigCardsRow
                             }
@@ -2099,6 +2108,308 @@ struct HomeView: View {
             }
             }
         }
+    }
+    // MARK: Apple 主页（照她发的 Apple Music 主页视频）
+    //
+    // 切到 Apple 后主页换成 Apple 的样子：专属精选推荐
+    // 大竖卡横滑（下一张露边）、最近播放方形卡、
+    // 为你推荐方形卡，卡内小字+标题+副标题。
+    // 每张卡点进去就是它自己那份：艺人卡进艺人混单、
+    // 歌单卡进那个歌单、歌曲卡直接播那首，
+    // 不拿一张卡冒充另一张。
+    private var appleRecentSongs: [Song] {
+        let apple = state.recent.filter { $0.source == "apple" }
+        return apple.isEmpty ? state.recent : apple
+    }
+    /// 常听艺人混单：我喜欢+推荐里出现最多的歌手，
+    /// 照视频「周杰伦与类似艺人」那张卡的做法。
+    private var appleArtistMixes: [(artist: String, songs: [Song])] {
+        var counts: [String: Int] = [:]
+        var firstCover: [String: String] = [:]
+        for song in likedCardSongs + recommend {
+            let artist = song.artist
+                .components(separatedBy: "/").first?
+                .trimmingCharacters(in: .whitespaces) ?? ""
+            guard !artist.isEmpty else { continue }
+            counts[artist, default: 0] += 1
+            if firstCover[artist] == nil, !song.cover.isEmpty {
+                firstCover[artist] = song.cover
+            }
+        }
+        let ranked = counts.sorted {
+            $0.value != $1.value ? $0.value > $1.value
+                : $0.key < $1.key
+        }.prefix(3)
+        return ranked.compactMap { artist, _ in
+            var seen = Set<String>()
+            var songs: [Song] = []
+            for song in likedCardSongs + recommend
+            where song.artist.contains(artist)
+                    || songs.count >= 8 {
+                guard seen.insert(song.key).inserted else { continue }
+                songs.append(song)
+                if songs.count >= 30 { break }
+            }
+            return songs.isEmpty ? nil : (artist, songs)
+        }
+    }
+    @ViewBuilder
+    private var appleHomeSections: some View {
+        appleSectionHead(title: "专属精选推荐")
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(alignment: .top, spacing: 14) {
+                ForEach(appleArtistMixes, id: \.artist) { mix in
+                    NavigationLink {
+                        SongListView(
+                            title: "\(mix.artist)与类似艺人",
+                            cover: mix.songs.first?.cover ?? "",
+                            songs: mix.songs,
+                            showPlayer: $showPlayer)
+                    } label: {
+                        appleLargeCard(
+                            eyebrow: "\(mix.artist)参与的作品",
+                            title: "\(mix.artist)与类似艺人",
+                            subtitle: mix.songs.prefix(3)
+                                .map(\.title).joined(separator: "、"),
+                            cover: mix.songs.first?.cover ?? "")
+                    }
+                    .buttonStyle(.plain)
+                }
+                if showLikedCard {
+                    NavigationLink {
+                        if let pl = state.accountLikedPlaylist {
+                            RemotePlaylistView(
+                                playlist: pl,
+                                showPlayer: $showPlayer)
+                        } else {
+                            SongListView(
+                                title: "我喜欢的音乐",
+                                cover: likedCardCover,
+                                songs: likedCardSongs,
+                                showPlayer: $showPlayer)
+                        }
+                    } label: {
+                        appleLargeCard(
+                            eyebrow: "专属精选",
+                            title: "我喜欢的音乐",
+                            subtitle: likedCardSongs.isEmpty
+                                ? "Apple Music"
+                                : "\(likedCardSongs.count) 首",
+                            cover: likedCardCover)
+                    }
+                    .buttonStyle(.plain)
+                }
+                ForEach(Array(state.accountPlaylists
+                    .filter { !$0.liked }.enumerated()),
+                        id: \.offset) { _, pl in
+                    NavigationLink {
+                        RemotePlaylistView(playlist: pl,
+                                           showPlayer: $showPlayer)
+                    } label: {
+                        appleLargeCard(
+                            eyebrow: "Apple Music 歌单",
+                            title: pl.name,
+                            subtitle: "\(pl.count) 首",
+                            cover: pl.cover)
+                    }
+                    .buttonStyle(.plain)
+                }
+                if !recommend.isEmpty {
+                    NavigationLink {
+                        SongListView(
+                            title: "热门歌曲",
+                            cover: recommend.first?.cover ?? "",
+                            songs: recommend,
+                            showPlayer: $showPlayer)
+                    } label: {
+                        appleLargeCard(
+                            eyebrow: "专属精选",
+                            title: "热门歌曲",
+                            subtitle: recommend.prefix(3)
+                                .map(\.artist)
+                                .joined(separator: "、"),
+                            cover: recommend.first?.cover ?? "")
+                    }
+                    .buttonStyle(.plain)
+                }
+                if appleArtistMixes.isEmpty, !showLikedCard,
+                   state.accountPlaylists.isEmpty,
+                   recommend.isEmpty {
+                    RoundedRectangle(cornerRadius: 18,
+                                     style: .continuous)
+                        .fill(G.cardSoft)
+                        .frame(width: 254, height: 386)
+                }
+            }
+            .padding(.horizontal, 16).padding(.bottom, 8)
+        }
+        .padding(.horizontal, -16)
+        if !appleRecentSongs.isEmpty
+            || !state.accountPlaylists.isEmpty {
+            NavigationLink {
+                SongListView(
+                    title: "最近播放",
+                    cover: appleRecentSongs.first?.cover ?? "",
+                    songs: appleRecentSongs,
+                    showPlayer: $showPlayer)
+            } label: {
+                appleSectionHead(title: "最近播放", chevron: true)
+            }
+            .buttonStyle(.plain)
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 14) {
+                    ForEach(Array(appleRecentSongs.prefix(12)
+                        .enumerated()), id: \.offset) { i, song in
+                        Button {
+                            player.play(songs: appleRecentSongs,
+                                        startAt: i)
+                            showPlayer = true
+                        } label: {
+                            appleSquareCard(title: song.title,
+                                            subtitle: song.artist,
+                                            cover: song.cover)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    ForEach(Array(state.accountPlaylists
+                        .prefix(6).enumerated()),
+                            id: \.offset) { _, pl in
+                        NavigationLink {
+                            RemotePlaylistView(
+                                playlist: pl,
+                                showPlayer: $showPlayer)
+                        } label: {
+                            appleSquareCard(
+                                title: pl.liked
+                                    ? "我喜欢的音乐" : pl.name,
+                                subtitle: "\(pl.count) 首",
+                                cover: pl.cover)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16).padding(.bottom, 8)
+            }
+            .padding(.horizontal, -16)
+        }
+        if !recommend.isEmpty {
+            NavigationLink {
+                SongListView(title: "歌曲推荐",
+                             cover: recommend.first?.cover ?? "",
+                             songs: recommend,
+                             showPlayer: $showPlayer)
+            } label: {
+                appleSectionHead(title: "为你推荐", chevron: true)
+            }
+            .buttonStyle(.plain)
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 14) {
+                    ForEach(Array(recommend.prefix(15)
+                        .enumerated()), id: \.offset) { i, song in
+                        Button {
+                            player.play(songs: recommend,
+                                        startAt: i)
+                            showPlayer = true
+                        } label: {
+                            appleSquareCard(title: song.title,
+                                            subtitle: song.artist,
+                                            cover: song.cover)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16).padding(.bottom, 8)
+            }
+            .padding(.horizontal, -16)
+        }
+    }
+    private func appleSectionHead(title: String,
+                                  chevron: Bool = false) -> some View {
+        HStack(spacing: 4) {
+            Text(title)
+                .font(.system(size: 22, weight: .bold))
+                .foregroundStyle(G.ink)
+            if chevron {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(G.inkSoft)
+            }
+            Spacer()
+        }
+        .padding(.top, 20).padding(.bottom, 12)
+        .contentShape(Rectangle())
+    }
+    private func appleLargeCard(eyebrow: String, title: String,
+                                subtitle: String,
+                                cover: String) -> some View {
+        ZStack(alignment: .bottomLeading) {
+            CoverImage(url: cover, size: 386, cornerRadius: 18)
+                .frame(width: 254, height: 386)
+                .clipShape(RoundedRectangle(
+                    cornerRadius: 18, style: .continuous))
+            LinearGradient(
+                stops: [
+                    .init(color: .clear, location: 0.42),
+                    .init(color: .black.opacity(0.62), location: 1),
+                ],
+                startPoint: .top, endPoint: .bottom)
+                .clipShape(RoundedRectangle(
+                    cornerRadius: 18, style: .continuous))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(eyebrow)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .lineLimit(1)
+                Text(title)
+                    .font(.system(size: 21, weight: .bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                if !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 15))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
+            }
+            .padding(18)
+            VStack {
+                HStack {
+                    Spacer()
+                    HStack(spacing: 2) {
+                        Image(systemName: "apple.logo")
+                        Text("music")
+                    }
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.35),
+                            radius: 4, y: 1)
+                }
+                Spacer()
+            }
+            .padding(14)
+        }
+        .frame(width: 254, height: 386, alignment: .bottomLeading)
+        .shadow(color: .black.opacity(0.10), radius: 12, y: 6)
+    }
+    private func appleSquareCard(title: String, subtitle: String,
+                                 cover: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            CoverImage(url: cover, size: 150, cornerRadius: 12)
+                .frame(width: 150, height: 150)
+                .clipShape(RoundedRectangle(
+                    cornerRadius: 12, style: .continuous))
+            Text(title)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(G.ink)
+                .lineLimit(1)
+            Text(subtitle)
+                .font(.system(size: 13))
+                .foregroundStyle(G.inkSoft)
+                .lineLimit(1)
+        }
+        .frame(width: 150, alignment: .leading)
     }
     private var bigCardsRow: some View {
         ScrollView(.horizontal, showsIndicators: false) {
