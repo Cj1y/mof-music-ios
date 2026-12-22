@@ -11,7 +11,7 @@ import Security
 import CommonCrypto
 import WebKit
 
-// MARK: - 数据模型
+// MARK: - 数据模型（Apple Music 第六音源）
 
 struct Song: Codable, Identifiable, Hashable, Sendable {
     var key: String          // netease:123 / qq:MID / kuwo:MUSIC_123
