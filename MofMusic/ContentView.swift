@@ -698,7 +698,10 @@ struct ContentView: View {
             }
         }
         .overlay(alignment: .top) { toastView }
-        .overlay { VoiceOverlay() }
+        .overlay {
+            VoiceOverlay(mascotOn: state.islandMascotOn,
+                         smallEyes: state.islandEyeSize == "小眼睛")
+        }
     }
 
     @ViewBuilder
@@ -3830,6 +3833,22 @@ struct SettingsView: View {
                     choiceRow("主页样式", value: state.homeStyle,
                               options: [("默认", "默认"), ("瀑布", "瀑布")],
                               selected: state.homeStyle) { state.homeStyle = $0; state.persist() }
+                }
+
+                settingsGroup("灵动岛") {
+                    Toggle("灵动岛团子", isOn: $state.islandMascotOn)
+                        .font(.system(size: 17))
+                        .onChange(of: state.islandMascotOn) { _ in
+                            state.persist()
+                        }
+                        .settingsRow()
+                    rowDivider
+                    choiceRow("团子眼睛", value: state.islandEyeSize,
+                              options: [("小眼睛", "小眼睛"),
+                                        ("大眼睛", "大眼睛")],
+                              selected: state.islandEyeSize) {
+                        state.islandEyeSize = $0; state.persist()
+                    }
                 }
 
                 settingsGroup("播放音源") {
@@ -8938,6 +8957,8 @@ enum VoiceCommand {
 /// 从下面 8pt 浮上来，0.55 秒；已出的词不动，新词才动。
 /// 字号 clamp(31, 屏宽 8.6%, 43)，800 粗，字距 -1.5%。
 struct VoiceOverlay: View {
+    let mascotOn: Bool
+    let smallEyes: Bool
     @ObservedObject var voice = VoiceInput.shared
     /// 松手后岛先缩回真岛大小再消失，照视频开关闭画
     @State private var shown = false
@@ -8995,7 +9016,9 @@ struct VoiceOverlay: View {
                         VoiceIslandView(
                             tokens: tokens,
                             maxWidth: geo.size.width - 16,
-                            closing: closing)
+                            closing: closing,
+                            mascotOn: mascotOn,
+                            smallEyes: smallEyes)
                             .padding(.top, 11)
                             // 按机型适配岛位置：灵动岛机型
                             // （安全区约 59）顶对准真岛屏顶 11
@@ -9163,6 +9186,8 @@ private struct VoiceIslandView: View {
     let tokens: [String]
     let maxWidth: CGFloat
     let closing: Bool
+    let mascotOn: Bool
+    let smallEyes: Bool
     @ObservedObject var voice = VoiceInput.shared
     @State private var expanded = false
     @State private var contentShown = false
@@ -9233,8 +9258,11 @@ private struct VoiceIslandView: View {
             // Logo 眼睛连贯进岛：缩着时是真岛里一对小眼，
             // 展开时跟着岛长大上移；倾听随声、思考看向一侧
             // 带三点、执行点头。关岛缩回小眼再消失。
-            LogoEyesView(expanded: expanded, closing: closing,
-                             maxWidth: maxWidth)
+            if mascotOn {
+                LogoEyesView(expanded: expanded, closing: closing,
+                             maxWidth: maxWidth,
+                             smallEyes: smallEyes)
+            }
         }
         .frame(width: width, height: height)
         .clipShape(RoundedRectangle(cornerRadius: corner,
@@ -9330,6 +9358,7 @@ private struct LogoEyesView: View {
     let expanded: Bool
     let closing: Bool
     let maxWidth: CGFloat
+    let smallEyes: Bool
     @ObservedObject var voice = VoiceInput.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -9341,9 +9370,14 @@ private struct LogoEyesView: View {
             // 眨眼：每 3.4 秒压扁 0.12 秒（思考/执行不眨）
             let blinkCycle = t.truncatingRemainder(dividingBy: 3.4)
             let blinking = phase == "listening" && blinkCycle < 0.12
-            let eyeW: CGFloat = expanded ? 17 : 7
-            let eyeH: CGFloat = expanded ? 27 : 11
-            let gap: CGFloat = expanded ? 30 : 14
+            // 小眼睛是默认档，大眼睛是原来那档
+            let eyeW: CGFloat = expanded
+                ? (smallEyes ? 12 : 17) : (smallEyes ? 5 : 7)
+            let eyeH: CGFloat = expanded
+                ? (smallEyes ? 19 : 27) : (smallEyes ? 8 : 11)
+            let gap: CGFloat = expanded
+                ? (smallEyes ? 22 : 30) : (smallEyes ? 10 : 14)
+            let symbolX: CGFloat = eyeW + gap / 2 + 18
             let scaleY: CGFloat = blinking ? 0.12
                 : phase == "executing" ? 0.62
                 : phase == "network" ? 0.38
@@ -9386,7 +9420,7 @@ private struct LogoEyesView: View {
                     Image(systemName: "checkmark")
                         .font(.system(size: 16, weight: .heavy))
                         .foregroundStyle(.white)
-                        .offset(x: 50, y: -14)
+                        .offset(x: symbolX, y: -14)
                 }
                 if phase == "thinking" && expanded {
                     HStack(spacing: 4) {
@@ -9397,33 +9431,33 @@ private struct LogoEyesView: View {
                                     sin(t * 4.2 - Double(i) * 0.9)))
                         }
                     }
-                    .offset(x: 52, y: -14)
+                    .offset(x: symbolX + 2, y: -14)
                 }
                 if expanded && phase == "cancel" {
                     Image(systemName: "xmark")
                         .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(.white)
-                        .offset(x: 50, y: -14)
+                        .offset(x: symbolX, y: -14)
                 }
                 if expanded && phase == "confused" {
                     Text("?")
                         .font(.system(size: 22, weight: .heavy))
                         .foregroundStyle(.white)
-                        .offset(x: 50, y: -16)
+                        .offset(x: symbolX, y: -16)
                         .rotationEffect(.degrees(sin(t * 6) * 10))
                 }
                 if expanded && phase == "network" {
                     Image(systemName: "wifi.slash")
                         .font(.system(size: 17, weight: .bold))
                         .foregroundStyle(.white)
-                        .offset(x: 54, y: -12)
+                        .offset(x: symbolX + 4, y: -12)
                         .opacity(0.55 + 0.45 * abs(sin(t * 3.4)))
                 }
                 if expanded && phase == "loadFailed" {
                     Text("!")
                         .font(.system(size: 22, weight: .heavy))
                         .foregroundStyle(.white)
-                        .offset(x: 50, y: -16)
+                        .offset(x: symbolX, y: -16)
                 }
             }
             // 展开后 Logo 在岛左侧，缩着时在真岛正中，

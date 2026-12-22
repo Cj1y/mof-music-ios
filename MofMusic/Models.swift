@@ -8504,6 +8504,8 @@ final class AppState: ObservableObject {
     @Published var forceFullscreen: Bool = false  // 强制全屏隐藏状态栏，默认关
     @Published var lyricLeft: Bool = true       // 歌词居左默认开；封面页歌词常开、无开关
     @Published var autoDownload: Bool = true    // 音频下载：播过的歌自动下载到本地，默认开
+    @Published var islandMascotOn: Bool = true  // 灵动岛团子默认开
+    @Published var islandEyeSize: String = "小眼睛"  // 团子眼睛默认小眼睛
     @Published var selectedSources: [String] = MusicSource.enabled() // 播放音源，默认全开
     @Published var toast: String = ""
     // 图标长按「搜索」等快捷菜单要切的页，ContentView 收到就切
@@ -8905,6 +8907,7 @@ final class AppState: ObservableObject {
         let playerStyle = playerStyle, landStyle = landStyle
         let forceFullscreen = forceFullscreen
         let lyricLeft = lyricLeft, autoDownload = autoDownload
+        let islandMascotOn = islandMascotOn, islandEyeSize = islandEyeSize
         let selectedSources = selectedSources
         let searchHistory = searchHistory
         let syncedPlaylists = syncedPlaylists, syncEnabled = syncEnabled
@@ -8925,6 +8928,8 @@ final class AppState: ObservableObject {
             d.set(forceFullscreen, forKey: "forceFullscreen")
             d.set(lyricLeft, forKey: "lyricLeft")
             d.set(autoDownload, forKey: "autoDownload")
+            d.set(islandMascotOn, forKey: "islandMascotOn")
+            d.set(islandEyeSize, forKey: "islandEyeSize")
             d.set(selectedSources, forKey: "selectedMusicSources")
             d.set(searchHistory, forKey: "searchHistory")
             func put<T: Encodable>(_ v: T, _ k: String) {
@@ -8984,6 +8989,11 @@ final class AppState: ObservableObject {
         forceFullscreen = d.object(forKey: "forceFullscreen") as? Bool ?? false
         lyricLeft = d.object(forKey: "lyricLeft") as? Bool ?? true
         autoDownload = d.object(forKey: "autoDownload") as? Bool ?? true
+        islandMascotOn = d.object(forKey: "islandMascotOn") as? Bool ?? true
+        islandEyeSize = d.string(forKey: "islandEyeSize") ?? "小眼睛"
+        if !["小眼睛", "大眼睛"].contains(islandEyeSize) {
+            islandEyeSize = "小眼睛"
+        }
         selectedSources = MusicSource.enabled()
         searchHistory = d.stringArray(forKey: "searchHistory") ?? []
         func get<T: Decodable>(_ k: String) -> T? {
