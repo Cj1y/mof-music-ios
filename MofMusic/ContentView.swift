@@ -9769,6 +9769,21 @@ enum VoiceCommand {
                      wasPlaying: wasPlaying)
             return
         }
+        // 风格说法本地兜底：「来点emo rap」「旋律说唱」
+        // 按风格搜一队歌放，不当歌名找一首
+        let genres = ["旋律说唱", "emo rap", "emo", "说唱",
+                      "rap", "饶舌", "R&B", "rnb", "摇滚",
+                      "民谣", "电子", "爵士", "古风", "粤语歌",
+                      "英文歌", "韩语歌", "日语歌", "情歌",
+                      "儿歌", "纯音乐", "钢琴曲"]
+        if let genre = genres.first(where: {
+            cmd.lowercased().contains($0.lowercased())
+        }), cmd.contains("来点") || cmd.contains("来一首")
+            || cmd.contains("放") || cmd.contains("听")
+            || cmd.count <= genre.count + 4 {
+            playGenre(genre)
+            return
+        }
         // 心情/氛围说法本地兜底（大模型没回也懂）：
         // 「随便来点惬意的歌」从我喜欢挑安静的放，不当歌名搜
         let moodWords = ["惬意", "随便来点", "随便放", "轻松",
@@ -10323,7 +10338,8 @@ enum VoiceCommand {
                        "慢一点", "快一点", "适合", "那首", "那个",
                        "安静", "治愈", "下雨天", "雨天", "睡前", "惬意",
                        "随便", "轻松", "舒缓", "慵懒", "放松",
-                       "舒服", "悠闲", "慢歌", "抒情", "温柔",
+                       "舒服", "悠闲", "慢歌", "抒情", "温柔", "emo",
+                       "说唱", "rap", "旋律说唱", "饶舌",
                        "开车", "运动", "刚才", "再来一遍", "重播",
                        "换个", "类似", "氛围", "轻快", "伤感",
                        "热血", "怀旧", "别放", "不要放"]
@@ -10511,14 +10527,23 @@ enum VoiceCommand {
         }
     }
 
-    /// 场景点歌（适合下雨天听的）：按场景词搜，
-    /// 只留非 Live/非 DJ/非翻唱的整队列播。
+    /// 按风格找歌组队列：「emo rap」「旋律说唱」
+    private static func playGenre(_ genre: String) {
+        moodSearch(genre, onlySource: nil)
+    }
+
+    /// 场景/风格点歌：按词搜，只留非 Live/非 DJ/非翻唱
+    /// 的整队列播。只搜选中的音源。
     private static func moodSearch(_ query: String,
                                    onlySource: String?) {
         let state = AppState.shared
         Task { @MainActor in
+            let order = ["netease", "qq", "kugou", "qishui",
+                         "bodian"]
             for source in (onlySource.map { [$0] }
-                           ?? ["kuwo", "netease"]) {
+                           ?? order.filter {
+                               state.selectedSources.contains($0)
+                           }) {
                 let hits = await API.search(query, source: source,
                                             timeout: 6)
                 let songs = hits.filter { song in
