@@ -1347,12 +1347,13 @@ struct CoverImage: View {
         // 共用一份缓存，先在列表下过小图、进播放页放大就糊，
         // 所以下限就按大图下（照网页直接大图）
         let maxPixel = min(max(size * 3, minPixel), maxPixelCap)
-        guard !wantURL.isEmpty,
-              let u = API.webURL(CoverMemory.largeURL(wantURL,
-                                                      pixels: maxPixel))
-        else {
+        guard !wantURL.isEmpty else {
             image = nil; loadedURL = wantURL; return
         }
+        // Apple 资料库封面没有网址（apple-cover:// 记号），
+        // 图在本地封面缓存/资料库里，下面先读本地再说
+        let u = API.webURL(CoverMemory.largeURL(wantURL,
+                                                pixels: maxPixel))
         if let hit = CoverMemory.cache.object(forKey: memoryKey as NSString) {
             image = hit
             loadedURL = wantURL
@@ -1375,6 +1376,18 @@ struct CoverImage: View {
                     CoverMemory.store(decoded, key: memKey)
                     return decoded
                 }
+                // Apple 资料库封面：本地没有就从资料库抽图存下，
+                // 切到 Apple 眼前这格马上出图，不等后台全抓完
+                if AppleDirect.isLibraryCover(wantURL) {
+                    guard let data = AppleDirect.libraryCoverData(
+                            ref: wantURL),
+                          let decoded = downsampledImage(
+                            data: data, maxPixel: maxPixel)
+                    else { return nil }
+                    CoverMemory.store(decoded, key: memKey)
+                    return decoded
+                }
+                guard let u else { return nil }
                 // 本地没有/坏了才下；坏缓存删掉再下
                 disk.remove(key)
                 var req = URLRequest(url: u)
@@ -1621,6 +1634,17 @@ private struct QueueCoverImage: View {
                 // 本地有就只解行要的 156px，不解 600 大图
                 if let data = DiskCache.cover.data(for: diskKey),
                    let thumb = downsampledImage(data: data, maxPixel: 156) {
+                    Self.thumbs.setObject(thumb, forKey: memKey as NSString,
+                                         cost: 156 * 156 * 4)
+                    return thumb
+                }
+                // Apple 资料库封面：从资料库抽图存下再解小图
+                if AppleDirect.isLibraryCover(wantURL) {
+                    guard let data = AppleDirect.libraryCoverData(
+                            ref: wantURL),
+                          let thumb = downsampledImage(
+                            data: data, maxPixel: 156)
+                    else { return nil }
                     Self.thumbs.setObject(thumb, forKey: memKey as NSString,
                                          cost: 156 * 156 * 4)
                     return thumb

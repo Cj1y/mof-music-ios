@@ -715,6 +715,13 @@ static func matchedCover(song: Song) async -> String {
 }
 
 private static func searchMatchedCover(song: Song) async -> String {
+    // Apple 的歌先抓资料库里同一首的封面，不用去公开目录搜
+    if song.source == "apple",
+       let item = AppleDirect.libraryMatch(title: song.title,
+                                           artist: song.artist) {
+        let ref = AppleDirect.coverRef(for: item)
+        if !ref.isEmpty { return ref }
+    }
     // 只搜当前音源这一个平台
     let hits = await search(song.artist + " " + song.title,
                             source: song.source, timeout: 6)
@@ -6226,6 +6233,93 @@ enum AppleDirect {
         return Int64(hash & 0x3FFF_FFFF_FFFF_FFFF)
     }
 
+    // MARK: 资料库封面（歌单/歌曲/头像都抓）
+
+    /// 资料库封面没有网址：图存进封面缓存，cover 字段记
+    /// apple-cover://album/<专辑编号>（没专辑编号记
+    /// item/<歌曲编号>），界面读图时先查本地缓存、没有
+    /// 再从资料库抽图存下。同一张专辑只存一份，
+    /// 不每首各存一份撑爆封面缓存。
+    static func coverRef(for item: MPMediaItem) -> String {
+        guard item.artwork != nil else { return "" }
+        let albumId = (item.value(
+            forProperty: MPMediaItemPropertyAlbumPersistentID)
+            as? NSNumber)?.uint64Value ?? 0
+        if albumId != 0 { return "apple-cover://album/\(albumId)" }
+        return "apple-cover://item/\(item.persistentID)"
+    }
+
+    static func isLibraryCover(_ cover: String) -> Bool {
+        cover.hasPrefix("apple-cover://")
+    }
+
+    /// 按记号从资料库抽封面图存进封面缓存，返回图数据。
+    /// 本地已有直接用本地，不重抽（缓存了别动）。
+    static func libraryCoverData(ref: String) -> Data? {
+        guard isLibraryCover(ref) else { return nil }
+        let key = "cover:" + ref
+        if let data = DiskCache.cover.data(for: key) { return data }
+        guard authorizationStatus() == .authorized else { return nil }
+        let parts = ref.dropFirst("apple-cover://".count)
+            .split(separator: "/")
+        guard parts.count == 2, let pid = UInt64(parts[1])
+        else { return nil }
+        let query = MPMediaQuery.songs()
+        query.addFilterPredicate(MPMediaPropertyPredicate(
+            value: NSNumber(value: pid),
+            forProperty: parts[0] == "album"
+                ? MPMediaItemPropertyAlbumPersistentID
+                : MPMediaItemPropertyPersistentID))
+        guard let item = (query.items ?? [])
+                .first(where: { $0.artwork != nil }),
+              let image = item.artwork?.image(
+                at: CGSize(width: 600, height: 600)),
+              let jpg = image.jpegData(compressionQuality: 0.9)
+        else { return nil }
+        DiskCache.cover.store(data: jpg, for: key)
+        return jpg
+    }
+
+    /// 切到 Apple 马上同步：所有歌单里歌曲的封面后台
+    /// 全抓一遍存本地（同专辑一份、已有跳过），之后
+    /// 列表/播放页/断网都直接读本地。低优先级慢慢抓，
+    /// 不抢滑动和播放；眼前要看的格子不等它，
+    /// 界面自己先抽（libraryCoverData）。
+    private static var coverSyncing = false
+    private static let coverSyncLock = NSLock()
+    static func syncAllCovers() {
+        coverSyncLock.lock()
+        if coverSyncing { coverSyncLock.unlock(); return }
+        coverSyncing = true
+        coverSyncLock.unlock()
+        Task.detached(priority: .utility) {
+            defer {
+                coverSyncLock.lock()
+                coverSyncing = false
+                coverSyncLock.unlock()
+            }
+            guard authorizationStatus() == .authorized else { return }
+            var seen: Set<String> = []
+            var done = 0
+            for collection in MPMediaQuery.playlists()
+                .collections ?? [] {
+                for item in collection.items {
+                    let ref = coverRef(for: item)
+                    guard !ref.isEmpty,
+                          seen.insert(ref).inserted else { continue }
+                    if DiskCache.cover.peekURL(
+                        for: "cover:" + ref) != nil { continue }
+                    _ = libraryCoverData(ref: ref)
+                    done += 1
+                    if done % 20 == 0 {
+                        try? await Task.sleep(
+                            nanoseconds: 200_000_000)
+                    }
+                }
+            }
+        }
+    }
+
     static func playlists(account: MusicAccount) async -> [PlaylistInfo] {
         guard authorizationStatus() == .authorized else { return [] }
         let collections = MPMediaQuery.playlists().collections ?? []
@@ -6236,9 +6330,14 @@ enum AppleDirect {
             let remoteId = String(playlist.persistentID)
             let liked = name.contains("最爱") || name.contains("喜欢")
                 || name.lowercased().contains("favorite")
+            // 歌单封面马上抓：歌单里第一首有封面的歌的封面，
+            // 切到 Apple 歌单页立刻有图，不等点进去
+            let cover = collection.items.lazy
+                .map { coverRef(for: $0) }
+                .first { !$0.isEmpty } ?? ""
             return PlaylistInfo(
                 id: stableId("apple:" + remoteId), name: name,
-                cover: "", count: collection.count, liked: liked,
+                cover: cover, count: collection.count, liked: liked,
                 source: "apple", remoteId: remoteId,
                 accountId: account.id, subtitle: "Apple Music")
         }
@@ -6263,7 +6362,9 @@ enum AppleDirect {
                     title: item.title ?? "",
                     artist: item.artist ?? "",
                     durationMs: Int(item.playbackDuration * 1000),
-                    cover: "", source: "apple", remoteId: remoteId)
+                    // 歌曲封面也抓：资料库这首自己的封面
+                    cover: coverRef(for: item),
+                    source: "apple", remoteId: remoteId)
     }
 
     /// 资料库里严格同一首（歌名+歌手，繁简都认）
@@ -9045,6 +9146,23 @@ final class AppState: ObservableObject {
             guard let self, epoch == self.accountEpoch else { return }
             self.accountPlaylists = playlists
             self.accountLoading = false
+            if account.platform == "apple" {
+                // 切到 Apple 马上同步封面：歌单封面已随歌单
+                // 一起回来，歌曲封面后台全抓存本地
+                AppleDirect.syncAllCovers()
+                // 头像也抓：免费自签这条路 Apple 不给用户头像，
+                // 先拿「我喜欢」/第一个歌单的封面当头像，不空着
+                let avatar = (playlists.first {
+                    $0.liked && !$0.cover.isEmpty
+                } ?? playlists.first { !$0.cover.isEmpty })?.cover ?? ""
+                if !avatar.isEmpty, account.avatar != avatar,
+                   self.activeAccountId == account.id {
+                    var updated = account
+                    updated.avatar = avatar
+                    AccountStore.upsert(updated)
+                    self.accounts = AccountStore.all()
+                }
+            }
             if let liked = playlists.first(where: { $0.liked }) {
                 let songs = await ProviderAPI.playlistSongs(
                     account: account, playlist: liked)
@@ -9527,6 +9645,10 @@ final class AppState: ObservableObject {
         selectedSources = next
         API.clearSourceCaches()
         player.refreshSourceCover()
+        // 打开 Apple 音源马上同步资料库封面
+        if source == "apple", enabled {
+            AppleDirect.syncAllCovers()
+        }
         persist()
     }
 

@@ -2228,8 +2228,10 @@ struct MontagePlayerView: View {
     }
 
     private func loadColor() async {
+        // Apple 资料库封面没有网址，图在本地，照样取色
         guard let song = player.current, !song.cover.isEmpty,
-              let url = API.webURL(song.cover) else {
+              API.webURL(song.cover) != nil
+                || AppleDirect.isLibraryCover(song.cover) else {
             // 真没封面才回退红底
             colorCoverKey = ""
             withAnimation(.easeInOut(duration: 0.65)) {
@@ -2253,7 +2255,11 @@ struct MontagePlayerView: View {
         let disk = AppState.shared.coverCache
         let data = await Task.detached(priority: .utility) { () -> Data? in
             if let d = disk.data(for: key) { return d }
-            guard let (raw, resp) = try? await URLSession.shared.data(from: url),
+            if AppleDirect.isLibraryCover(song.cover) {
+                return AppleDirect.libraryCoverData(ref: song.cover)
+            }
+            guard let url = API.webURL(song.cover),
+                  let (raw, resp) = try? await URLSession.shared.data(from: url),
                   (resp as? HTTPURLResponse)?.statusCode == 200,
                   let img = downsampledImage(data: raw, maxPixel: 1200),
                   let jpg = img.jpegData(compressionQuality: 0.9)
