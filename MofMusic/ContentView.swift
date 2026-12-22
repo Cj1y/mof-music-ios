@@ -2119,7 +2119,7 @@ struct HomeView: View {
                         PageTitleRow(title: "主页") {
                             withAnimation { proxy.scrollTo("top", anchor: .top) }
                         } menu: {
-                            // 主页右上角不摆头像（她 2026-12-23 定）
+                            // 主页右上角不摆头像，她 2026-12-23 定
                             EmptyView()
                         }
                         .id("top")
