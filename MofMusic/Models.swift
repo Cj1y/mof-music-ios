@@ -803,7 +803,7 @@ private static func searchMatchedCover(song: Song) async -> String {
         }
         // 资料库里同一首的封面，验到真图才用，
         // 只记记号抽不到图就是歌单里全灰的根子
-        if let item = AppleDirect.libraryMatch(
+        if let item = await AppleDirect.libraryMatchAsync(
             title: song.title, artist: song.artist) {
             let ref = AppleDirect.coverRef(for: item)
             if !ref.isEmpty {
@@ -6173,30 +6173,97 @@ enum AppleDirect {
         SKCloudServiceController.authorizationStatus()
     }
 
+    /// 系统回调不回来就一直等 = 界面卡死（没登录
+    /// Apple Music、只开 Apple 音源时最容易撞上）：
+    /// 所有系统回调都加超时，超时按拿不到处理，
+    /// 界面先活过来，不无限等。
+    private final class ResumeOnce<T>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var done = false
+        private var cont: CheckedContinuation<T, Never>?
+        init(_ cont: CheckedContinuation<T, Never>) {
+            self.cont = cont
+        }
+        func resume(_ value: T) {
+            lock.lock()
+            if done { lock.unlock(); return }
+            done = true
+            let c = cont; cont = nil
+            lock.unlock()
+            c?.resume(returning: value)
+        }
+    }
+
+    private static func callbackTimeout<T>(
+        seconds: Double, fallback: T,
+        register: (@escaping (T) -> Void) -> Void) async -> T {
+        await withCheckedContinuation { cont in
+            let box = ResumeOnce(cont)
+            register { box.resume($0) }
+            DispatchQueue.global().asyncAfter(
+                deadline: .now() + seconds) {
+                box.resume(fallback)
+            }
+        }
+    }
+
     @discardableResult
     static func requestAuthorization() async
         -> SKCloudServiceAuthorizationStatus {
-        if authorizationStatus() == .authorized { return .authorized }
-        return await withCheckedContinuation { cont in
+        let status = authorizationStatus()
+        // 已拒绝/受限再请求系统不会弹窗、回调可能
+        // 不回来，直接按现状返回，不等
+        if status != .notDetermined { return status }
+        return await callbackTimeout(
+            seconds: 15, fallback: authorizationStatus()) { done in
             SKCloudServiceController.requestAuthorization {
-                cont.resume(returning: $0)
+                done($0)
             }
         }
     }
 
     /// 她账号的地区。编号是按地区发的，别的地区的编号
     /// 在她账号上可能播不了，所以搜歌先搜账号地区。
+    private static var storefrontCache: String?
+    private static let storefrontLock = NSLock()
+
     static func storefront() async -> String? {
+        // 地区只问一次就记住：以前每搜一次、每行补
+        // 封面都问一遍系统，没登录时回调慢/不回来，
+        // 搜索和封面全排队等它，看着就是卡死
+        storefrontLock.lock()
+        let cached = storefrontCache
+        storefrontLock.unlock()
+        if let cached { return cached }
         let controller = SKCloudServiceController()
-        let code = await withCheckedContinuation {
-            (cont: CheckedContinuation<String?, Never>) in
+        let code: String? = await callbackTimeout(
+            seconds: 3, fallback: nil) { done in
             controller.requestStorefrontCountryCode { code, _ in
-                cont.resume(returning: code)
+                done(code)
             }
         }
         withExtendedLifetime(controller) {}
-        if let code, !code.isEmpty { return code }
-        return Locale.current.region?.identifier
+        let result = (code?.isEmpty == false)
+            ? code : Locale.current.region?.identifier
+        if let result, !result.isEmpty {
+            storefrontLock.lock()
+            storefrontCache = result
+            storefrontLock.unlock()
+        }
+        return result
+    }
+
+    /// Apple 目录请求统一超时：以前没设超时，
+    /// 一个地区能等系统默认 60 秒，搜歌连换
+    /// 四个地区就是几分钟没反应
+    private static func catalogData(_ url: URL) async -> Data? {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        guard let (data, resp) = try? await URLSession.shared
+            .data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200
+        else { return nil }
+        return data
     }
 
     static func hans(_ s: String) -> String {
@@ -6235,7 +6302,7 @@ enum AppleDirect {
             URLQueryItem(name: "country", value: region),
         ]
         guard let url = comps.url,
-              let (data, _) = try? await URLSession.shared.data(from: url),
+              let data = await catalogData(url),
               let obj = (try? JSONSerialization.jsonObject(with: data))
                 as? [String: Any],
               let results = obj["results"] as? [[String: Any]]
@@ -6360,8 +6427,7 @@ enum AppleDirect {
                     URLQueryItem(name: "country", value: region),
                 ]
                 guard let url = comps.url,
-                      let (data, _) = try? await URLSession.shared
-                        .data(from: url),
+                      let data = await catalogData(url),
                       let obj = (try? JSONSerialization
                         .jsonObject(with: data)) as? [String: Any],
                       let results = obj["results"]
@@ -6468,7 +6534,7 @@ enum AppleDirect {
         let region = (await storefront() ?? "US").lowercased()
         let address = "https://itunes.apple.com/\(region)/rss/topsongs/limit=25/json"
         guard let url = URL(string: address),
-              let (data, _) = try? await URLSession.shared.data(from: url),
+              let data = await catalogData(url),
               let obj = (try? JSONSerialization.jsonObject(with: data))
                 as? [String: Any],
               let feed = obj["feed"] as? [String: Any],
@@ -6510,18 +6576,23 @@ enum AppleDirect {
         if authorizationStatus() == .authorized {
             let items = (MPMediaQuery.songs().items ?? [])
                 .filter { !($0.title ?? "").isEmpty }
+            // 歌手名繁简转换每首只算一次：以前排序
+            // 比较里反复转，资料库歌多时排一次序
+            // 就能卡很久
             var artistScore: [String: Int] = [:]
+            var artistKey: [UInt64: String] = [:]
             for item in items {
                 let artist = hans(item.artist ?? "")
                     .lowercased()
+                artistKey[item.persistentID] = artist
                 artistScore[artist, default: 0]
                     += item.playCount + item.rating * 3
             }
             let ranked = items.sorted {
-                let a = artistScore[hans($0.artist ?? "")
-                    .lowercased()] ?? 0
-                let b = artistScore[hans($1.artist ?? "")
-                    .lowercased()] ?? 0
+                let a = artistScore[artistKey[$0.persistentID]
+                    ?? ""] ?? 0
+                let b = artistScore[artistKey[$1.persistentID]
+                    ?? ""] ?? 0
                 if a != b { return a > b }
                 if $0.playCount != $1.playCount {
                     return $0.playCount > $1.playCount
@@ -7010,9 +7081,7 @@ enum AppleDirect {
                     continue
                 }
                 guard let url = URL(string: cover),
-                      let (raw, resp) = try? await URLSession
-                        .shared.data(from: url),
-                      (resp as? HTTPURLResponse)?.statusCode == 200,
+                      let raw = await catalogData(url),
                       !raw.isEmpty else { continue }
                 DiskCache.cover.store(data: raw, for: key)
                 downloaded += 1
@@ -7143,6 +7212,16 @@ enum AppleDirect {
                     // 歌曲封面也抓：资料库这首自己的封面
                     cover: coverRef(for: item),
                     source: "apple", remoteId: remoteId)
+    }
+
+    /// 资料库全量扫描放后台：播放页在主线程扫
+    /// 整个资料库，歌多就整页卡住
+    static func libraryMatchAsync(title: String,
+                                  artist: String) async
+        -> MPMediaItem? {
+        await Task.detached(priority: .userInitiated) {
+            libraryMatch(title: title, artist: artist)
+        }.value
     }
 
     /// 资料库里严格同一首（歌名+歌手，繁简都认）
@@ -8865,8 +8944,10 @@ final class Player: ObservableObject {
                         system.setQueue(with: [song.remoteId])
                     } else { continue }
                 case 1:
-                    guard let item = AppleDirect.libraryMatch(
-                        title: song.title, artist: song.artist)
+                    guard let item = await AppleDirect
+                        .libraryMatchAsync(
+                            title: song.title,
+                            artist: song.artist)
                     else { continue }
                     label = "lib:\(item.persistentID)"
                     guard tried.insert(label).inserted else { continue }
@@ -8882,9 +8963,27 @@ final class Player: ObservableObject {
                     guard tried.insert(label).inserted else { continue }
                     system.setQueue(with: [hit.remoteId])
                 }
-                let prepError = await withCheckedContinuation {
-                    (cont: CheckedContinuation<Error?, Never>) in
-                    system.prepareToPlay { cont.resume(returning: $0) }
+                // prepareToPlay 回调不回来（没会员/
+                // 没登录时出现过）不能一直等：6 秒
+                // 没回就当这个候选播不了，换下一个，
+                // 播放页不卡死在加载中
+                let prepError: Error? = await withCheckedContinuation {
+                    cont in
+                    let lock = NSLock()
+                    var done = false
+                    func finish(_ error: Error?) {
+                        lock.lock()
+                        if done { lock.unlock(); return }
+                        done = true
+                        lock.unlock()
+                        cont.resume(returning: error)
+                    }
+                    system.prepareToPlay { finish($0) }
+                    DispatchQueue.global().asyncAfter(
+                        deadline: .now() + 6) {
+                        finish(NSError(
+                            domain: "MofMusicApple", code: -1))
+                    }
                 }
                 guard token == playToken else { return }
                 if prepError != nil { continue }
