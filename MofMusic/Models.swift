@@ -7437,7 +7437,7 @@ enum ProviderAPI {
         default: return nil
         }
     }
-    /// 各平台支持的登录方式
+    /// 各平台支持的登录方式（QQ 只网页扫码，网易云只网页登录）
     static func loginMethods(_ platform: String) -> [String] {
         switch platform {
         case "netease": return ["网页登录"]
