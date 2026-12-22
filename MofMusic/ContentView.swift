@@ -2459,10 +2459,14 @@ struct HomeView: View {
                 return await AppleDirect.homeRecommend(
                     excluding: excluding, limit: 30)
             }
-            let basis = !accountLikedSongs.isEmpty
-                ? accountLikedSongs
-                : (!likedSongs.isEmpty ? likedSongs
-                   : state.favorites + state.recent)
+            // 按当前账号我喜欢推：哪个平台账号就用哪个的，
+            // 拿不到才退 UID 我喜欢/本地收藏
+            let basis = !state.accountLikedSongs.isEmpty
+                ? state.accountLikedSongs
+                : (!accountLikedSongs.isEmpty
+                   ? accountLikedSongs
+                   : (!likedSongs.isEmpty ? likedSongs
+                      : state.favorites + state.recent))
             if !basis.isEmpty {
                 return await API.styleRecommend(
                     liked: basis, excluding: excluding, limit: 30)
@@ -2977,6 +2981,20 @@ struct HomeView: View {
             recommend = d
             HomeCache.saveRecommend(d, uid: state.uid)
         }
+        // 无限模式主页按账号我喜欢推：账号我喜欢刚拿到，
+        // 还没下拉换过批时，先摆按它风格的 30 首，
+        // 不留每日/默认那份在主页上
+        if state.homeRecommendMode == "无限",
+           recommendSeenKeys.isEmpty, !li.isEmpty {
+            let styled = await API.styleRecommend(
+                liked: li, limit: 30)
+            if extrasKey == key, !styled.isEmpty,
+               state.homeRecommendMode == "无限",
+               recommendSeenKeys.isEmpty {
+                recommend = styled
+                HomeCache.saveRecommend(styled, uid: state.uid)
+            }
+        }
         // 相似种子当时还没有（我喜欢刚拿到），补拿一次
         if seed.isEmpty, let first = li.first(where: {
             $0.source == "netease"
@@ -3132,9 +3150,22 @@ struct HomeView: View {
                                        cover: pl.cover, songs: liked)
                 }
             }
-            if neteaseAccount != nil {
+            if neteaseAccount != nil,
+               state.homeRecommendMode == "每日推荐" {
                 // 登录后今日推荐用每日推荐接口（loadNeteaseExtras 里），
                 // 这里不再拿默认/风格推荐盖掉它
+            } else if !state.accountLikedSongs.isEmpty {
+                // 主页按当前账号我喜欢推（QQ/酷狗/汽水/波点/
+                // 网易云无限都一样），不拿默认推荐顶
+                if recommendSeenKeys.isEmpty {
+                    let styled = await API.styleRecommend(
+                        liked: state.accountLikedSongs, limit: 30)
+                    guard state.uid == uid else { return }
+                    if !styled.isEmpty {
+                        recommend = styled
+                        HomeCache.saveRecommend(styled, uid: uid)
+                    }
+                }
             } else if uid.isEmpty {
                 let fresh = await freshDefault
                 guard state.uid == uid else { return }
