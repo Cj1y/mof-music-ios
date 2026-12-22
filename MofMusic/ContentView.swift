@@ -1363,8 +1363,7 @@ struct CoverImage: View {
         let disk = state.coverCache
         let memKey = memoryKey
         // 本地有就直接用本地，不重下、不消失再出现；
-        // 封面缓存不再自动清（以前 256MB 上限一到就删最久没用的，
-        // 350 张过会儿变 200 多），只在设置里手动清除。
+        // 封面缓存上限同歌曲（设置里那个数），超了删最久没用的。
         let img = await CoverMemory.task(for: memKey) {
             // 正在看的格子优先解，别排在预备队列后面迟到弹出
             await Task.detached(priority: .userInitiated) { () -> UIImage? in
@@ -3916,7 +3915,7 @@ struct SettingsView: View {
 
                 VStack(alignment: .leading, spacing: 8) {
                     settingsGroup("音频下载") {
-                        Toggle("自动下载", isOn: $state.autoDownload)
+                        Toggle("自动缓存", isOn: $state.autoDownload)
                             .font(.system(size: 17))
                             .onChange(of: state.autoDownload) { _ in state.persist() }
                             .settingsRow()

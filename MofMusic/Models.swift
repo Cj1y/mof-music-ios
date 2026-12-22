@@ -6464,6 +6464,10 @@ final class DiskCache {
     private var knownKeys: Set<String> = []
     private var knownFiles: Set<String> = []
     private var totalCached: Int64 = 0
+    /// 封面缓存上限同歌曲：AppState 把歌曲上限接进来，
+    /// 存新封面后超限删最久没用的。歌曲/歌词不设这个，
+    /// 歌曲照旧存完手动 prune。
+    var limitBytesProvider: (() -> Int64)?
     private let lock = NSLock()
     private func locked<T>(_ body: () -> T) -> T {
         lock.lock(); defer { lock.unlock() }; return body()
@@ -6648,6 +6652,9 @@ final class DiskCache {
             knownKeys.insert(key); knownFiles.insert(fileName(for: key))
             saveLocked()
         }
+        if let limit = limitBytesProvider?() {
+            prune(limitBytes: limit, keepKey: key)
+        }
     }
 
     func store(fileAt src: URL, for key: String, ext: String = "") {
@@ -6683,9 +6690,8 @@ final class DiskCache {
     var totalBytes: Int64 { locked { totalCached } }
     var count: Int { locked { index.count } }
 
-    /// 超出上限才删最久没用的，keepKey（正在播）不删。
-    /// 封面不再调这个（见 CoverImage）：封面缓存了别动，
-    /// 只在她手动点清除时清。歌曲按她设的上限走。
+    /// 超出上限才删最久没用的，keepKey（正在播/刚存的）不删。
+    /// 歌曲和封面都按她设的同一个上限走。
     func prune(limitBytes: Int64, keepKey: String? = nil) {
         locked {
             var total = totalCached
@@ -8581,6 +8587,10 @@ final class AppState: ObservableObject {
         player.cacheLimitBytes = { [weak self] in
             Int64((self?.cacheGB ?? 2) * 1_000_000_000)
         }
+        // 封面缓存上限同歌曲
+        DiskCache.cover.limitBytesProvider = { [weak self] in
+            Int64((self?.cacheGB ?? 2) * 1_000_000_000)
+        }
         player.shouldAutoDownload = { [weak self] in self?.autoDownload ?? true }
         if !uid.isEmpty {
             // 云端拉取等首帧画完再跑，不和启动渲染抢主线程，
@@ -8738,8 +8748,11 @@ final class AppState: ObservableObject {
     }
 
     func applyCacheLimit() {
-        player.songCache.prune(limitBytes: Int64(cacheGB * 1_000_000_000),
+        let limit = Int64(cacheGB * 1_000_000_000)
+        player.songCache.prune(limitBytes: limit,
                                keepKey: player.current?.key)
+        // 封面缓存上限同歌曲，改上限时一起清到上限内
+        coverCache.prune(limitBytes: limit)
         save()
     }
 
