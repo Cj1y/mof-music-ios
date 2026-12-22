@@ -1777,7 +1777,8 @@ struct MontagePlayerView: View {
     @State private var anchorDate = Date()
 
     private var currentLine: LyricLine? {
-        player.lyrics.last { $0.time <= clock.time }
+        // 蒙太奇歌词提前 0.2 秒：整句和逐词都早一拍
+        player.lyrics.last { $0.time <= clock.time + 0.2 }
     }
     private var lineEnd: Double {
         guard let line = currentLine,
@@ -2153,9 +2154,10 @@ struct MontagePlayerView: View {
         // 逐帧跟唱 + 镜头：句内进度推近、横移、轻转，
         // 幅度按剩余空隙收窄，整句不出安全边距（照网页 redCamTarget）
         TimelineView(.animation(minimumInterval: 1.0 / 120.0)) { ctx in
-            let now = player.isPlaying
+            // 提前 0.2 秒 + 120 帧逐帧推时间，衔接自然
+            let now = (player.isPlaying
                 ? anchorTime + ctx.date.timeIntervalSince(anchorDate)
-                : clock.time
+                : clock.time) + 0.2
             let p: Double = {
                 guard line != nil else {
                     let first = player.lyrics.first?.time ?? 4
@@ -2180,7 +2182,12 @@ struct MontagePlayerView: View {
             MontageFlowLayout(align: align,
                               spacingX: vh * 2.2, spacingY: vh * 0.6) {
                 ForEach(Array(toks.enumerated()), id: \.offset) { i, tk in
-                    let shown = now + 0.05 >= times[i]
+                    let shown = now >= times[i]
+                    // 120 帧逐帧衔接：词到点前 0.12 秒
+                    // 淡入放大，不一帧硬蹦
+                    let reveal = min(1, max(0,
+                        (now - (times[i] - 0.12)) / 0.12))
+                    let ease = reveal * reveal * (3 - 2 * reveal)
                     let h1 = montageHash(seq * 37 + i * 11 + 3)
                     let h2 = montageHash(seq * 53 + i * 17 + 7)
                     let size = wordSize(tk.text, h1: h1, h2: h2, vh: vh)
@@ -2197,12 +2204,9 @@ struct MontagePlayerView: View {
                         .offset(y: (h2 - 0.5) * 5 * vh)
                         .rotationEffect(.degrees((h1 - 0.5) * 3),
                                         anchor: UnitPoint(x: 0.5, y: 0.6))
-                        .opacity(shown ? 1 : 0)
-                        .scaleEffect(shown ? 1 : 0.55,
+                        .opacity(ease)
+                        .scaleEffect(0.55 + 0.45 * ease,
                                      anchor: UnitPoint(x: 0.5, y: 0.6))
-                        .animation(.timingCurve(0.16, 1.35, 0.3, 1,
-                                                duration: 0.34),
-                                   value: shown)
                 }
             }
             .padding(.horizontal, max(30, geo.size.width * 0.05))
