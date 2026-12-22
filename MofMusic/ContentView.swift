@@ -2119,11 +2119,8 @@ struct HomeView: View {
                         PageTitleRow(title: "主页") {
                             withAnimation { proxy.scrollTo("top", anchor: .top) }
                         } menu: {
-                            // 主页整页跟账号走，右上头像也摆当前账号
-                            if let account = state.activeAccount {
-                                AccountAvatarView(account: account,
-                                                  size: 38)
-                            }
+                            // 主页右上角不摆头像（她 2026-12-23 定）
+                            EmptyView()
                         }
                         .id("top")
                         if state.homeMode == "推荐" {
@@ -9327,7 +9324,14 @@ final class VoiceInput: ObservableObject {
             return "好，下一首"
         }
         let lower = heard.lowercased()
-        if lower.contains("emo") || heard.contains("说唱") {
+        for genre in ["旋律说唱", "摇滚", "民谣", "电子", "爵士",
+                      "古风", "粤语歌", "英文歌", "韩语歌",
+                      "日语歌", "情歌", "纯音乐", "钢琴曲",
+                      "说唱", "饶舌"]
+        where heard.contains(genre) {
+            return "来点" + genre
+        }
+        if lower.contains("emo") || lower.contains("rap") {
             return "来点说唱"
         }
         if heard.contains("惬意") || heard.contains("随便") {
@@ -10370,6 +10374,9 @@ enum VoiceCommand {
         // 风格/心情来点歌本地组队列播，不问大模型、
         // 不开搜索页：播一首，其余进播放列表
         let genreMood = ["旋律说唱", "emo", "说唱", "rap",
+                         "饶舌", "摇滚", "民谣", "电子", "爵士",
+                         "古风", "粤语歌", "英文歌", "韩语歌",
+                         "日语歌", "情歌", "纯音乐", "钢琴曲",
                          "惬意", "随便来点", "轻松", "舒缓"]
         if genreMood.contains(where: {
             cmd.lowercased().contains($0.lowercased())
