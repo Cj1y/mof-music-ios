@@ -2463,7 +2463,7 @@ return ""
     private static let lyricLock = NSLock()
 
     private static func lyricCacheKey(_ song: Song) -> String {
-        // v2：旧缓存存的是没逐字的逐行版，换版重拿逐字
+        // v2：旧缓存存的是没逐字的逐行版，换版重拿逐字版
         song.key + "|" + sourceSignature + "|lyricv2"
     }
 
