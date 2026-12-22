@@ -10066,6 +10066,13 @@ private struct VoiceWaveformView: View {
 
 struct AccountsView: View {
     @EnvironmentObject var state: AppState
+    /// 还没加过的平台才摆添加入口：已经加了的
+    /// 下面不再显示，退出该账号后入口再出来
+    private var addablePlatforms: [String] {
+        MusicSource.all.filter { platform in
+            !state.accounts.contains { $0.platform == platform }
+        }
+    }
     @State private var loginPlatform: String? = nil
     @State private var removeTarget: MusicAccount? = nil
     @State private var showSync = false
@@ -10109,8 +10116,9 @@ struct AccountsView: View {
                             }
                         }
                     }
+                    if !addablePlatforms.isEmpty {
                     group("添加账号") {
-                        ForEach(Array(MusicSource.all.enumerated()),
+                        ForEach(Array(addablePlatforms.enumerated()),
                                 id: \.element) { i, platform in
                             if i > 0 { divider }
                             Button { loginPlatform = platform } label: {
@@ -10128,6 +10136,7 @@ struct AccountsView: View {
                             }
                             .buttonStyle(.plain)
                         }
+                    }
                     }
                     VStack(spacing: 0) {
                         Button { showSync = true } label: {
