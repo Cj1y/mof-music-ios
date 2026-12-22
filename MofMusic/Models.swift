@@ -6266,6 +6266,34 @@ enum AppleDirect {
         return data
     }
 
+    /// Apple 没歌/播不了的原因，写清给她看，
+    /// 不只摆一句「播不了」：未授权、没会员、
+    /// 都不是就回 nil，上层再写别的可能。
+    static func unavailableReason() async -> String? {
+        switch authorizationStatus() {
+        case .denied, .restricted:
+            return "Apple Music 未授权，去「我的」账号里授权同步"
+        case .notDetermined:
+            return "Apple Music 还没授权，去「我的」账号里授权同步"
+        default:
+            break
+        }
+        let controller = SKCloudServiceController()
+        let caps: SKCloudServiceCapability? =
+            await callbackTimeout(seconds: 3, fallback: nil) {
+                done in
+                controller.requestCapabilities {
+                    caps, _ in done(caps)
+                }
+            }
+        withExtendedLifetime(controller) {}
+        if let caps,
+           !caps.contains(.musicCatalogPlayback) {
+            return "Apple Music 没会员，播不了整首"
+        }
+        return nil
+    }
+
     static func hans(_ s: String) -> String {
         let t = NSMutableString(string: s)
         CFStringTransform(t, nil, "Hant-Hans" as CFString, false)
@@ -8917,7 +8945,8 @@ final class Player: ObservableObject {
                 appleStarting = false
                 isPlaying = false
                 loading = false
-                message = "Apple Music 未授权"
+                message = await AppleDirect.unavailableReason()
+                    ?? "Apple Music 未授权，去「我的」账号里授权同步"
                 return
             }
             let system = MPMusicPlayerController.systemMusicPlayer
@@ -9038,7 +9067,10 @@ final class Player: ObservableObject {
             appleStarting = false
             isPlaying = false
             loading = false
-            message = "Apple Music 播不了这首"
+            // 失败原因写清：未授权/没会员先说，
+            // 都不是就是这首在账号地区播不了
+            message = await AppleDirect.unavailableReason()
+                ?? "Apple Music 播不了这首，账号地区可能没这首"
         }
     }
 

@@ -2389,9 +2389,31 @@ struct HomeView: View {
                 }
                 if mixes.isEmpty, !showLikedCard,
                    state.accountPlaylists.isEmpty,
-                   recommend.isEmpty {
-                    Color.clear
-                        .frame(width: 254, height: 386)
+                   recommend.isEmpty, appleCards.isEmpty {
+                    // Apple 没歌给提示并写清原因，
+                    // 不摆一片空白让她猜
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(loading || state.accountLoading
+                             ? "加载中"
+                             : AppleDirect.authorizationStatus()
+                                != .authorized
+                             ? "Apple Music 还没授权"
+                             : "Apple Music 没拿到歌")
+                            .font(.system(size: 17,
+                                          weight: .semibold))
+                            .foregroundStyle(G.ink)
+                        if !loading, !state.accountLoading {
+                            Text(AppleDirect.authorizationStatus()
+                                    != .authorized
+                                 ? "去「我的」账号里授权同步后显示"
+                                 : "检查网络，下拉刷新重试")
+                                .font(.subheadline)
+                                .foregroundStyle(G.inkSoft)
+                        }
+                    }
+                    .frame(width: 254, height: 386,
+                           alignment: .topLeading)
+                    .padding(.top, 8)
                 }
             }
             .padding(.horizontal, 16).padding(.bottom, 8)
@@ -4522,7 +4544,9 @@ struct SearchView: View {
                                                  }
                                              })
                             } else if !searching {
-                                Text("没找到，换个词试试")
+                                Text(source == "apple"
+                                     ? "Apple Music 没找到，或网络没通，换个词重试"
+                                     : "没找到，换个词试试")
                                     .font(.subheadline).foregroundStyle(G.inkSoft)
                                     .padding(.vertical, 20)
                             }
@@ -6938,11 +6962,15 @@ struct PlayerView: View {
                                        titleLine: 21.25, subLine: 16, spacing: 2)
                                 .padding(.leading, 22)
                                 .padding(.bottom, 122)
-                            if player.loading {
+                            if !player.message.isEmpty
+                                || player.loading {
                                 HStack {
                                     Spacer()
-                                    Text("加载中").font(.system(size: 13))
+                                    Text(player.message.isEmpty
+                                         ? "加载中" : player.message)
+                                        .font(.system(size: 13))
                                         .foregroundStyle(.white.opacity(0.72))
+                                        .multilineTextAlignment(.trailing)
                                 }
                                 .padding(.trailing, 22)
                                 .padding(.bottom, 122)
@@ -7525,8 +7553,11 @@ struct PlayerView: View {
             HStack(alignment: .center, spacing: 6) {
                 titleBlock(size: 16, sub: 12, titleLine: 20, subLine: 16,
                            spacing: 2)
-                if player.loading, !immersive {
-                    Text("加载中").font(.system(size: 13))
+                if (!player.message.isEmpty
+                    || player.loading), !immersive {
+                    Text(player.message.isEmpty
+                         ? "加载中" : player.message)
+                        .font(.system(size: 13))
                         .foregroundStyle(.white.opacity(0.72))
                 }
             }
@@ -7681,8 +7712,11 @@ struct PlayerView: View {
                                        subLine: 16, spacing: 2)
                                 .opacity(immersive ? 0 : 1)
                                 .offset(y: immersive && minimal ? 10 : 0)
-                            if player.loading, !immersive {
-                                Text("加载中").font(.system(size: 13))
+                            if (!player.message.isEmpty
+                                || player.loading), !immersive {
+                                Text(player.message.isEmpty
+                                     ? "加载中" : player.message)
+                                    .font(.system(size: 13))
                                     .foregroundStyle(.white.opacity(0.72))
                             }
                             if !minimal {
