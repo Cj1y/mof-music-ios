@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import MediaPlayer
+import StoreKit
 import UIKit
 import ImageIO
 import Intents
@@ -312,15 +313,18 @@ struct LyricLine: Identifiable, Hashable, Codable {
 
 // MARK: - 播放音源（设置里单选/多选，至少留一个）
 
-/// 网易云 / QQ音乐 / 酷狗 / 汽水 / 波点。默认五路都开；
+/// 网易云 / QQ音乐 / 酷狗 / 汽水 / 波点 / Apple Music。
+/// 默认六路都开；
 /// 关掉的源不参与搜歌、语音、播放匹配、封面和歌词匹配。
 /// 歌单本身（同步来的歌单、本地歌单）不删歌，播的时候
 /// 按这里选的源重新匹配同一首。
 enum MusicSource {
-    static let all = ["netease", "qq", "kugou", "qishui", "bodian"]
+    static let all = ["netease", "qq", "kugou", "qishui",
+                      "bodian", "apple"]
     static let names = ["netease": "网易云", "qq": "QQ音乐",
                         "kugou": "酷狗", "qishui": "汽水",
-                        "bodian": "波点", "kuwo": "酷我"]
+                        "bodian": "波点", "apple": "Apple Music",
+                        "kuwo": "酷我"]
     static func name(_ source: String) -> String { names[source] ?? source }
     private static let key = "selectedMusicSources"
 
@@ -338,7 +342,15 @@ enum MusicSource {
                 migrated = ["kugou"]
             }
         }
-        let clean = all.filter { migrated.contains($0) }
+        var clean = all.filter { migrated.contains($0) }
+        // Apple Music 是后加的第六路：老选择里没有它，
+        // 第一次见到默认开着；她手动关掉后记下，不再加回。
+        let appleKey = "appleSourceSeen"
+        if !UserDefaults.standard.bool(forKey: appleKey) {
+            UserDefaults.standard.set(true, forKey: appleKey)
+            if !clean.contains("apple") { clean.append("apple") }
+            clean = all.filter { clean.contains($0) }
+        }
         return clean.isEmpty ? all : clean
     }
 
@@ -1136,7 +1148,7 @@ return ""
             async let legacy = qqSearch(q, offset: offset, timeout: timeout)
             let (d, l) = await (direct, legacy)
             return Array(cleanSearchResults(mergeSongs(d, l), query: q).prefix(30))
-        case "kugou", "qishui", "bodian":
+        case "kugou", "qishui", "bodian", "apple":
             let hits = await ProviderAPI.search(source, q, offset: offset)
             return Array(cleanSearchResults(hits, query: q).prefix(30))
         case "kuwo":
@@ -1382,7 +1394,7 @@ return ""
 
     static func searchHome(source: String) async -> (chartName: String, chart: [Song], recommend: [Song]) {
         guard sourceEnabled(source) else { return ("排行", [], []) }
-        if ["kugou", "qishui", "bodian"].contains(source) {
+        if ["kugou", "qishui", "bodian", "apple"].contains(source) {
             return await ProviderAPI.searchHome(source)
         }
         let d = await get("/api/search-home?source=\(source)")
@@ -2024,7 +2036,7 @@ return ""
         let artist = firstArtist(song)
         var lanes: [(String, String)] = []
         for src in enabledSources
-        where src != song.source && src != "kugou" {
+        where src != song.source && src != "kugou" && src != "apple" {
             lanes.append(("\(title) \(artist)", src))
         }
         guard !lanes.isEmpty else { return nil }
@@ -2152,6 +2164,7 @@ return ""
         let now = Date()
         var fresh: [Song] = []
         for song in songs {
+            if song.source == "apple" { continue }
             if cachedPlayURLLocked(key: song.key) != nil { continue }
             if DiskCache.song.peekURL(for: song.key) != nil { continue }
             if let at = warmSeen[song.key], now.timeIntervalSince(at) < 300 { continue }
@@ -2322,6 +2335,9 @@ return ""
     }
 
     private static func rawPlayURL(song: Song) async -> URL? {
+        // Apple Music 没有音频地址，走系统播放器，
+        // 不许落到网易云分支拿它的编号去问地址
+        if song.source == "apple" { return nil }
         switch song.source {
         case "kugou", "qishui", "bodian":
             return await ProviderAPI.playURL(song)
@@ -6008,7 +6024,274 @@ enum QishuiAudioDecrypt {
     }
 }
 
-// MARK: 五平台统一入口（搜索/播放/歌词/歌单/收藏/登录）
+// MARK: - Apple Music（第六音源，老路：公开搜歌 + 系统播放器）
+//
+// 不走 MusicKit：那条要付费开发者后台按包名开通，免费自签
+// 开不了。这条靠她自己的会员和资料库授权：搜歌走公开目录
+// 拿编号，播放交给系统播放器按编号播，歌单同步读资料库
+// 歌单。拿不到音频地址，所以不能下载缓存；收藏写不回
+// Apple 资料库（那也要 MusicKit），本地收藏照旧。
+enum AppleDirect {
+    static func authorizationStatus() -> SKCloudServiceAuthorizationStatus {
+        SKCloudServiceController.authorizationStatus()
+    }
+
+    @discardableResult
+    static func requestAuthorization() async
+        -> SKCloudServiceAuthorizationStatus {
+        if authorizationStatus() == .authorized { return .authorized }
+        return await withCheckedContinuation { cont in
+            SKCloudServiceController.requestAuthorization {
+                cont.resume(returning: $0)
+            }
+        }
+    }
+
+    /// 她账号的地区。编号是按地区发的，别的地区的编号
+    /// 在她账号上可能播不了，所以搜歌先搜账号地区。
+    static func storefront() async -> String? {
+        let controller = SKCloudServiceController()
+        let code = await withCheckedContinuation {
+            (cont: CheckedContinuation<String?, Never>) in
+            controller.requestStorefrontCountryCode { code, _ in
+                cont.resume(returning: code)
+            }
+        }
+        withExtendedLifetime(controller) {}
+        if let code, !code.isEmpty { return code }
+        return Locale.current.region?.identifier
+    }
+
+    static func hans(_ s: String) -> String {
+        let t = NSMutableString(string: s)
+        CFStringTransform(t, nil, "Hant-Hans" as CFString, false)
+        return t as String
+    }
+
+    private static func song(from r: [String: Any],
+                             region: String) -> Song? {
+        guard (r["kind"] as? String) == "song",
+              let trackId = (r["trackId"] as? NSNumber)?.stringValue,
+              let title = r["trackName"] as? String, !title.isEmpty
+        else { return nil }
+        // 不能串流的（只有购买/试听）不摆，点了也播不了
+        if let streamable = (r["isStreamable"] as? NSNumber)?.boolValue,
+           !streamable { return nil }
+        let cover = (r["artworkUrl100"] as? String ?? "")
+            .replacingOccurrences(of: "100x100", with: "600x600")
+        return Song(key: "apple:\(trackId)", title: title,
+                    artist: r["artistName"] as? String ?? "",
+                    durationMs: (r["trackTimeMillis"] as? NSNumber)?
+                        .intValue ?? 0,
+                    cover: cover, source: "apple",
+                    remoteId: trackId, mediaMid: region)
+    }
+
+    private static func searchRegion(_ q: String,
+                                     region: String) async -> [Song] {
+        var comps = URLComponents(string: "https://itunes.apple.com/search")!
+        comps.queryItems = [
+            URLQueryItem(name: "term", value: q),
+            URLQueryItem(name: "media", value: "music"),
+            URLQueryItem(name: "entity", value: "song"),
+            URLQueryItem(name: "limit", value: "50"),
+            URLQueryItem(name: "country", value: region),
+        ]
+        guard let url = comps.url,
+              let (data, _) = try? await URLSession.shared.data(from: url),
+              let obj = (try? JSONSerialization.jsonObject(with: data))
+                as? [String: Any],
+              let results = obj["results"] as? [[String: Any]]
+        else { return [] }
+        return results.compactMap { song(from: $0, region: region) }
+    }
+
+    /// 先搜账号地区（编号能播）；账号地区没有才换港/台/美，
+    /// 播的时候再认资料库/账号地区同一首兜底。
+    static func search(_ q: String, offset: Int) async -> [Song] {
+        var regions: [String] = []
+        for r in [await storefront(), "HK", "TW", "US"] {
+            if let r, !r.isEmpty, !regions.contains(r) {
+                regions.append(r)
+            }
+        }
+        for region in regions {
+            let hits = await searchRegion(q, region: region)
+            if !hits.isEmpty {
+                return Array(hits.dropFirst(min(offset, hits.count)))
+            }
+        }
+        return []
+    }
+
+    /// 严格认同一首（歌名本体+歌手整名+版本+时长），
+    /// 给播放兜底和试播用。短歌名只要歌手整名对上也认：
+    /// 以前短歌名没时长一律不认，《晴天》这种永远播不了。
+    static func strictMatch(_ hits: [Song], title: String,
+                            artist: String,
+                            durationMs: Int) -> Song? {
+        let wantTitle = hans(title)
+        let cleanWant = API.cleanTitlePublic(wantTitle)
+        let mine = Set(API.artistTokens(hans(artist)))
+        var best: (Int, Song)? = nil
+        for hit in hits {
+            let hitTitle = hans(hit.title)
+            guard API.cleanTitlePublic(hitTitle) == cleanWant,
+                  API.versionMatches(hitTitle, wantTitle)
+            else { continue }
+            let theirs = Set(API.artistTokens(hans(hit.artist)))
+            let exact = !mine.intersection(theirs).isEmpty
+            let contain = mine.contains { a in
+                theirs.contains { b in
+                    min(a.count, b.count) >= 3
+                        && (a.contains(b) || b.contains(a))
+                }
+            }
+            guard exact || contain else { continue }
+            let score: Int
+            if durationMs > 0, hit.durationMs > 0 {
+                let limit = cleanWant.count <= 2 ? 4000 : 6000
+                let diff = abs(durationMs - hit.durationMs)
+                guard diff <= limit else { continue }
+                score = diff + (exact ? 0 : 2000)
+            } else {
+                guard exact else { continue }
+                score = 10000
+            }
+            if best == nil || score < best!.0 { best = (score, hit) }
+        }
+        return best?.1
+    }
+
+    /// 在账号地区严格认同一首，拿能播的编号
+    static func accountRegionMatch(title: String, artist: String,
+                                   durationMs: Int) async -> Song? {
+        guard let region = await storefront() else { return nil }
+        let primary = artist.components(separatedBy: "/").first?
+            .trimmingCharacters(in: .whitespaces) ?? artist
+        for term in ["\(title) \(primary)", "\(primary) \(title)",
+                     title] where !term.trimmingCharacters(
+                        in: .whitespaces).isEmpty {
+            let hits = await searchRegion(term, region: region)
+            if let hit = strictMatch(hits, title: title,
+                                     artist: artist,
+                                     durationMs: durationMs) {
+                return hit
+            }
+        }
+        return nil
+    }
+
+    static func searchHome() async -> (String, [Song], [Song]) {
+        let region = (await storefront() ?? "US").lowercased()
+        let address = "https://itunes.apple.com/\(region)/rss/topsongs/limit=25/json"
+        guard let url = URL(string: address),
+              let (data, _) = try? await URLSession.shared.data(from: url),
+              let obj = (try? JSONSerialization.jsonObject(with: data))
+                as? [String: Any],
+              let feed = obj["feed"] as? [String: Any],
+              let entries = feed["entry"] as? [[String: Any]]
+        else { return ("", [], []) }
+        func label(_ v: Any?) -> String {
+            (v as? [String: Any])?["label"] as? String ?? ""
+        }
+        var songs: [Song] = []
+        for e in entries {
+            let id = ((e["id"] as? [String: Any])?["attributes"]
+                as? [String: Any])?["im:id"] as? String ?? ""
+            let title = label(e["im:name"])
+            guard !id.isEmpty, !title.isEmpty else { continue }
+            let images = e["im:image"] as? [[String: Any]] ?? []
+            let cover = (images.last?["label"] as? String ?? "")
+                .replacingOccurrences(of: "55x55", with: "600x600")
+                .replacingOccurrences(of: "60x60", with: "600x600")
+                .replacingOccurrences(of: "170x170", with: "600x600")
+            songs.append(Song(key: "apple:\(id)", title: title,
+                              artist: label(e["im:artist"]),
+                              durationMs: 0, cover: cover,
+                              source: "apple", remoteId: id,
+                              mediaMid: region.uppercased()))
+        }
+        return ("Apple Music · 热门歌曲", songs, songs)
+    }
+
+    // MARK: 歌单同步（读资料库歌单）
+
+    private static func stableId(_ text: String) -> Int64 {
+        var hash: UInt64 = 1469598103934665603
+        for b in text.utf8 {
+            hash ^= UInt64(b)
+            hash = hash &* 1099511628211
+        }
+        return Int64(hash & 0x3FFF_FFFF_FFFF_FFFF)
+    }
+
+    static func playlists(account: MusicAccount) async -> [PlaylistInfo] {
+        guard authorizationStatus() == .authorized else { return [] }
+        let collections = MPMediaQuery.playlists().collections ?? []
+        return collections.compactMap { collection in
+            guard let playlist = collection as? MPMediaPlaylist,
+                  let name = playlist.name, !name.isEmpty
+            else { return nil }
+            let remoteId = String(playlist.persistentID)
+            let liked = name.contains("最爱") || name.contains("喜欢")
+                || name.lowercased().contains("favorite")
+            return PlaylistInfo(
+                id: stableId("apple:" + remoteId), name: name,
+                cover: "", count: collection.count, liked: liked,
+                source: "apple", remoteId: remoteId,
+                accountId: account.id, subtitle: "Apple Music")
+        }
+    }
+
+    static func playlistSongs(playlist: PlaylistInfo) async -> [Song] {
+        guard authorizationStatus() == .authorized,
+              let remoteId = playlist.remoteId,
+              let pid = UInt64(remoteId) else { return [] }
+        let collections = MPMediaQuery.playlists().collections ?? []
+        guard let found = collections.first(where: {
+            ($0 as? MPMediaPlaylist)?.persistentID == pid
+        }) else { return [] }
+        return found.items.map { song(from: $0) }
+    }
+
+    static func song(from item: MPMediaItem) -> Song {
+        let storeId = item.playbackStoreID
+        let remoteId = storeId.isEmpty
+            ? "lib:\(item.persistentID)" : storeId
+        return Song(key: "apple:\(remoteId)",
+                    title: item.title ?? "",
+                    artist: item.artist ?? "",
+                    durationMs: Int(item.playbackDuration * 1000),
+                    cover: "", source: "apple", remoteId: remoteId)
+    }
+
+    /// 资料库里严格同一首（歌名+歌手，繁简都认）
+    static func libraryMatch(title: String,
+                             artist: String) -> MPMediaItem? {
+        guard authorizationStatus() == .authorized else { return nil }
+        let wantTitle = API.cleanTitlePublic(hans(title))
+        let mine = Set(API.artistTokens(hans(artist)))
+        let items = MPMediaQuery.songs().items ?? []
+        return items.first { item in
+            guard API.cleanTitlePublic(hans(item.title ?? ""))
+                    == wantTitle else { return false }
+            let theirs = Set(API.artistTokens(hans(item.artist ?? "")))
+            return !mine.intersection(theirs).isEmpty
+        }
+    }
+
+    static func libraryItem(persistentID: UInt64) -> MPMediaItem? {
+        guard authorizationStatus() == .authorized else { return nil }
+        let query = MPMediaQuery.songs()
+        query.addFilterPredicate(MPMediaPropertyPredicate(
+            value: NSNumber(value: persistentID),
+            forProperty: MPMediaItemPropertyPersistentID))
+        return query.items?.first
+    }
+}
+
+// MARK: 六平台统一入口（搜索/播放/歌词/歌单/收藏/登录）
 
 enum ProviderAPI {
     static func search(_ source: String, _ q: String,
@@ -6021,6 +6304,8 @@ enum ProviderAPI {
             return await QishuiDirect.search(q, offset: offset, account: account)
         case "bodian":
             return await BodianDirect.search(q, offset: offset, account: account)
+        case "apple":
+            return await AppleDirect.search(q, offset: offset)
         default:
             return []
         }
@@ -6035,6 +6320,8 @@ enum ProviderAPI {
             return await QishuiDirect.searchHome(account: account)
         case "bodian":
             return await BodianDirect.searchHome(account: account)
+        case "apple":
+            return await AppleDirect.searchHome()
         default:
             return ("", [], [])
         }
@@ -6067,6 +6354,7 @@ enum ProviderAPI {
         case "kugou": return await KugouDirect.playlists(account: account)
         case "qishui": return await QishuiDirect.playlists(account: account)
         case "bodian": return await BodianDirect.playlists(account: account)
+        case "apple": return await AppleDirect.playlists(account: account)
         default: return []
         }
     }
@@ -6088,6 +6376,8 @@ enum ProviderAPI {
         case "bodian":
             return await BodianDirect.playlistSongs(
                 account: account, playlist: playlist)
+        case "apple":
+            return await AppleDirect.playlistSongs(playlist: playlist)
         default:
             return []
         }
@@ -6136,6 +6426,7 @@ enum ProviderAPI {
         case "kugou": return ["扫码登录", "短信登录", "Cookie 登录"]
         case "qishui": return ["扫码登录", "短信登录", "网页登录", "Cookie 登录"]
         case "bodian": return ["扫码登录", "Cookie 登录"]
+        case "apple": return ["授权同步"]
         default: return []
         }
     }
@@ -6912,6 +7203,11 @@ final class Player: ObservableObject {
     /// 上次补发系统播放信息的时间：补发最多几秒一次，
     /// 不每半秒重写一遍把岛刷闪。
     private var lastNowPlayingHeal = Date.distantPast
+    /// Apple Music 歌走系统播放器（没有音频地址给 AVPlayer）：
+    /// 正在用系统播放器时为 true，进度靠轮询同步回时钟，
+    /// 播完/被停靠轮询发现再走现有队列的下一首。
+    private var appleActive = false
+    private var applePollTask: Task<Void, Never>?
 
     init() {
         setupRemoteCommands()
@@ -6953,8 +7249,14 @@ final class Player: ObservableObject {
                     if wasHeadphone, self.isPlaying {
                         self.pausedByHeadphoneRemoval = true
                         self.avPlayer?.pause()
+                        if self.appleActive {
+                            MPMusicPlayerController
+                                .systemMusicPlayer.pause()
+                        }
                         self.isPlaying = false
-                        self.updateNowPlayingState()
+                        if !self.appleActive {
+                            self.updateNowPlayingState()
+                        }
                     }
                 case .newDeviceAvailable:
                     let nowHeadphone = AVAudioSession.sharedInstance()
@@ -6964,11 +7266,18 @@ final class Player: ObservableObject {
                     if nowHeadphone, self.pausedByHeadphoneRemoval,
                        self.current != nil {
                         self.pausedByHeadphoneRemoval = false
-                        try? AVAudioSession.sharedInstance()
-                            .setActive(true)
-                        self.avPlayer?.play()
+                        if self.appleActive {
+                            MPMusicPlayerController
+                                .systemMusicPlayer.play()
+                        } else {
+                            try? AVAudioSession.sharedInstance()
+                                .setActive(true)
+                            self.avPlayer?.play()
+                        }
                         self.isPlaying = true
-                        self.updateNowPlayingState()
+                        if !self.appleActive {
+                            self.updateNowPlayingState()
+                        }
                     }
                 default:
                     break
@@ -7033,7 +7342,8 @@ final class Player: ObservableObject {
     /// 整份重发系统播放信息（歌名歌手时长进度封面都在），
     /// 远程控制开关也顺手确认开着。
     private func republishNowPlaying() {
-        guard isPlaying, let song = current else { return }
+        // Apple 歌的系统信息归系统播放器管，不许覆盖
+        guard !appleActive, isPlaying, let song = current else { return }
         ensurePlaybackSession()
         let remote = MPRemoteCommandCenter.shared()
         remote.togglePlayPauseCommand.isEnabled = true
@@ -7051,7 +7361,7 @@ final class Player: ObservableObject {
     /// 拿来时没时长，真时长后到却没人补写），任一成立
     /// 就补发。几秒最多补一次，不刷岛。
     private func healNowPlaying() {
-        guard isPlaying, current != nil else { return }
+        guard !appleActive, isPlaying, current != nil else { return }
         let center = MPNowPlayingInfoCenter.default()
         guard let info = center.nowPlayingInfo else {
             if Date().timeIntervalSince(lastNowPlayingHeal) > 2 {
@@ -7244,6 +7554,16 @@ final class Player: ObservableObject {
                 self.loading = true
             }
         }
+        if song.source == "apple" {
+            startApple(song: song, token: token)
+            return
+        }
+        if appleActive {
+            // 切回其他源：停掉系统播放器，别两路一起响
+            appleActive = false
+            applePollTask?.cancel()
+            MPMusicPlayerController.systemMusicPlayer.pause()
+        }
         scheduleWatchdog(song: song, token: token)
         // 本地缓存优先、同步起播：点开立刻挂本地文件，
         // 不绕异步、不拿网络地址，断网也秒播
@@ -7324,6 +7644,7 @@ final class Player: ObservableObject {
     /// 地址拿不到时根本没人管，切歌就卡死在那。
     private func scheduleWatchdog(song: Song, token: Int) {
         watchdogTask?.cancel()
+        if song.source == "apple" { return }
         watchdogTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             guard let self, !Task.isCancelled, token == self.playToken,
@@ -7363,7 +7684,8 @@ final class Player: ObservableObject {
             }
         }
         let songs = idxs.map { queue[$0] }
-            .filter { songCache.peekURL(for: $0.key) == nil }
+            .filter { $0.source != "apple"
+                && songCache.peekURL(for: $0.key) == nil }
         guard !songs.isEmpty else { return }
         Task { await API.prefetchPlayURLs(songs) }
     }
@@ -7528,16 +7850,189 @@ final class Player: ObservableObject {
 
     private func handleEnded() {
         if mode == .single {
-            avPlayer?.seek(to: .zero)
-            avPlayer?.play()
+            if appleActive {
+                let system = MPMusicPlayerController.systemMusicPlayer
+                system.currentPlaybackTime = 0
+                system.play()
+            } else {
+                avPlayer?.seek(to: .zero)
+                avPlayer?.play()
+            }
             isPlaying = true
         } else {
             next(auto: true)
         }
     }
 
+    /// Apple Music 起播：先授权，再逐个候选试——
+    /// 歌自带的编号、资料库同一首、账号地区同一首的编号。
+    /// 每个候选都等系统真播起来并核对歌名，播错/播不了
+    /// 就换下一个，不让错歌接着响（搜《晴天》播成
+    /// 《回到过去》就是旧队列没停、编号又播不了）。
+    private func startApple(song: Song, token: Int) {
+        avPlayer?.pause()
+        applePollTask?.cancel()
+        Task { @MainActor in
+            let auth = await AppleDirect.requestAuthorization()
+            guard token == playToken else { return }
+            guard auth == .authorized else {
+                appleActive = false
+                isPlaying = false
+                loading = false
+                message = "Apple Music 未授权"
+                return
+            }
+            let system = MPMusicPlayerController.systemMusicPlayer
+            system.pause()
+            var tried = Set<String>()
+            // 候选一：歌自带编号（资料库歌可能是 lib: 开头）
+            // 候选二：资料库同一首  候选三：账号地区同一首
+            for attempt in 0..<3 {
+                guard token == playToken else { return }
+                let label: String
+                switch attempt {
+                case 0:
+                    if song.remoteId.hasPrefix("lib:"),
+                       let pid = UInt64(song.remoteId.dropFirst(4)),
+                       let item = AppleDirect.libraryItem(
+                           persistentID: pid) {
+                        label = "lib:\(pid)"
+                        guard tried.insert(label).inserted else { continue }
+                        system.setQueue(with: MPMediaItemCollection(
+                            items: [item]))
+                    } else if !song.remoteId.isEmpty {
+                        label = song.remoteId
+                        guard tried.insert(label).inserted else { continue }
+                        system.setQueue(with: [song.remoteId])
+                    } else { continue }
+                case 1:
+                    guard let item = AppleDirect.libraryMatch(
+                        title: song.title, artist: song.artist)
+                    else { continue }
+                    label = "lib:\(item.persistentID)"
+                    guard tried.insert(label).inserted else { continue }
+                    system.setQueue(with: MPMediaItemCollection(
+                        items: [item]))
+                default:
+                    guard let hit = await AppleDirect
+                        .accountRegionMatch(
+                            title: song.title, artist: song.artist,
+                            durationMs: song.durationMs)
+                    else { continue }
+                    label = hit.remoteId
+                    guard tried.insert(label).inserted else { continue }
+                    system.setQueue(with: [hit.remoteId])
+                }
+                let prepError = await withCheckedContinuation {
+                    (cont: CheckedContinuation<Error?, Never>) in
+                    system.prepareToPlay { cont.resume(returning: $0) }
+                }
+                guard token == playToken else { return }
+                if prepError != nil { continue }
+                system.play()
+                // 等真播起来并核对是这首
+                var verified = false
+                for _ in 0..<12 {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    guard token == playToken else { return }
+                    if system.playbackState == .playing,
+                       let nowTitle = system.nowPlayingItem?.title,
+                       API.cleanTitlePublic(
+                           AppleDirect.hans(nowTitle))
+                           == API.cleanTitlePublic(
+                               AppleDirect.hans(song.title)) {
+                        verified = true
+                        break
+                    }
+                    if system.playbackState == .stopped { break }
+                }
+                if verified {
+                    appleActive = true
+                    isPlaying = true
+                    loading = false
+                    message = ""
+                    if let d = system.nowPlayingItem?
+                        .playbackDuration, d > 0 {
+                        duration = d
+                    }
+                    startCompanions(song: song, token: token,
+                                    retrying: false)
+                    loadLyrics(song: song, token: token)
+                    warmAhead()
+                    pollApple(song: song, token: token)
+                    return
+                }
+                // 没播起来/播的不是这首：停掉换下一个候选
+                system.pause()
+            }
+            guard token == playToken else { return }
+            appleActive = false
+            isPlaying = false
+            loading = false
+            message = "Apple Music 播不了这首"
+        }
+    }
+
+    /// 系统播放器进度同步回时钟；播完（停了/换歌了）
+    /// 走现有队列下一首，单曲循环在 handleEnded 里。
+    private func pollApple(song: Song, token: Int) {
+        applePollTask?.cancel()
+        applePollTask = Task { @MainActor in
+            let system = MPMusicPlayerController.systemMusicPlayer
+            var heard = false
+            while !Task.isCancelled, token == playToken,
+                  appleActive, current?.key == song.key {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard token == playToken, appleActive else { return }
+                let state = system.playbackState
+                if state == .playing {
+                    heard = true
+                    isPlaying = true
+                    let t = system.currentPlaybackTime
+                    if t.isFinite, t >= 0 { currentTime = t }
+                    if let d = system.nowPlayingItem?
+                        .playbackDuration, d > 0 {
+                        duration = d
+                    }
+                    if currentTime > 0.3 { loading = false }
+                } else if state == .paused {
+                    if heard { isPlaying = false }
+                } else if state == .stopped, heard {
+                    appleActive = false
+                    handleEnded()
+                    return
+                }
+                // 播到尾巴系统还没停也算播完
+                if heard, duration > 0,
+                   currentTime >= duration - 0.6,
+                   state != .playing {
+                    appleActive = false
+                    handleEnded()
+                    return
+                }
+            }
+        }
+    }
+
     func toggle() {
         guard let song = current else { return }
+        if song.source == "apple" {
+            pausedByHeadphoneRemoval = false
+            let system = MPMusicPlayerController.systemMusicPlayer
+            if isPlaying {
+                system.pause()
+                isPlaying = false
+            } else if appleActive {
+                system.play()
+                isPlaying = true
+            } else {
+                retriedKeys.remove(song.key)
+                startCurrent()
+            }
+            QuickAction.refresh(isPlaying: isPlaying,
+                                hasCurrent: true)
+            return
+        }
         // 手动暂停/恢复了，摘耳机记的那笔作废，
         // 不许戴上时又自己响/自己停
         pausedByHeadphoneRemoval = false
@@ -7613,6 +8108,12 @@ final class Player: ObservableObject {
         pendingSeekTarget = target
         pendingSeekUntil = Date().addingTimeInterval(2.5)
         clock.seekSerial += 1
+        if current?.source == "apple", appleActive {
+            MPMusicPlayerController.systemMusicPlayer
+                .currentPlaybackTime = target
+            currentTime = target
+            return
+        }
         avPlayer?.seek(to: CMTime(seconds: target, preferredTimescale: 600),
                        toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
             Task { @MainActor in
@@ -7691,7 +8192,7 @@ final class Player: ObservableObject {
         return (lyric, "\(song.title) · \(song.artist)")
     }
     private func updateLockLyric() {
-        guard let song = current else { return }
+        guard !appleActive, let song = current else { return }
         let lyric = lockLyricText
         guard lyric != lockLyricLine else { return }
         lockLyricLine = lyric
@@ -7717,6 +8218,7 @@ final class Player: ObservableObject {
     }
 
     private func updateNowPlaying(song: Song) {
+        if appleActive || song.source == "apple" { return }
         let (lockTitle, lockArtist) = lockTitleArtist(song: song)
         lockLyricLine = lockLyricText
         var info: [String: Any] = [
@@ -8422,6 +8924,7 @@ final class Player: ObservableObject {
     }
 
     private func updateNowPlayingState() {
+        if appleActive { return }
         guard var info = MPNowPlayingInfoCenter.default().nowPlayingInfo else {
             // 信息没了就整份补发（暂停状态也补，岛上摆暂停），
             // 以前直接放弃，暂停再继续也上不了岛
@@ -8467,6 +8970,8 @@ final class AppState: ObservableObject {
     @Published var searchHistory: [String] = []
     @Published var cacheGB: Double = 2          // 歌曲缓存上限默认 2G，1-5 或自定义
     @Published var cacheCustom: Bool = false
+    @Published var coverCacheGB: Double = 2     // 封面缓存上限单独设，1-5 或自定义
+    @Published var coverCacheCustom: Bool = false
     // 默认预设（她 2026-12-18 定的）：没选过就按这些，选过记住选择
     @Published var songCoverOn: Bool = true     // 歌单内歌曲封面默认开
     // 收藏到歌单：存目标歌单 id，导入/自建/Mof歌单都可选；
@@ -8587,9 +9092,9 @@ final class AppState: ObservableObject {
         player.cacheLimitBytes = { [weak self] in
             Int64((self?.cacheGB ?? 2) * 1_000_000_000)
         }
-        // 封面缓存上限同歌曲
+        // 封面缓存上限单独一个数，不跟歌曲共用
         DiskCache.cover.limitBytesProvider = { [weak self] in
-            Int64((self?.cacheGB ?? 2) * 1_000_000_000)
+            Int64((self?.coverCacheGB ?? 2) * 1_000_000_000)
         }
         player.shouldAutoDownload = { [weak self] in self?.autoDownload ?? true }
         if !uid.isEmpty {
@@ -8751,7 +9256,11 @@ final class AppState: ObservableObject {
         let limit = Int64(cacheGB * 1_000_000_000)
         player.songCache.prune(limitBytes: limit,
                                keepKey: player.current?.key)
-        // 封面缓存上限同歌曲，改上限时一起清到上限内
+        save()
+    }
+
+    func applyCoverCacheLimit() {
+        let limit = Int64(coverCacheGB * 1_000_000_000)
         coverCache.prune(limitBytes: limit)
         save()
     }
@@ -8884,6 +9393,8 @@ final class AppState: ObservableObject {
         // 先抓快照，后台串行写，顺序不乱。
         let uid = uid, nickname = nickname, avatar = avatar
         let cacheGB = cacheGB, cacheCustom = cacheCustom
+        let coverCacheGB = coverCacheGB
+        let coverCacheCustom = coverCacheCustom
         let songCoverOn = songCoverOn, favTarget = favTarget
         let homeMode = homeMode, homeStyle = homeStyle
         let playerStyle = playerStyle, landStyle = landStyle
@@ -8901,6 +9412,8 @@ final class AppState: ObservableObject {
             d.set(avatar, forKey: "avatar")
             d.set(cacheGB, forKey: "cacheGB")
             d.set(cacheCustom, forKey: "cacheCustom")
+            d.set(coverCacheGB, forKey: "coverCacheGB")
+            d.set(coverCacheCustom, forKey: "coverCacheCustom")
             d.set(songCoverOn, forKey: "songCoverOn")
             d.set(favTarget, forKey: "favTarget")
             d.set(homeMode, forKey: "homeMode")
@@ -8961,6 +9474,11 @@ final class AppState: ObservableObject {
         let gb = d.double(forKey: "cacheGB")
         cacheGB = gb > 0 ? gb : 2
         cacheCustom = d.bool(forKey: "cacheCustom")
+        // 封面单独上限：没单独设过就先跟歌曲那个数一样，
+        // 不因为升级把已有封面缓存突然清掉
+        let coverGB = d.double(forKey: "coverCacheGB")
+        coverCacheGB = coverGB > 0 ? coverGB : cacheGB
+        coverCacheCustom = d.bool(forKey: "coverCacheCustom")
         // 没存过就用默认预设，存过才用她的选择
         songCoverOn = d.object(forKey: "songCoverOn") as? Bool ?? true
         favTarget = d.string(forKey: "favTarget") ?? "mof"
@@ -8997,6 +9515,8 @@ final class AppState: ObservableObject {
         if !["经典", "极简"].contains(playerStyle) { playerStyle = "经典" }
         if !["跟随", "空间", "蒙太奇"].contains(landStyle) { landStyle = "跟随" }
         if !cacheGB.isFinite || cacheGB <= 0 || cacheGB > 20 { cacheGB = 2 }
+        if !coverCacheGB.isFinite || coverCacheGB <= 0
+            || coverCacheGB > 20 { coverCacheGB = cacheGB }
     }
 
     /// 设置里勾选播放音源：至少留一个，改完清旧源缓存、

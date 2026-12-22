@@ -3792,6 +3792,7 @@ struct SettingsView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
     @State private var customText = ""
+    @State private var coverCustomText = ""
     @State private var statsTick = 0
     @State private var appleStatus = ""
     @State private var appleBusy = false
@@ -3832,7 +3833,7 @@ struct SettingsView: View {
                               selected: state.homeStyle) { state.homeStyle = $0; state.persist() }
                 }
 
-                settingsGroup("灵动岛") {
+                settingsGroup("更多") {
                     Toggle("灵动岛团子", isOn: $state.islandMascotOn)
                         .font(.system(size: 17))
                         .onChange(of: state.islandMascotOn) { _ in
@@ -3942,6 +3943,34 @@ struct SettingsView: View {
                                 Button("确定") {
                                     if let v = Double(customText), v >= 0.1, v <= 20 {
                                         state.cacheGB = v; state.applyCacheLimit(); statsTick += 1
+                                    }
+                                }.font(.system(size: 17))
+                            }.settingsRow()
+                        }
+                        rowDivider
+                        Menu {
+                            coverCacheOption("1G", 1); coverCacheOption("2G", 2)
+                            coverCacheOption("3G", 3); coverCacheOption("4G", 4)
+                            coverCacheOption("5G", 5); coverCacheOption("自定义", -1)
+                        } label: {
+                            HStack {
+                                Text("封面缓存上限").font(.system(size: 17)).foregroundStyle(G.ink)
+                                Spacer()
+                                Text(state.coverCacheCustom ? "自定义" : "\(Int(state.coverCacheGB))G")
+                                    .font(.system(size: 17)).foregroundStyle(G.inkSoft)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(G.inkFaint)
+                            }.settingsRow()
+                        }
+                        if state.coverCacheCustom {
+                            rowDivider
+                            HStack {
+                                TextField("自定义 GB", text: $coverCustomText).keyboardType(.decimalPad)
+                                    .font(.system(size: 17))
+                                Button("确定") {
+                                    if let v = Double(coverCustomText), v >= 0.1, v <= 20 {
+                                        state.coverCacheGB = v; state.applyCoverCacheLimit(); statsTick += 1
                                     }
                                 }.font(.system(size: 17))
                             }.settingsRow()
@@ -4094,17 +4123,18 @@ struct SettingsView: View {
             guard exactArtist || containArtist else { return nil }
             let streamable = (r["isStreamable"] as? NSNumber)?
                 .boolValue ?? true
+            if !streamable { return nil }
             let dur = (r["trackTimeMillis"] as? NSNumber)?.intValue ?? 0
             if target.durationMs > 0, dur > 0 {
                 let limit = cleanWant.count <= 2 ? 4000 : 6000
                 let diff = abs(target.durationMs - dur)
                 guard diff <= limit else { return nil }
                 return diff + (exactArtist ? 0 : 2000)
-                    + (streamable ? 0 : 500)
             }
-            // 一边没时长：歌手整名对上、歌名不短才认
-            guard exactArtist, cleanWant.count > 2 else { return nil }
-            return 10000 + (streamable ? 0 : 500)
+            // 一边没时长：歌手整名对上就认，短歌名也认
+            // （以前短歌名不认，《晴天》永远播不了）
+            guard exactArtist else { return nil }
+            return 10000
         }
         func pickApple(_ results: [[String: Any]]) -> [String: Any]? {
             results.compactMap { r in
@@ -4188,10 +4218,10 @@ struct SettingsView: View {
 
             if player.isPlaying { player.toggle() }
             let system = MPMusicPlayerController.systemMusicPlayer
-            // 先停掉系统原来的队列再换歌：编号在她账号地区
+            // 先暂停系统原来的队列再换歌：编号在她账号地区
             // 播不了时，系统会接着播原来的歌，看着像播错歌
             // （搜《晴天》播成《回到过去》就是这样）。
-            system.stop()
+            system.pause()
             system.setQueue(with: [trackId])
             lines.append("播放：加载中"); show()
             let prepError = await withCheckedContinuation {
@@ -4232,7 +4262,36 @@ struct SettingsView: View {
                              + (same ? "" : "（和选的不一样，已停）"))
                 // 播的不是选的就停掉，不让错歌接着响
                 if !same, system.playbackState == .playing {
-                    system.stop()
+                    system.pause()
+                }
+            }
+            // 编号播不了/播错：资料库有同一首就播资料库那份
+            let playingRight = system.playbackState == .playing
+                && API.cleanTitlePublic(
+                    hans(system.nowPlayingItem?.title ?? ""))
+                    == cleanWant
+            if !playingRight,
+               let item = AppleDirect.libraryMatch(
+                   title: target.title, artist: target.artist) {
+                system.setQueue(with: MPMediaItemCollection(
+                    items: [item]))
+                let libError = await withCheckedContinuation {
+                    (cont: CheckedContinuation<Error?, Never>) in
+                    system.prepareToPlay {
+                        cont.resume(returning: $0)
+                    }
+                }
+                if libError == nil {
+                    system.play()
+                    for _ in 0..<10 {
+                        try? await Task.sleep(
+                            nanoseconds: 500_000_000)
+                        if system.playbackState == .playing {
+                            break
+                        }
+                    }
+                    lines[lines.count - 1] =
+                        "播放：\(system.playbackState == .playing ? "正在播放（资料库）" : "已停止")"
                 }
             }
             show()
@@ -4285,6 +4344,21 @@ struct SettingsView: View {
             statsTick += 1
         } label: {
             if (value < 0 && state.cacheCustom) || (!state.cacheCustom && state.cacheGB == value) {
+                Label(title, systemImage: "checkmark")
+            } else {
+                Text(title)
+            }
+        }
+    }
+
+    private func coverCacheOption(_ title: String, _ value: Double) -> some View {
+        Button {
+            if value < 0 { state.coverCacheCustom = true }
+            else { state.coverCacheCustom = false; state.coverCacheGB = value; state.applyCoverCacheLimit() }
+            statsTick += 1
+        } label: {
+            if (value < 0 && state.coverCacheCustom)
+                || (!state.coverCacheCustom && state.coverCacheGB == value) {
                 Label(title, systemImage: "checkmark")
             } else {
                 Text(title)
@@ -8420,6 +8494,8 @@ enum VoiceCommand {
                                     ("酷狗音乐", "kugou"), ("酷狗", "kugou"),
                                     ("汽水音乐", "qishui"), ("汽水", "qishui"),
                                     ("波点音乐", "bodian"), ("波点", "bodian"),
+                                    ("Apple Music", "apple"),
+                                    ("苹果音乐", "apple"), ("苹果", "apple"),
                                     ("酷我音乐", "kuwo"), ("酷我", "kuwo")]
             where cmd.hasPrefix(lead + alias) {
                 var rest = String(cmd.dropFirst(lead.count + alias.count))
@@ -8467,6 +8543,8 @@ enum VoiceCommand {
             ("酷狗音乐", "kugou"), ("酷狗", "kugou"),
             ("汽水音乐", "qishui"), ("汽水", "qishui"),
             ("波点音乐", "bodian"), ("波点", "bodian"),
+            ("Apple Music", "apple"), ("苹果音乐", "apple"),
+            ("苹果", "apple"),
             ("酷我音乐", "kuwo"), ("酷我", "kuwo")]
         var cmdBody = cmd
         for lead in ["用", "在", ""] {
@@ -9721,7 +9799,9 @@ struct LoginSheet: View {
                     }
                     .pickerStyle(.segmented)
                     .onChange(of: method) { _ in start() }
-                    if method.contains("扫码") {
+                    if platform == "apple" {
+                        appleArea
+                    } else if method.contains("扫码") {
                         qrArea
                     } else if method == "短信登录" {
                         smsArea
@@ -9758,6 +9838,30 @@ struct LoginSheet: View {
                 }
             }
             .onDisappear { pollTask?.cancel() }
+        }
+    }
+    @ViewBuilder private var appleArea: some View {
+        VStack(spacing: 14) {
+            Button(busy ? "授权中…" : "授权同步") {
+                Task {
+                    busy = true
+                    let auth = await AppleDirect.requestAuthorization()
+                    busy = false
+                    if auth == .authorized {
+                        state.addAccount(MusicAccount(
+                            id: "apple:library", platform: "apple",
+                            userId: "library", nickname: "Apple Music",
+                            avatar: "", cookies: [:]))
+                        dismiss()
+                    } else {
+                        error = "没授权，歌单同步不了"
+                    }
+                }
+            }
+            .disabled(busy)
+            .font(.system(size: 16, weight: .semibold))
+            .frame(maxWidth: .infinity).frame(height: 50)
+            .systemGlassButton(prominent: true)
         }
     }
     @ViewBuilder private var qrArea: some View {
