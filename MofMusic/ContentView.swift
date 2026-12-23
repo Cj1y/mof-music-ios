@@ -7572,9 +7572,11 @@ struct PlayerView: View {
                         .systemGlassButton()
                         Menu {
                             // 更多里不放三种播放模式，模式点旁边
-                            // 那个按钮切换；定时关闭和音质选择子菜单打勾，
-                            // 不加倍速
-                            Menu("定时关闭") {
+                            // 那个按钮切换。定时和音质不做二级
+                            // 子菜单，直接平铺分组：二级菜单会
+                            // 和一级文字重叠闪烁。打勾用固定
+                            // 占位，文字不跳。不加倍速。
+                            Section("定时关闭") {
                                 ForEach([10, 15, 30, 45, 60],
                                         id: \.self) { min in
                                     Button {
@@ -7583,14 +7585,9 @@ struct PlayerView: View {
                                         state.showToast(
                                             "\(min) 分钟后暂停")
                                     } label: {
-                                        if let d = player.sleepDeadline,
-                                           abs(d.timeIntervalSinceNow
-                                               - Double(min * 60)) < 90 {
-                                            Label("\(min) 分钟后",
-                                                  systemImage: "checkmark")
-                                        } else {
-                                            Text("\(min) 分钟后")
-                                        }
+                                        Text((sleepSelected(min)
+                                              ? "✓ " : "　 ")
+                                             + "\(min) 分钟后")
                                     }
                                 }
                                 if player.sleepDeadline != nil {
@@ -7602,7 +7599,7 @@ struct PlayerView: View {
                                     }
                                 }
                             }
-                            Menu("音质选择") {
+                            Section("音质选择") {
                                 ForEach(AudioQuality.allCases,
                                         id: \.self) { q in
                                     Button {
@@ -7612,13 +7609,10 @@ struct PlayerView: View {
                                         state.showToast(
                                             "音质：\(q.rawValue)")
                                     } label: {
-                                        if state.audioQuality
-                                            == q.rawValue {
-                                            Label(q.rawValue,
-                                                  systemImage: "checkmark")
-                                        } else {
-                                            Text(q.rawValue)
-                                        }
+                                        Text((state.audioQuality
+                                              == q.rawValue
+                                              ? "✓ " : "　 ")
+                                             + q.rawValue)
                                     }
                                 }
                             }
@@ -7709,6 +7703,13 @@ struct PlayerView: View {
                 state.showToast("没找到艺人")
             }
         }
+    }
+
+    /// 定时关闭哪一档正生效：更多菜单打勾用
+    private func sleepSelected(_ minutes: Int) -> Bool {
+        guard let d = player.sleepDeadline else { return false }
+        return abs(d.timeIntervalSinceNow
+                   - Double(minutes * 60)) < 90
     }
 
     /// 更多里查看专辑：直接跳这首歌所在的那张专辑，
