@@ -1690,7 +1690,8 @@ struct FavoritePlaylistPicker: View {
 /// 分享链接：好友/朋友圈点开是网页在线播放页，
 /// 直接听这一首，像网易云分享页那样
 func songShareURL(_ song: Song) -> URL {
-    // 干净短链接：不带一串参数，微信不会判注入。
+    // 干净短链接走 pages.dev：不带一串参数，
+    // xyz 卡片微信发不出，换这个域名试。
     // 网易云/QQ 服务端按编号查歌名歌手封面；
     // 其他源把歌名歌手时长编码进路径一段。
     let id = song.remoteId.addingPercentEncoding(
@@ -1707,8 +1708,8 @@ func songShareURL(_ song: Song) -> URL {
             .replacingOccurrences(of: "=", with: "")
         path += "/\(b64)"
     }
-    return URL(string: "https://mmmmmof.xyz" + path)
-        ?? URL(string: "https://mmmmmof.xyz/")!
+    return URL(string: "https://mof-music.pages.dev" + path)
+        ?? URL(string: "https://mof-music.pages.dev/")!
 }
 
 /// 分享面板左上角图标用歌曲封面，没有封面用 Mof Logo，
@@ -1815,7 +1816,7 @@ func presentSongShare(_ song: Song) {
                                       with: "https://")
             let urlText = coverHTTPS.hasPrefix("https://")
                 ? coverHTTPS
-                : "https://mmmmmof.xyz/mof-logo.png"
+                : "https://mof-music.pages.dev/mof-logo.png"
             if let url = URL(string: urlText) {
                 var req = URLRequest(url: url)
                 req.timeoutInterval = 3
