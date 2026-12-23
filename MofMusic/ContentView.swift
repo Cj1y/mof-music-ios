@@ -5726,6 +5726,63 @@ struct SheetTopCornerRadius: ViewModifier {
 /// 封面页点按带位置（全屏坐标）：双击判定要分近处/远处第二下。
 /// iOS 17+ 用系统 SpatialTapGesture；老系统拿不到位置，
 /// 传 nil，判定按近处算（双击收藏照常，远处区分不了）。
+/// 播放列表三点更多按钮：系统原生玻璃钮 + 原生 UIMenu。
+/// 菜单只在快照（当前歌/音质/定时）变了才重建，页面
+/// 怎么重画都不碰已打开的菜单，文字不闪不重影不跳。
+struct QueueMoreButton: UIViewRepresentable {
+    let snapshot: String
+    let makeMenu: () -> UIMenu
+
+    final class Coordinator {
+        var snapshot = ""
+    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIButton {
+        let button = UIButton(type: .system)
+        var config: UIButton.Configuration
+#if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            config = .glass()
+        } else {
+            config = .plain()
+            config.background.backgroundColor =
+                .tertiarySystemFill
+        }
+#else
+        config = .plain()
+        config.background.backgroundColor = .tertiarySystemFill
+#endif
+        config.cornerStyle = .capsule
+        config.image = UIImage(
+            systemName: "ellipsis",
+            withConfiguration: UIImage.SymbolConfiguration(
+                pointSize: 17, weight: .semibold))
+        config.contentInsets = .zero
+        button.configuration = config
+        button.tintColor = .label
+        button.showsMenuAsPrimaryAction = true
+        button.accessibilityLabel = "更多"
+        context.coordinator.snapshot = snapshot
+        button.menu = makeMenu()
+        return button
+    }
+
+    func updateUIView(_ button: UIButton, context: Context) {
+        // 快照没变就不重建菜单：打开期间文字全程不动
+        guard context.coordinator.snapshot != snapshot
+        else { return }
+        context.coordinator.snapshot = snapshot
+        button.menu = makeMenu()
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize,
+                      uiView: UIButton,
+                      context: Context) -> CGSize? {
+        CGSize(width: 48, height: 48)
+    }
+}
+
 struct CoverTapModifier: ViewModifier {
     var action: (CGPoint?) -> Void
     func body(content: Content) -> some View {
@@ -7570,81 +7627,20 @@ struct PlayerView: View {
                                 .frame(maxWidth: .infinity).frame(height: 48)
                         }
                         .systemGlassButton()
-                        Menu {
-                            // 更多里不放三种播放模式，模式点旁边
-                            // 那个按钮切换。定时和音质不做二级
-                            // 子菜单，直接平铺分组：二级菜单会
-                            // 和一级文字重叠闪烁。打勾用固定
-                            // 占位，文字不跳。不加倍速。
-                            Section("定时关闭") {
-                                ForEach([10, 15, 30, 45, 60],
-                                        id: \.self) { min in
-                                    Button {
-                                        player.setSleepTimer(
-                                            minutes: min)
-                                        state.showToast(
-                                            "\(min) 分钟后暂停")
-                                    } label: {
-                                        Text((sleepSelected(min)
-                                              ? "✓ " : "　 ")
-                                             + "\(min) 分钟后")
-                                    }
-                                }
-                                if player.sleepDeadline != nil {
-                                    Button("取消定时",
-                                           role: .destructive) {
-                                        player.setSleepTimer(
-                                            minutes: nil)
-                                        state.showToast("已取消定时")
-                                    }
-                                }
-                            }
-                            Section("音质选择") {
-                                ForEach(AudioQuality.allCases,
-                                        id: \.self) { q in
-                                    Button {
-                                        state.audioQuality = q.rawValue
-                                        state.persist()
-                                        API.clearSourceCaches()
-                                        state.showToast(
-                                            "音质：\(q.rawValue)")
-                                    } label: {
-                                        Text((state.audioQuality
-                                              == q.rawValue
-                                              ? "✓ " : "　 ")
-                                             + q.rawValue)
-                                    }
-                                }
-                            }
-                            if let song = player.current {
-                                Divider()
-                                Button("收藏到歌单") {
-                                    // 先收播放列表，收藏弹窗才摆得出来
-                                    showQueue = false
-                                    queueFavSong = song
-                                }
-                                Button("查看艺人") {
-                                    openQueueArtist(song)
-                                }
-                                Button("查看专辑") {
-                                    openQueueAlbum(song)
-                                }
-                                ShareLink(
-                                    item: songShareURL(song),
-                                    subject: Text(song.title),
-                                    message: Text(
-                                        "\(song.title) - \(song.artist)")) {
-                                    Text("分享")
-                                }
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis")
-                                .font(.system(size: 17,
-                                              weight: .semibold))
-                                .foregroundStyle(G.ink)
-                                .frame(width: 48, height: 48)
-                        }
-                        .systemGlassButton()
+                        // 更多用系统原生 UIMenu（UIKit），不用
+                        // SwiftUI Menu：SwiftUI 菜单内容跟着
+                        // 页面重画反复重建，打开/进二级时
+                        // 文字重影闪烁（她视频里那样）。原生
+                        // 菜单只在快照变了才重建，打开期间
+                        // 文字不动。音质/定时是折叠二级，
+                        // 点开才展开，不平铺（平铺太高要滚，
+                        // 滚动时玻璃菜单文字也重影）。
+                        QueueMoreButton(
+                            snapshot: "\(player.current?.key ?? "-")"
+                                + "|\(state.audioQuality)"
+                                + "|\(player.sleepDeadline?.timeIntervalSince1970 ?? 0)",
+                            makeMenu: { queueMoreMenu() })
+                            .frame(width: 48, height: 48)
                     }
                     .padding(.horizontal, 16).padding(.bottom, 10)
                 }
@@ -7710,6 +7706,92 @@ struct PlayerView: View {
         guard let d = player.sleepDeadline else { return false }
         return abs(d.timeIntervalSinceNow
                    - Double(minutes * 60)) < 90
+    }
+
+    /// 播放列表更多菜单（原生 UIMenu，折叠二级）：
+    /// 分享/查看专辑/查看艺人/收藏到歌单/音质选择/定时关闭。
+    /// 不放三种播放模式，模式点旁边按钮切换。
+    private func queueMoreMenu() -> UIMenu {
+        var items: [UIMenuElement] = []
+        if let song = player.current {
+            items.append(UIAction(title: "分享") { _ in
+                // 等菜单收完再弹分享面板，两个动画不叠
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.4) {
+                    guard let scene = UIApplication.shared
+                        .connectedScenes
+                        .compactMap({ $0 as? UIWindowScene })
+                        .first,
+                          let root = scene.windows.first(
+                            where: { $0.isKeyWindow })?
+                            .rootViewController
+                    else { return }
+                    var top = root
+                    while let presented = top
+                        .presentedViewController {
+                        top = presented
+                    }
+                    let vc = UIActivityViewController(
+                        activityItems: [
+                            "\(song.title) - \(song.artist)",
+                            songShareURL(song)],
+                        applicationActivities: nil)
+                    vc.popoverPresentationController?
+                        .sourceView = top.view
+                    top.present(vc, animated: true)
+                }
+            })
+            items.append(UIAction(title: "查看专辑") { _ in
+                openQueueAlbum(song)
+            })
+            items.append(UIAction(title: "查看艺人") { _ in
+                openQueueArtist(song)
+            })
+            let queueBinding = $showQueue
+            let favBinding = $queueFavSong
+            items.append(UIAction(title: "收藏到歌单") { _ in
+                // 先收播放列表，菜单收完再摆收藏弹窗
+                queueBinding.wrappedValue = false
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.4) {
+                    favBinding.wrappedValue = song
+                }
+            })
+        }
+        let qualityItems: [UIMenuElement] =
+            AudioQuality.allCases.map { q in
+                UIAction(
+                    title: q.rawValue,
+                    state: state.audioQuality == q.rawValue
+                        ? .on : .off) { _ in
+                    state.audioQuality = q.rawValue
+                    state.persist()
+                    API.clearSourceCaches()
+                    state.showToast("音质：\(q.rawValue)")
+                }
+            }
+        items.append(UIMenu(title: "音质选择",
+                            children: qualityItems))
+        var sleepItems: [UIMenuElement] =
+            [10, 15, 30, 45, 60].map { min in
+                UIAction(
+                    title: "\(min) 分钟后",
+                    state: sleepSelected(min) ? .on : .off) { _ in
+                    player.setSleepTimer(minutes: min)
+                    state.showToast("\(min) 分钟后暂停")
+                }
+            }
+        if player.sleepDeadline != nil {
+            sleepItems.append(UIAction(
+                title: "取消定时",
+                attributes: .destructive) { _ in
+                player.setSleepTimer(minutes: nil)
+                state.showToast("已取消定时")
+            })
+        }
+        items.append(UIMenu(title: "定时关闭",
+                            children: sleepItems))
+        return UIMenu(title: "", children: items)
     }
 
     /// 更多里查看专辑：直接跳这首歌所在的那张专辑，
