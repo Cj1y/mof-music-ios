@@ -1690,8 +1690,8 @@ struct FavoritePlaylistPicker: View {
 /// 分享链接：好友/朋友圈点开是网页在线播放页，
 /// 直接听这一首，像网易云分享页那样
 func songShareURL(_ song: Song) -> URL {
-    // 干净短链接走 pages.dev：不带一串参数，
-    // xyz 卡片微信发不出，换这个域名试。
+    // 干净短链接走 mmmmmof.us.ci：不带一串参数，
+    // 音频封面走我们服务器转发，微信卡片能发。
     // 网易云/QQ 服务端按编号查歌名歌手封面；
     // 其他源把歌名歌手时长编码进路径一段。
     let id = song.remoteId.addingPercentEncoding(
@@ -1708,8 +1708,8 @@ func songShareURL(_ song: Song) -> URL {
             .replacingOccurrences(of: "=", with: "")
         path += "/\(b64)"
     }
-    return URL(string: "https://mof-music.pages.dev" + path)
-        ?? URL(string: "https://mof-music.pages.dev/")!
+    return URL(string: "https://mmmmmof.us.ci" + path)
+        ?? URL(string: "https://mmmmmof.us.ci/")!
 }
 
 /// 复制兜底文字：歌名 - 歌手 加干净链接。
@@ -1799,6 +1799,12 @@ final class CopyCoverActivity: UIActivity {
 /// 弹分享面板：先拿封面（没有拿 Mof Logo）做面板图标，
 /// 拿不到也不挡分享，照样弹。
 func presentSongShare(_ song: Song) {
+    // 先后台打开一次分享页，把预览封面备进服务端缓存，
+    // 微信抓卡片时封面直接命中，不等源站慢慢下图。
+    Task.detached(priority: .utility) {
+        _ = try? await URLSession.shared.data(
+            from: songShareURL(song))
+    }
     Task { @MainActor in
         // 没封面的歌先按严格同歌找一张封面再分享，
         // 每条卡片都要有封面，不摆空图
@@ -1820,7 +1826,7 @@ func presentSongShare(_ song: Song) {
                                       with: "https://")
             let urlText = coverHTTPS.hasPrefix("https://")
                 ? coverHTTPS
-                : "https://mof-music.pages.dev/mof-logo.png"
+                : "https://mmmmmof.us.ci/mof-logo.png"
             if let url = URL(string: urlText) {
                 var req = URLRequest(url: url)
                 req.timeoutInterval = 3
