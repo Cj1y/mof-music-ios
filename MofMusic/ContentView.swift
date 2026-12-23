@@ -1584,6 +1584,20 @@ struct FavoritePlaylistPicker: View {
     let song: Song
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
+    // 我喜欢首数认当前账号/同步歌单那份真数，
+    // 不摆本地收藏那几首冒充（实际 1001 首摆成 1 首就是这个）
+    private var likedCount: Int {
+        if state.activeAccount != nil {
+            return max(state.accountLikedPlaylist?.count ?? 0,
+                       state.accountLikedSongs.count)
+        }
+        if let pl = state.likedPlaylist { return pl.count }
+        return state.favorites.count
+    }
+    private var inLiked: Bool {
+        state.accountLikedKeys.contains(song.key)
+            || state.favorites.contains { $0.key == song.key }
+    }
 
     var body: some View {
         NavigationStack {
@@ -1599,13 +1613,12 @@ struct FavoritePlaylistPicker: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("我喜欢的音乐")
                                     .foregroundStyle(G.ink)
-                                Text("\(state.favorites.count) 首")
+                                Text("\(likedCount) 首")
                                     .font(.system(size: 13))
                                     .foregroundStyle(G.inkFaint)
                             }
                             Spacer()
-                            if state.favorites.contains(
-                                where: { $0.key == song.key }) {
+                            if inLiked {
                                 Image(systemName: "checkmark")
                                     .foregroundStyle(G.blue)
                             }
@@ -1650,6 +1663,12 @@ struct FavoritePlaylistPicker: View {
             }
         }
         .presentationDetents([.medium, .large])
+        // 打开就拿最新：账号歌单/首数后台刷新，
+        // Mof歌单拉云端合并，弹窗里数字和打勾跟着变
+        .task {
+            state.refreshAccountDataIfStale()
+            await state.pullCloud()
+        }
     }
 }
 
@@ -1658,7 +1677,7 @@ struct FavoritePlaylistPicker: View {
 func songShareURL(_ song: Song) -> URL {
     var c = URLComponents()
     c.scheme = "https"
-    c.host = "mmmmmof.us.ci"
+    c.host = "mmmmmof.xyz"
     c.path = "/s/\(song.source)/\(song.remoteId)"
     c.queryItems = [
         URLQueryItem(name: "t", value: song.title),
@@ -1668,7 +1687,7 @@ func songShareURL(_ song: Song) -> URL {
                                   with: "https://")),
         URLQueryItem(name: "d", value: String(song.durationMs)),
     ]
-    return c.url ?? URL(string: "https://mmmmmof.us.ci/")!
+    return c.url ?? URL(string: "https://mmmmmof.xyz/")!
 }
 
 /// 分享面板左上角图标用歌曲封面，没有封面用 Mof Logo，
@@ -1707,6 +1726,16 @@ final class SongShareSource: NSObject, UIActivityItemSource {
 /// 拿不到也不挡分享，照样弹。
 func presentSongShare(_ song: Song) {
     Task { @MainActor in
+        // 没封面的歌先按严格同歌找一张封面再分享，
+        // 每条卡片都要有封面，不摆空图
+        var song = song
+        if song.cover.isEmpty {
+            let q = song.title + " " + song.artist
+            let hits = await API.search(q, source: song.source)
+            if let hit = hits.first(where: {
+                API.sameSong($0, as: song) && !$0.cover.isEmpty
+            }) { song.cover = hit.cover }
+        }
         var image: UIImage? = nil
         let coverKey = CoverMemory.normalize(song.cover)
         image = CoverMemory.cache.object(
@@ -1717,7 +1746,7 @@ func presentSongShare(_ song: Song) {
                                       with: "https://")
             let urlText = coverHTTPS.hasPrefix("https://")
                 ? coverHTTPS
-                : "https://mmmmmof.us.ci/mof-logo.png"
+                : "https://mmmmmof.xyz/mof-logo.png"
             if let url = URL(string: urlText) {
                 var req = URLRequest(url: url)
                 req.timeoutInterval = 3
@@ -3680,8 +3709,11 @@ struct HomeView: View {
                 likedSongs = liked
                 // 顺手存进歌单缓存：点进「我喜欢的音乐」直接摆，不再重新拉整单
                 if let pl = state.likedPlaylist {
+                    let newCover = liked.first?.cover ?? pl.cover
                     PlaylistCache.save(key: "pl-\(pl.id)", name: pl.name,
-                                       cover: pl.cover, songs: liked)
+                                       cover: newCover, songs: liked)
+                    state.updatePlaylistMeta(pl, cover: newCover,
+                                             count: liked.count)
                 }
             }
             if neteaseAccount != nil,
@@ -4423,6 +4455,7 @@ struct PlaylistsView: View {
                     }
                 }
                 .toolbar(.hidden, for: .navigationBar)
+                .onAppear { state.refreshAccountDataIfStale() }
                 .sheet(isPresented: $showNew) {
                     NewPlaylistSheet().environmentObject(state).environmentObject(state.player).environmentObject(state.player.clock)
                 }
@@ -4626,6 +4659,7 @@ struct PlaylistsView: View {
 }
 
 struct RemotePlaylistView: View {
+    @EnvironmentObject var state: AppState
     let playlist: PlaylistInfo
     @Binding var showPlayer: Bool
     @State private var songs: [Song]
@@ -4668,16 +4702,24 @@ struct RemotePlaylistView: View {
                 loaded = true
             }
         }
-        // 缓存还新就不拉网络；旧了后台悄悄刷新，拿到新的才换、空的留旧版
-        if let cached, PlaylistCache.isFresh(cached) { return }
+        // 缓存先摆，后台每次打开都刷新一遍：歌单加了新歌，
+        // 列表、首数、顶部大封面要跟着变，不能等缓存过期
+        // （15 分钟）才换。拿到空的留旧版，不清空。
+        _ = cached
         if let accountId = playlist.accountId,
            let account = AccountStore.all().first(where: { $0.id == accountId }) {
             let fresh = await ProviderAPI.playlistSongs(
                 account: account, playlist: playlist)
             if !fresh.isEmpty {
                 if fresh != songs { songs = fresh }
+                // 我喜欢大封面跟第一首走（平台封面更新慢，
+                // 还摆上一首的图）；别的歌单封面等账号刷新
+                if playlist.liked, let c = fresh.first?.cover,
+                   !c.isEmpty { cover = c }
                 PlaylistCache.save(key: key, name: playlist.name,
                                    cover: cover, songs: fresh)
+                state.updatePlaylistMeta(playlist, cover: cover,
+                                         count: fresh.count)
             }
             loaded = true
             return
@@ -4685,10 +4727,20 @@ struct RemotePlaylistView: View {
         let fresh = await API.playlistSongs(id: playlist.id)
         if !fresh.songs.isEmpty {
             if fresh.songs != songs { songs = fresh.songs }
-            if cover.isEmpty { cover = fresh.cover }
+            // 封面该换就换：以前只在封面为空时才换，
+            // 歌单变了大图永远是旧的。我喜欢跟第一首，
+            // 别的认平台最新封面。
+            if playlist.liked, let c = fresh.songs.first?.cover,
+               !c.isEmpty {
+                cover = c
+            } else if !fresh.cover.isEmpty {
+                cover = fresh.cover
+            }
             PlaylistCache.save(key: key, name: fresh.name.isEmpty ? playlist.name : fresh.name,
-                               cover: fresh.cover.isEmpty ? cover : fresh.cover,
+                               cover: cover,
                                songs: fresh.songs)
+            state.updatePlaylistMeta(playlist, cover: cover,
+                                     count: fresh.songs.count)
         }
         loaded = true
     }
@@ -5083,13 +5135,12 @@ struct MineLikedView: View {
         return state.favorites
     }
     private var cover: String {
+        // 我喜欢大封面跟第一首走，歌单封面字段更新慢会摆旧图
+        if let c = songs.first?.cover, !c.isEmpty { return c }
         if state.activeAccount != nil {
-            if let c = state.accountLikedPlaylist?.cover,
-               !c.isEmpty { return c }
-            return songs.first?.cover ?? ""
+            return state.accountLikedPlaylist?.cover ?? ""
         }
-        if let c = state.likedPlaylist?.cover, !c.isEmpty { return c }
-        return songs.first?.cover ?? ""
+        return state.likedPlaylist?.cover ?? ""
     }
     var body: some View {
         SongListView(title: "我喜欢的音乐", cover: cover, songs: songs,
@@ -5120,8 +5171,11 @@ struct MineLikedView: View {
         loading = false
         guard state.uid == uid, !fresh.songs.isEmpty else { return }
         syncedSongs = fresh.songs
+        let newCover = fresh.songs.first?.cover ?? pl.cover
         PlaylistCache.save(key: "pl-\(pl.id)", name: pl.name,
-                           cover: pl.cover, songs: fresh.songs)
+                           cover: newCover, songs: fresh.songs)
+        state.updatePlaylistMeta(pl, cover: newCover,
+                                 count: fresh.songs.count)
     }
 }
 

@@ -10431,7 +10431,41 @@ final class AppState: ObservableObject {
         accounts = AccountStore.all()
         activeAccountId = AccountStore.active()?.id ?? ""
     }
+    private var lastAccountRefreshAt: Double = 0
+    /// 歌单页/收藏弹窗打开时调：超过一分钟没刷新就后台拿最新
+    /// 歌单列表、封面、首数，界面自己跟着换，不堵打开
+    func refreshAccountDataIfStale() {
+        guard activeAccount != nil, !accountLoading else { return }
+        guard Date().timeIntervalSince1970 - lastAccountRefreshAt > 60
+        else { return }
+        refreshAccountData()
+    }
+    /// 歌单详情拿到最新封面/首数后，回写歌单列表那份，
+    /// 列表页、主页大图、收藏弹窗不再摆旧封面旧首数
+    func updatePlaylistMeta(_ pl: PlaylistInfo, cover: String,
+                            count: Int) {
+        func fix(_ list: inout [PlaylistInfo]) -> Bool {
+            guard let i = list.firstIndex(where: {
+                $0.id == pl.id && $0.source == pl.source
+                    && $0.remoteId == pl.remoteId
+                    && $0.accountId == pl.accountId
+            }) else { return false }
+            var changed = false
+            if !cover.isEmpty, list[i].cover != cover {
+                list[i].cover = cover; changed = true
+            }
+            if count > 0, list[i].count != count {
+                list[i].count = count; changed = true
+            }
+            return changed
+        }
+        let a = fix(&accountPlaylists)
+        let b = fix(&syncedPlaylists)
+        if b { save() }
+        _ = a
+    }
     func refreshAccountData() {
+        lastAccountRefreshAt = Date().timeIntervalSince1970
         refreshAccounts()
         guard let account = activeAccount else {
             accountPlaylists = []; accountLikedSongs = []; accountLikedKeys = []; return
@@ -10469,6 +10503,16 @@ final class AppState: ObservableObject {
                 // 害得登录同步了那边还是本地空收藏
                 self.accountLikedSongs = songs
                 self.accountLikedKeys = Set(songs.map { $0.key })
+                // 我喜欢封面跟第一首、首数认整单，回写歌单列表
+                if let i = self.accountPlaylists.firstIndex(
+                    where: { $0.liked }) {
+                    if let c = songs.first?.cover, !c.isEmpty {
+                        self.accountPlaylists[i].cover = c
+                    }
+                    if !songs.isEmpty {
+                        self.accountPlaylists[i].count = songs.count
+                    }
+                }
             }
             if epoch == self.accountEpoch {
                 self.accountLoading = false
@@ -10639,12 +10683,19 @@ final class AppState: ObservableObject {
     /// 收藏弹窗选「我喜欢的音乐」：只动喜欢列表，
     /// 不看设置里预设的收藏目标
     func toggleLikedSong(_ song: Song) {
-        let nowLiked = !favorites.contains { $0.key == song.key }
+        // 打勾认账号我喜欢那份：已在账号我喜欢里的，
+        // 点一下是拿出来，不是再往本地收藏加一遍
+        let inLiked = favorites.contains { $0.key == song.key }
+            || accountLikedKeys.contains(song.key)
+        let nowLiked = !inLiked
         if nowLiked {
-            favorites.insert(song, at: 0)
+            if !favorites.contains(where: { $0.key == song.key }) {
+                favorites.insert(song, at: 0)
+            }
             showToast("已添加到 我喜欢的音乐")
         } else {
             favorites.removeAll { $0.key == song.key }
+            accountLikedSongs.removeAll { $0.key == song.key }
             showToast("已从 我喜欢的音乐 移除")
         }
         save()
