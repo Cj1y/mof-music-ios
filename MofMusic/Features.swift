@@ -2182,7 +2182,6 @@ struct MontagePlayerView: View {
             MontageFlowLayout(align: align,
                               spacingX: vh * 2.2, spacingY: vh * 0.6) {
                 ForEach(Array(toks.enumerated()), id: \.offset) { i, tk in
-                    let shown = now >= times[i]
                     // 120 帧逐帧衔接：词到点前 0.12 秒
                     // 淡入放大，不一帧硬蹦
                     let reveal = min(1, max(0,
@@ -2476,74 +2475,84 @@ extension AppState {
     static func fetchLinkTracks(
         _ text: String
     ) async -> (name: String, items: [(String, String)]) {
-        // 从粘贴文字里抠出第一个链接
         guard let range = text.range(
             of: "https?://[^\\s]+",
             options: .regularExpression) else { return ("", []) }
         var link = String(text[range])
-        if link.contains("open.spotify.com"),
-           !link.contains("/embed/") {
+        if link.contains("open.spotify.com") && !link.contains("/embed/") {
             link = link.replacingOccurrences(
                 of: "open.spotify.com/",
                 with: "open.spotify.com/embed/")
         }
         guard let url = URL(string: link) else { return ("", []) }
         var req = URLRequest(url: url)
-        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 "
-                     + "like Mac OS X) AppleWebKit/605.1.15",
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
                      forHTTPHeaderField: "User-Agent")
         req.timeoutInterval = 12
-        guard let (data, _) = try? await URLSession.shared
-            .data(for: req),
-              let html = String(data: data, encoding: .utf8)
-        else { return ("", []) }
+        var html = ""
+        do {
+            let result = try await URLSession.shared.data(for: req)
+            html = String(data: result.0, encoding: .utf8) ?? ""
+        } catch {
+            return ("", [])
+        }
+        if html.isEmpty { return ("", []) }
         func unescape(_ s: String) -> String {
             var out = s
-            for (a, b) in [("\\u0026", "&"), ("\\u0027", "'"),
-                           ("\\/", "/"), ("&amp;", "&"),
-                           ("&quot;", "\\""), ("&#39;", "'")] {
-                out = out.replacingOccurrences(of: a, with: b)
+            let table: [(String, String)] = [
+                ("\\u0026", "&"), ("\\u0027", "'"),
+                ("\\/", "/"), ("&amp;", "&"),
+                ("&quot;", "\""), ("&#39;", "'")]
+            for pair in table {
+                out = out.replacingOccurrences(of: pair.0, with: pair.1)
             }
             return out.trimmingCharacters(in: .whitespaces)
         }
         func pairs(_ pattern: String) -> [(String, String)] {
-            guard let regex = try? NSRegularExpression(
-                pattern: pattern) else { return [] }
-            let ns = html as NSString
-            return regex.matches(
-                in: html,
-                range: NSRange(location: 0, length: ns.length)
-            ).compactMap { m in
-                guard m.numberOfRanges >= 3 else { return nil }
-                let title = unescape(ns.substring(
-                    with: m.range(at: 1)))
-                let artist = unescape(ns.substring(
-                    with: m.range(at: 2)))
-                if title.isEmpty { return nil }
-                return (title, artist)
+            var out: [(String, String)] = []
+            guard let regex = try? NSRegularExpression(pattern: pattern) else {
+                return out
             }
+            let ns = html as NSString
+            let matches = regex.matches(
+                in: html,
+                range: NSRange(location: 0, length: ns.length))
+            for m in matches {
+                if m.numberOfRanges < 3 { continue }
+                let r1 = m.range(at: 1)
+                let r2 = m.range(at: 2)
+                if r1.location == NSNotFound { continue }
+                let title = unescape(ns.substring(with: r1))
+                var artist = ""
+                if r2.location != NSNotFound {
+                    artist = unescape(ns.substring(with: r2))
+                }
+                if title.isEmpty { continue }
+                out.append((title, artist))
+            }
+            return out
         }
         var name = ""
         if let r = html.range(of: "<title[^>]*>([^<]+)</title>",
                               options: .regularExpression) {
-            name = unescape(String(html[r])
-                .replacingOccurrences(
-                    of: "<[^>]+>", with: "",
-                    options: .regularExpression))
-            for suffix in [" - Spotify", " | Spotify",
-                           " - Apple Music", " | Apple Music"] {
+            name = unescape(String(html[r]).replacingOccurrences(
+                of: "<[^>]+>", with: "",
+                options: .regularExpression))
+            let suffixes = [" - Spotify", " | Spotify",
+                            " - Apple Music", " | Apple Music"]
+            for suffix in suffixes {
                 if name.hasSuffix(suffix) {
                     name = String(name.dropLast(suffix.count))
                 }
             }
         }
-        // Spotify embed / 通用 title+subtitle
         var items = pairs(
             "\\\"title\\\":\\\"([^\\\"]+)\\\",\\\"subtitle\\\":\\\"([^\\\"]*)\\\"")
-        if items.count > 1,
-           items.first?.1 == "Spotify"
-            || items.first?.0 == name {
-            items.removeFirst()
+        if items.count > 1 {
+            let first = items[0]
+            if first.1 == "Spotify" || first.0 == name {
+                items.removeFirst()
+            }
         }
         if items.isEmpty {
             items = pairs(
@@ -2557,12 +2566,15 @@ extension AppState {
             items = pairs(
                 "\\\"songName\\\":\\\"([^\\\"]+)\\\"[^}]*?\\\"artistName\\\":\\\"([^\\\"]*)\\\"")
         }
-        // 去重保序
         var seen = Set<String>()
-        items = items.filter {
-            seen.insert($0.0 + "|" + $0.1).inserted
+        var deduped: [(String, String)] = []
+        for item in items {
+            let key = item.0 + "|" + item.1
+            if seen.insert(key).inserted {
+                deduped.append(item)
+            }
         }
-        return (name, Array(items.prefix(500)))
+        return (name, Array(deduped.prefix(500)))
     }
 
     /// 导入认歌：各选中音源依次认，歌名本体+歌手对上才算，

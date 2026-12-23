@@ -9324,12 +9324,14 @@ final class VoiceInput: ObservableObject {
             return "好，下一首"
         }
         let lower = heard.lowercased()
-        for genre in ["旋律说唱", "摇滚", "民谣", "电子", "爵士",
+        let genres = ["旋律说唱", "摇滚", "民谣", "电子", "爵士",
                       "古风", "粤语歌", "英文歌", "韩语歌",
                       "日语歌", "情歌", "纯音乐", "钢琴曲",
                       "说唱", "饶舌"]
-        where heard.contains(genre) {
-            return "来点" + genre
+        for genre in genres {
+            if heard.contains(genre) {
+                return "来点" + genre
+            }
         }
         if lower.contains("emo") || lower.contains("rap") {
             return "来点说唱"
