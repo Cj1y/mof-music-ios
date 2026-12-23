@@ -655,8 +655,11 @@ private final class WaterfallMotion: ObservableObject {
     private var target: CGFloat = 0
     private var link: CADisplayLink?
     private var lastTime: CFTimeInterval = 0
-    /// 各列弹簧硬度：越靠后越软，停得越晚
-    private let omega: [CGFloat] = [0, 32, 24, 18]
+    /// 各列弹簧硬度：越靠后越软，停得越晚。第 1 列以前
+    /// 直接等于手指位置，滚动事件一跳一跳、只有左列卡，
+    /// 其他列有弹簧抹平。给第 1 列最硬的弹簧（70），
+    /// 照样先动、跟手不拖，跳动被抹平，四列一起顺
+    private let omega: [CGFloat] = [70, 32, 24, 18]
 
     func setTarget(_ value: CGFloat) {
         target = value
@@ -697,19 +700,18 @@ private final class WaterfallMotion: ObservableObject {
         let dt = lastTime == 0 ? 1.0 / 120
             : min(max(now - lastTime, 1.0 / 240), 1.0 / 30)
         lastTime = now
-        columns[0] = target
         var settled = true
-        for col in 1..<4 {
-            // 临界阻尼：a = ω²(目标-位置) - 2ω·速度，
-            // 只减速不回弹；分两小步积，120 帧下稳
+        for col in 0..<4 {
+            // 临界阻尼解析解一步到位：硬弹簧（第 1 列）
+            // 用欧拉积分会抖，解析解任何硬度都稳，
+            // 只减速不回弹
             let w = omega[col]
-            for _ in 0..<2 {
-                let h = CGFloat(dt) / 2
-                let accel = w * w * (target - columns[col])
-                    - 2 * w * velocities[col]
-                velocities[col] += accel * h
-                columns[col] += velocities[col] * h
-            }
+            let d = columns[col] - target
+            let decay = exp(-w * CGFloat(dt))
+            let b = velocities[col] + w * d
+            columns[col] = target + (d + b * CGFloat(dt)) * decay
+            velocities[col] = (velocities[col]
+                - w * b * CGFloat(dt)) * decay
             if abs(target - columns[col]) > 0.05
                 || abs(velocities[col]) > 1 {
                 settled = false
@@ -717,7 +719,7 @@ private final class WaterfallMotion: ObservableObject {
         }
         objectWillChange.send()
         if settled {
-            for col in 1..<4 {
+            for col in 0..<4 {
                 columns[col] = target
                 velocities[col] = 0
             }
@@ -1014,7 +1016,9 @@ struct WaterfallView: View {
 
     @ViewBuilder
     private func column(_ col: Int, cell: CGFloat, rows: Int, height: CGFloat) -> some View {
-        let colOff = col == 0 ? offset : motion.columns[col]
+        // 四列都读弹簧位置，同一帧一起动；第 1 列弹簧
+        // 最硬先动，不再直读手指位置一跳一跳地卡
+        let colOff = motion.columns[col]
         // 每列错位 0.10 格；一框一歌，框带着歌走，滑出回收换歌
         let base = colOff / cell + CGFloat(col) * 0.10
         let firstRow = Int(floor(base)) - 1

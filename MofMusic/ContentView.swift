@@ -855,6 +855,7 @@ struct ContentView: View {
 struct DockView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
+    @Environment(\.verticalSizeClass) private var vSize
     @Binding var showPlayer: Bool
     private var usesSystemAccessory: Bool {
 #if compiler(>=6.2)
@@ -867,7 +868,11 @@ struct DockView: View {
         if !usesSystemAccessory, player.current != nil {
             MiniPlayer(showPlayer: $showPlayer)
                 .padding(.horizontal, 21)
-                .padding(.bottom, 6)
+                // iOS 18 没有系统槽位，播放条自己抬到底栏
+                // 上方：底栏高约 49，抬 57 不挡底栏文字
+                // 按钮；横屏底栏矮，抬 40。iOS 26+ 走
+                // 系统槽位，这里是空的，她的机子样子不变
+                .padding(.bottom, vSize == .compact ? 40 : 57)
         }
     }
 }
