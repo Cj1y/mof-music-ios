@@ -1690,19 +1690,25 @@ struct FavoritePlaylistPicker: View {
 /// 分享链接：好友/朋友圈点开是网页在线播放页，
 /// 直接听这一首，像网易云分享页那样
 func songShareURL(_ song: Song) -> URL {
-    var c = URLComponents()
-    c.scheme = "https"
-    c.host = "mmmmmof.xyz"
-    c.path = "/s/\(song.source)/\(song.remoteId)"
-    c.queryItems = [
-        URLQueryItem(name: "t", value: song.title),
-        URLQueryItem(name: "a", value: song.artist),
-        URLQueryItem(name: "c", value: song.cover
-            .replacingOccurrences(of: "http://",
-                                  with: "https://")),
-        URLQueryItem(name: "d", value: String(song.durationMs)),
-    ]
-    return c.url ?? URL(string: "https://mmmmmof.xyz/")!
+    // 干净短链接：不带一串参数，微信不会判注入。
+    // 网易云/QQ 服务端按编号查歌名歌手封面；
+    // 其他源把歌名歌手时长编码进路径一段。
+    let id = song.remoteId.addingPercentEncoding(
+        withAllowedCharacters: .alphanumerics
+            .union(CharacterSet(charactersIn: "-_.")))
+        ?? song.remoteId
+    var path = "/s/\(song.source)/\(id)"
+    if song.source != "netease" && song.source != "qq" {
+        let raw = "\(song.title)\n\(song.artist)\n"
+            + String(song.durationMs)
+        let b64 = Data(raw.utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        path += "/\(b64)"
+    }
+    return URL(string: "https://mmmmmof.xyz" + path)
+        ?? URL(string: "https://mmmmmof.xyz/")!
 }
 
 /// 分享面板左上角图标用歌曲封面，没有封面用 Mof Logo，
@@ -1734,6 +1740,54 @@ final class SongShareSource: NSObject, UIActivityItemSource {
             meta.iconProvider = provider
         }
         return meta
+    }
+}
+
+/// 兜底复制：微信拦链接时，复制文字加链接粘贴发，
+/// 封面也能单独复制粘贴发。
+final class CopyShareLinkActivity: UIActivity {
+    let song: Song
+    init(song: Song) { self.song = song }
+    override var activityType: UIActivity.ActivityType? {
+        UIActivity.ActivityType("mof.copyShareLink")
+    }
+    override var activityTitle: String? { "复制链接" }
+    override var activityImage: UIImage? {
+        UIImage(systemName: "link")
+    }
+    override class var activityCategory: UIActivity.Category {
+        .action
+    }
+    override func canPerform(
+        withActivityItems activityItems: [Any]) -> Bool { true }
+    override func perform() {
+        UIPasteboard.general.string =
+            "\(song.title) - \(song.artist) · Mof Music\n"
+            + songShareURL(song).absoluteString
+        activityDidFinish(true)
+    }
+}
+
+final class CopyCoverActivity: UIActivity {
+    let image: UIImage?
+    init(image: UIImage?) { self.image = image }
+    override var activityType: UIActivity.ActivityType? {
+        UIActivity.ActivityType("mof.copyCover")
+    }
+    override var activityTitle: String? { "复制封面" }
+    override var activityImage: UIImage? {
+        UIImage(systemName: "photo")
+    }
+    override class var activityCategory: UIActivity.Category {
+        .action
+    }
+    override func canPerform(
+        withActivityItems activityItems: [Any]) -> Bool {
+        image != nil
+    }
+    override func perform() {
+        if let image { UIPasteboard.general.image = image }
+        activityDidFinish(true)
     }
 }
 
@@ -1784,7 +1838,9 @@ func presentSongShare(_ song: Song) {
             activityItems: [
                 "\(song.title) - \(song.artist) · Mof Music",
                 SongShareSource(song: song, image: image)],
-            applicationActivities: nil)
+            applicationActivities: [
+                CopyShareLinkActivity(song: song),
+                CopyCoverActivity(image: image)])
         vc.popoverPresentationController?.sourceView = top.view
         top.present(vc, animated: true)
     }
