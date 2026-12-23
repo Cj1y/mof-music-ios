@@ -9,6 +9,7 @@ import Network
 import CoreImage.CIFilterBuiltins
 import MediaPlayer
 import StoreKit
+import LinkPresentation
 
 // MARK: - 网页液态玻璃配色（照真站 theme-glass 变量）
 enum G {
@@ -1666,6 +1667,78 @@ func songShareURL(_ song: Song) -> URL {
         URLQueryItem(name: "d", value: String(song.durationMs)),
     ]
     return c.url ?? URL(string: "https://mmmmmof.us.ci/")!
+}
+
+/// 分享面板左上角图标用歌曲封面，没有封面用 Mof Logo，
+/// 不许出旧图。标题歌名歌手，链接分享页。
+final class SongShareSource: NSObject, UIActivityItemSource {
+    let song: Song
+    let image: UIImage?
+    init(song: Song, image: UIImage?) {
+        self.song = song
+        self.image = image
+    }
+    func activityViewControllerPlaceholderItem(
+        _ activityViewController: UIActivityViewController)
+        -> Any { songShareURL(song) }
+    func activityViewController(
+        _ activityViewController: UIActivityViewController,
+        itemForActivityType activityType: UIActivity.ActivityType?)
+        -> Any? { songShareURL(song) }
+    func activityViewControllerLinkMetadata(
+        _ activityViewController: UIActivityViewController)
+        -> LPLinkMetadata? {
+        let meta = LPLinkMetadata()
+        meta.title = "\(song.title) - \(song.artist)"
+        meta.originalURL = songShareURL(song)
+        meta.url = songShareURL(song)
+        if let image {
+            let provider = NSItemProvider(object: image)
+            meta.imageProvider = provider
+            meta.iconProvider = provider
+        }
+        return meta
+    }
+}
+
+/// 弹分享面板：先拿封面（没有拿 Mof Logo）做面板图标，
+/// 拿不到也不挡分享，照样弹。
+func presentSongShare(_ song: Song) {
+    Task { @MainActor in
+        var image: UIImage? = nil
+        let coverKey = CoverMemory.normalize(song.cover)
+        image = CoverMemory.cache.object(
+            forKey: coverKey as NSString)
+        if image == nil {
+            let urlText = song.cover.hasPrefix("https://")
+                ? song.cover
+                : "https://mmmmmof.us.ci/icon-glass-512.png"
+            if let url = URL(string: urlText) {
+                var req = URLRequest(url: url)
+                req.timeoutInterval = 3
+                if let (data, _) = try? await URLSession.shared
+                    .data(for: req) {
+                    image = UIImage(data: data)
+                }
+            }
+        }
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene }).first,
+              let root = scene.windows.first(
+                where: { $0.isKeyWindow })?.rootViewController
+        else { return }
+        var top = root
+        while let presented = top.presentedViewController {
+            top = presented
+        }
+        let vc = UIActivityViewController(
+            activityItems: [
+                "\(song.title) - \(song.artist) · Mof Music",
+                SongShareSource(song: song, image: image)],
+            applicationActivities: nil)
+        vc.popoverPresentationController?.sourceView = top.view
+        top.present(vc, animated: true)
+    }
 }
 
 /// 这首歌所在的那张专辑：QQ 封面里带专辑编号直接认，
@@ -7739,27 +7812,7 @@ struct PlayerView: View {
                 // 等菜单收完再弹分享面板，两个动画不叠
                 DispatchQueue.main.asyncAfter(
                     deadline: .now() + 0.4) {
-                    guard let scene = UIApplication.shared
-                        .connectedScenes
-                        .compactMap({ $0 as? UIWindowScene })
-                        .first,
-                          let root = scene.windows.first(
-                            where: { $0.isKeyWindow })?
-                            .rootViewController
-                    else { return }
-                    var top = root
-                    while let presented = top
-                        .presentedViewController {
-                        top = presented
-                    }
-                    let vc = UIActivityViewController(
-                        activityItems: [
-                            "\(song.title) - \(song.artist)",
-                            songShareURL(song)],
-                        applicationActivities: nil)
-                    vc.popoverPresentationController?
-                        .sourceView = top.view
-                    top.present(vc, animated: true)
+                    presentSongShare(song)
                 }
             })
             items.append(UIAction(title: "查看专辑") { _ in
@@ -10315,8 +10368,7 @@ enum VoiceCommand {
             return true
         case "分享", "分享这首", "分享歌曲":
             if let song = state.player.current {
-                presentShare(["\(song.title) - \(song.artist)",
-                                  songShareURL(song)])
+                presentSongShare(song)
             }
             return true
         case "打开播放列表", "播放列表", "查看播放列表":
