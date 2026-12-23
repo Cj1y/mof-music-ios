@@ -1663,7 +1663,9 @@ func songShareURL(_ song: Song) -> URL {
     c.queryItems = [
         URLQueryItem(name: "t", value: song.title),
         URLQueryItem(name: "a", value: song.artist),
-        URLQueryItem(name: "c", value: song.cover),
+        URLQueryItem(name: "c", value: song.cover
+            .replacingOccurrences(of: "http://",
+                                  with: "https://")),
         URLQueryItem(name: "d", value: String(song.durationMs)),
     ]
     return c.url ?? URL(string: "https://mmmmmof.us.ci/")!
@@ -1710,8 +1712,11 @@ func presentSongShare(_ song: Song) {
         image = CoverMemory.cache.object(
             forKey: coverKey as NSString)
         if image == nil {
-            let urlText = song.cover.hasPrefix("https://")
-                ? song.cover
+            let coverHTTPS = song.cover
+                .replacingOccurrences(of: "http://",
+                                      with: "https://")
+            let urlText = coverHTTPS.hasPrefix("https://")
+                ? coverHTTPS
                 : "https://mmmmmof.us.ci/icon-glass-512.png"
             if let url = URL(string: urlText) {
                 var req = URLRequest(url: url)
