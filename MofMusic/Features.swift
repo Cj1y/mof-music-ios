@@ -98,7 +98,7 @@ struct ArtistPageView: View {
                         LinearGradient(colors: [G.cardSoft, G.bg],
                                        startPoint: .top, endPoint: .bottom)
                             .frame(width: geo.size.width, height: h)
-                        CoverImage(url: cover, size: geo.size.width,
+                        CoverImage(url: cover, size: max(geo.size.width, heroH),
                                    cornerRadius: 0, onDark: true)
                             .frame(width: geo.size.width, height: heroH)
                             .clipped()
@@ -364,7 +364,7 @@ struct AlbumDetailView: View {
                         LinearGradient(colors: [G.cardSoft, G.bg],
                                        startPoint: .top, endPoint: .bottom)
                             .frame(width: geo.size.width, height: h)
-                        CoverImage(url: album.cover, size: geo.size.width,
+                        CoverImage(url: album.cover, size: max(geo.size.width, heroH),
                                    cornerRadius: 0, onDark: true)
                             .frame(width: geo.size.width, height: heroH)
                             .clipped()

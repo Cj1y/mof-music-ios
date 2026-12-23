@@ -1428,8 +1428,10 @@ struct CoverImage: View {
         }
         // Apple 资料库封面没有网址（apple-cover:// 记号），
         // 图在本地封面缓存/资料库里，下面先读本地再说
+        // 下就下 1200 大图存本地：列表小图先下的 600 存死了，
+        // 歌单头图/播放页再放大就糊，还永远不升级
         let u = API.webURL(CoverMemory.largeURL(wantURL,
-                                                pixels: maxPixel))
+                                                pixels: 1200))
         if let hit = CoverMemory.cache.object(forKey: memoryKey as NSString) {
             image = hit
             loadedURL = wantURL
@@ -1441,16 +1443,21 @@ struct CoverImage: View {
         let memKey = memoryKey
         // 本地有就直接用本地，不重下、不消失再出现；
         // 封面缓存上限同歌曲（设置里那个数），超了删最久没用的。
-        let img = await CoverMemory.task(for: memKey) {
+        let img = await CoverMemory.task(for: memKey + "|\(Int(maxPixel))") {
             // 正在看的格子优先解，别排在预备队列后面迟到弹出
             await Task.detached(priority: .userInitiated) { () -> UIImage? in
                 // 本地有就直接用本地，不重下、不等网络：
                 // 以前本地是小图就先等网络下大图，图迟迟不出来，
                 // 而且存的时候本地已有又不给换，等于每次都白等一遍
+                var fallback: UIImage? = nil
                 if let data = disk.data(for: key),
                    let decoded = downsampledImage(data: data, maxPixel: maxPixel) {
                     CoverMemory.store(decoded, key: memKey)
-                    return decoded
+                    // 本地图够大直接用；不够大先摆着，
+                    // 下面下大图换掉本地那份小图
+                    if decoded.size.width * decoded.scale
+                        >= maxPixel * 0.9 { return decoded }
+                    fallback = decoded
                 }
                 // Apple 资料库封面：本地没有就从资料库抽图存下，
                 // 切到 Apple 眼前这格马上出图，不等后台全抓完
@@ -1463,8 +1470,8 @@ struct CoverImage: View {
                     CoverMemory.store(decoded, key: memKey)
                     return decoded
                 }
-                guard let u else { return nil }
-                // 本地没有/坏了才下；坏缓存删掉再下
+                guard let u else { return fallback }
+                // 本地没有/坏了/太小才下；旧小图删掉换大图
                 disk.remove(key)
                 var req = URLRequest(url: u)
                 req.setValue(API.ua, forHTTPHeaderField: "User-Agent")
@@ -1473,7 +1480,15 @@ struct CoverImage: View {
                       let img = downsampledImage(data: raw, maxPixel: 1200),
                       let jpg = img.jpegData(compressionQuality: 0.9),
                       let decoded = downsampledImage(data: jpg, maxPixel: maxPixel)
-                else { return nil }
+                else {
+                    // 大图没下成，把删掉的小图存回去，不丢缓存
+                    if let fallback,
+                       let jpg = fallback.jpegData(
+                           compressionQuality: 0.9) {
+                        disk.store(data: jpg, for: key)
+                    }
+                    return fallback
+                }
                 // 存 1200 以内的大图，不存几 MB 原图；坏图/404 页不存
                 disk.store(data: jpg, for: key)
                 CoverMemory.store(decoded, key: memKey)
@@ -3881,7 +3896,7 @@ struct SongListView: View {
                             endPoint: .bottom)
                             .frame(width: geo.size.width,
                                    height: h)
-                        heroCover(width: geo.size.width)
+                        heroCover(width: max(geo.size.width, heroH))
                         .frame(width: geo.size.width,
                                height: heroH)
                         .clipped()
@@ -12607,7 +12622,7 @@ struct AppleCardDetailView: View {
                 Color(hex: card.bgHex)
                 CoverImage(url: card.mainArt.isEmpty
                                ? card.cover : card.mainArt,
-                           size: width, cornerRadius: 0,
+                           size: max(width, heroH), cornerRadius: 0,
                            onDark: true)
                     .frame(width: width, height: heroH)
                     .clipped()
