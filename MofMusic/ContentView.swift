@@ -1647,6 +1647,22 @@ struct FavoritePlaylistPicker: View {
     }
 }
 
+/// 分享链接：好友/朋友圈点开是网页在线播放页，
+/// 直接听这一首，像网易云分享页那样
+func songShareURL(_ song: Song) -> URL {
+    var c = URLComponents()
+    c.scheme = "https"
+    c.host = "mmmmmof.us.ci"
+    c.path = "/s/\(song.source)/\(song.remoteId)"
+    c.queryItems = [
+        URLQueryItem(name: "t", value: song.title),
+        URLQueryItem(name: "a", value: song.artist),
+        URLQueryItem(name: "c", value: song.cover),
+        URLQueryItem(name: "d", value: String(song.durationMs)),
+    ]
+    return c.url ?? URL(string: "https://mmmmmof.us.ci/")!
+}
+
 /// 这首歌所在的那张专辑：QQ 封面里带专辑编号直接认，
 /// 网易云查歌曲详情里的专辑，其他源按严格同歌去
 /// 网易云/QQ 找同一首再认它的专辑，不认翻唱另一版。
@@ -7620,7 +7636,10 @@ struct PlayerView: View {
                                     openQueueAlbum(song)
                                 }
                                 ShareLink(
-                                    item: "\(song.title) - \(song.artist)") {
+                                    item: songShareURL(song),
+                                    subject: Text(song.title),
+                                    message: Text(
+                                        "\(song.title) - \(song.artist)")) {
                                     Text("分享")
                                 }
                             }
@@ -10192,7 +10211,8 @@ enum VoiceCommand {
             return true
         case "分享", "分享这首", "分享歌曲":
             if let song = state.player.current {
-                presentShare("\(song.title) - \(song.artist)")
+                presentShare(["\(song.title) - \(song.artist)",
+                                  songShareURL(song)])
             }
             return true
         case "打开播放列表", "播放列表", "查看播放列表":
@@ -10273,7 +10293,7 @@ enum VoiceCommand {
     }
 
     /// 语音分享：弹系统分享面板
-    private static func presentShare(_ text: String) {
+    private static func presentShare(_ items: [Any]) {
         guard let scene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene }).first,
               let root = scene.windows.first(
@@ -10284,7 +10304,7 @@ enum VoiceCommand {
             top = presented
         }
         let vc = UIActivityViewController(
-            activityItems: [text], applicationActivities: nil)
+            activityItems: items, applicationActivities: nil)
         vc.popoverPresentationController?.sourceView = top.view
         top.present(vc, animated: true)
     }
