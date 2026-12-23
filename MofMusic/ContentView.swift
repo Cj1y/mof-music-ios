@@ -1712,8 +1712,14 @@ func songShareURL(_ song: Song) -> URL {
         ?? URL(string: "https://mof-music.pages.dev/")!
 }
 
-/// 分享面板左上角图标用歌曲封面，没有封面用 Mof Logo，
-/// 不许出旧图。标题歌名歌手，链接分享页。
+/// 复制兜底文字：歌名 - 歌手 加干净链接。
+func songShareText(_ song: Song) -> String {
+    "\(song.title) - \(song.artist)\n"
+        + songShareURL(song).absoluteString
+}
+
+/// 分享卡片：封面做图标，标题歌名歌手，链接分享页。
+/// 分享页音频走我们服务器转发，不直接走网易云域名。
 final class SongShareSource: NSObject, UIActivityItemSource {
     let song: Song
     let image: UIImage?
@@ -1762,9 +1768,7 @@ final class CopyShareLinkActivity: UIActivity {
     override func canPerform(
         withActivityItems activityItems: [Any]) -> Bool { true }
     override func perform() {
-        UIPasteboard.general.string =
-            "\(song.title) - \(song.artist) · Mof Music\n"
-            + songShareURL(song).absoluteString
+        UIPasteboard.general.string = songShareText(song)
         activityDidFinish(true)
     }
 }
