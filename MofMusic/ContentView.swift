@@ -4199,33 +4199,13 @@ struct PlaylistsView: View {
                         } menu: {
                             HStack(spacing: 8) {
                                 if selecting {
-                                    Button {
-                                        selecting = false
-                                        selectedKeys = []
-                                    } label: {
-                                        Text("取消")
-                                            .font(.system(size: 15, weight: .semibold))
-                                            .foregroundStyle(G.ink)
-                                            .padding(.horizontal, 14)
-                                            .frame(height: 40)
-                                            .glassCapsule()
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel("取消选择")
-                                    Button { finishSelection() } label: {
-                                        Text(selectedKeys.isEmpty
-                                             ? foldActionTitle
-                                             : "\(foldActionTitle) \(selectedKeys.count)")
-                                            .font(.system(size: 15, weight: .semibold))
-                                            .foregroundStyle(G.bg)
-                                            .padding(.horizontal, 14)
-                                            .frame(height: 40)
-                                            .glassCapsule(tint: G.ink)
-                                            .opacity(selectedKeys.isEmpty ? 0.45 : 1)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(selectedKeys.isEmpty)
-                                    .accessibilityLabel(foldActionTitle)
+                                    // 取消/折叠悬浮在右上角
+                                    // （见下面 overlay），滚动
+                                    // 时固定浮着不跟列表走；
+                                    // 这里只留等高空位，标题
+                                    // 高度不变
+                                    Color.clear.frame(
+                                        width: 1, height: 40)
                                 } else {
                                     GlassCircleMenu {
                                         Button {
@@ -4325,6 +4305,40 @@ struct PlaylistsView: View {
                     .padding(.horizontal, 16)
                 }
                 .background(G.bg)
+                .overlay(alignment: .topTrailing) {
+                    if selecting {
+                        HStack(spacing: 8) {
+                            Button {
+                                selecting = false
+                                selectedKeys = []
+                            } label: {
+                                Text("取消")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(G.ink)
+                                    .padding(.horizontal, 14)
+                                    .frame(height: 40)
+                                    .glassCapsule()
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("取消选择")
+                            Button { finishSelection() } label: {
+                                Text(selectedKeys.isEmpty
+                                     ? foldActionTitle
+                                     : "\(foldActionTitle) \(selectedKeys.count)")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(G.bg)
+                                    .padding(.horizontal, 14)
+                                    .frame(height: 40)
+                                    .glassCapsule(tint: G.ink)
+                                    .opacity(selectedKeys.isEmpty ? 0.45 : 1)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(selectedKeys.isEmpty)
+                            .accessibilityLabel(foldActionTitle)
+                        }
+                        .padding(.top, 14).padding(.trailing, 16)
+                    }
+                }
                 .toolbar(.hidden, for: .navigationBar)
                 .sheet(isPresented: $showNew) {
                     NewPlaylistSheet().environmentObject(state).environmentObject(state.player).environmentObject(state.player.clock)
