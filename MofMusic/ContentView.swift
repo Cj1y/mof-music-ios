@@ -597,8 +597,7 @@ struct ContentView: View {
     @State private var showPlayer = false
     @State private var tab = 0
     @State private var voiceArtist: ArtistInfo? = nil
-    @State private var voiceAlbums: [AlbumInfo] = []
-    @State private var showVoiceAlbums = false
+    @State private var voiceAlbum: AlbumInfo? = nil
     // 每次打开换一个播放页身份，封面第一帧就按这次的屏幕/
     // 样式/迷你位置定好，不等出现后再调位置闪一下。
     @State private var playerPresentationID = 0
@@ -647,27 +646,26 @@ struct ContentView: View {
             .map { String($0).trimmingCharacters(in: .whitespaces) }
             ?? song.artist
         Task { @MainActor in
+            if albums {
+                // 查看专辑直接跳所在专辑，不摆艺人专辑列表
+                setPlayerVisible(false)
+                if let album = await resolveSongAlbum(song) {
+                    voiceAlbum = album
+                } else {
+                    state.showToast("没找到专辑")
+                }
+                return
+            }
             let hits = await API.searchArtists(name)
             guard let hit = hits.first(where: {
                 API.normalizeName($0.name)
                     == API.normalizeName(name)
             }) ?? hits.first else {
-                state.showToast(albums ? "没找到专辑" : "没找到艺人")
+                state.showToast("没找到艺人")
                 return
             }
             setPlayerVisible(false)
-            if albums {
-                let detail = await API.artistDetail(
-                    id: hit.id, name: hit.name, alias: hit.alias)
-                if detail.albums.isEmpty {
-                    state.showToast("没找到专辑")
-                } else {
-                    voiceAlbums = detail.albums
-                    showVoiceAlbums = true
-                }
-            } else {
-                voiceArtist = hit
-            }
+            voiceArtist = hit
         }
     }
     var body: some View {
@@ -752,11 +750,10 @@ struct ContentView: View {
             .environmentObject(state).environmentObject(state.player)
             .environmentObject(state.player.clock)
         }
-        .sheet(isPresented: $showVoiceAlbums) {
+        .sheet(item: $voiceAlbum) { album in
             NavigationStack {
-                AlbumGridView(
-                    artistName: state.player.current?.artist ?? "",
-                    albums: voiceAlbums, showPlayer: playerBinding)
+                AlbumDetailView(album: album,
+                                showPlayer: playerBinding)
             }
             .environmentObject(state).environmentObject(state.player)
             .environmentObject(state.player.clock)
@@ -1574,6 +1571,159 @@ private struct ListSongRow: View, Equatable {
     }
 }
 
+/// 收藏弹窗选歌单：我喜欢的音乐和每个本地歌单都在，
+/// 已在里面的打勾，点一下加进去、再点一下拿出来，
+/// 选完点完成关。收藏不再只进设置里预设的那一个。
+struct FavoritePlaylistPicker: View {
+    let song: Song
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Button {
+                        state.toggleLikedSong(song)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "heart.fill")
+                                .foregroundStyle(.red)
+                                .frame(width: 24)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("我喜欢的音乐")
+                                    .foregroundStyle(G.ink)
+                                Text("\(state.favorites.count) 首")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(G.inkFaint)
+                            }
+                            Spacer()
+                            if state.favorites.contains(
+                                where: { $0.key == song.key }) {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(G.blue)
+                            }
+                        }
+                    }
+                }
+                Section {
+                    ForEach(state.localPlaylists) { pl in
+                        Button {
+                            state.toggleSong(song,
+                                             inLocalPlaylist: pl.id)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "music.note.list")
+                                    .foregroundStyle(G.inkFaint)
+                                    .frame(width: 24)
+                                VStack(alignment: .leading,
+                                       spacing: 2) {
+                                    Text(pl.name)
+                                        .foregroundStyle(G.ink)
+                                    Text("\(pl.songs.count) 首")
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(G.inkFaint)
+                                }
+                                Spacer()
+                                if pl.songs.contains(
+                                    where: { $0.key == song.key }) {
+                                    Image(systemName: "checkmark")
+                                        .foregroundStyle(G.blue)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("收藏到歌单")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
+/// 这首歌所在的那张专辑：QQ 封面里带专辑编号直接认，
+/// 网易云查歌曲详情里的专辑，其他源按严格同歌去
+/// 网易云/QQ 找同一首再认它的专辑，不认翻唱另一版。
+func resolveSongAlbum(_ song: Song) async -> AlbumInfo? {
+    if song.source == "qq",
+       let album = await qqAlbum(fromCover: song.cover,
+                                 artist: song.artist) {
+        return album
+    }
+    if song.source == "netease",
+       let album = await neteaseAlbum(songId: song.remoteId,
+                                      artist: song.artist) {
+        return album
+    }
+    let q = song.title + " " + song.artist
+    let neHits = await API.search(q, source: "netease")
+    if let hit = neHits.first(where: { API.sameSong($0, as: song) }),
+       let album = await neteaseAlbum(songId: hit.remoteId,
+                                      artist: song.artist) {
+        return album
+    }
+    let qqHits = await API.search(q, source: "qq")
+    if let hit = qqHits.first(where: { API.sameSong($0, as: song) }) {
+        return await qqAlbum(fromCover: hit.cover,
+                             artist: song.artist)
+    }
+    return nil
+}
+
+private func qqAlbum(fromCover cover: String,
+                     artist: String) async -> AlbumInfo? {
+    // QQ 专辑封面地址形如 .../T002R500x500M000<专辑编号>.jpg
+    guard let start = cover.range(of: "M000"),
+          let end = cover.range(of: ".jpg",
+                                range: start.upperBound..<cover.endIndex)
+    else { return nil }
+    let mid = String(cover[start.upperBound..<end.lowerBound])
+    guard !mid.isEmpty else { return nil }
+    let stub = AlbumInfo(id: 0, name: "", cover: cover, count: 0,
+                         publishTime: 0, source: "qq",
+                         remoteId: mid, artist: artist)
+    let detail = await API.albumSongs(album: stub)
+    guard !detail.name.isEmpty else { return nil }
+    return AlbumInfo(id: 0, name: detail.name, cover: cover,
+                     count: detail.songs.count,
+                     publishTime: detail.publishTime,
+                     source: "qq", remoteId: mid,
+                     artist: detail.artist.isEmpty
+                         ? artist : detail.artist)
+}
+
+private func neteaseAlbum(songId: String,
+                          artist: String) async -> AlbumInfo? {
+    guard !songId.isEmpty,
+          songId.allSatisfy({ $0.isNumber }) else { return nil }
+    let url = "https://music.163.com/api/song/detail/?id="
+        + songId + "&ids=%5B" + songId + "%5D"
+    let d = await API.externalJSON(
+        url, referer: "https://music.163.com/")
+    let first = ((d?["songs"] as? [[String: Any]]) ?? []).first
+    let album = (first?["album"] as? [String: Any])
+        ?? (first?["al"] as? [String: Any]) ?? [:]
+    guard let aid = (album["id"] as? NSNumber)?.int64Value,
+          aid > 0 else { return nil }
+    let name = album["name"] as? String ?? ""
+    guard !name.isEmpty else { return nil }
+    var cover = album["picUrl"] as? String ?? ""
+    if cover.hasPrefix("http://") {
+        cover = "https://" + cover.dropFirst("http://".count)
+    }
+    return AlbumInfo(id: aid, name: name, cover: cover, count: 0,
+                     publishTime: (album["publishTime"]
+                         as? NSNumber)?.doubleValue ?? 0,
+                     source: "netease", remoteId: String(aid),
+                     artist: artist)
+}
+
 /// 歌曲列表卡：真懒加载。整单只给 LazyVStack 一个下标范围，
 /// 系统只建屏幕上那十几行，滑到哪建到哪；不再先摆 48 首
 /// 再后台每 400 毫秒补 160 首反复重排整列，也不用等高
@@ -1587,6 +1737,7 @@ struct SongCardList: View {
     var onTapIndex: ((Int) -> Void)? = nil
     var onLastAppear: (() -> Void)? = nil
     @State private var downloadedKeys: Set<String> = []
+    @State private var favSong: Song? = nil
     var body: some View {
         let currentKey = player.current?.key ?? ""
         let signature = state.selectedSources.joined(separator: ",")
@@ -1615,16 +1766,7 @@ struct SongCardList: View {
                         }
                     }
                     .contextMenu {
-                        Button(state.isFavorite(song)
-                               ? "取消收藏" : "收藏到歌单") {
-                            state.toggleFavorite(song)
-                        }
-                        ForEach(Array(state.localPlaylists.enumerated()),
-                                id: \.offset) { _, pl in
-                            Button("添加到 \(pl.name)") {
-                                state.addToLocalPlaylist(pl.id, song: song)
-                            }
-                        }
+                        Button("收藏到歌单") { favSong = song }
                     }
             }
         }
@@ -1632,6 +1774,10 @@ struct SongCardList: View {
         .background(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .fill(G.card))
+        .sheet(item: $favSong) { song in
+            FavoritePlaylistPicker(song: song)
+                .environmentObject(state)
+        }
         // 主页/搜索/艺人列表也提前备前 12 首（歌单页本来就有）：
         // 冷启动打开主页第一首点下去，地址和开头已在备，
         // 不等点下去才现拿。备过的去重，不重复发。
@@ -1875,6 +2021,7 @@ struct QueueWindowList: View {
     /// 放引用盒子里不放 @State，不然每行进屏改一次时间
     /// 就触发整列重画，滑动更卡。
     @State private var scrollClock = QueueScrollClock()
+    @State private var favSong: Song? = nil
 
     init(songs: [Song], order: [Int], currentPos: Int, version: Int,
          onTapIndex: @escaping (Int) -> Void,
@@ -1922,18 +2069,7 @@ struct QueueWindowList: View {
                             expandForScroll(visible: i)
                         }
                         .contextMenu {
-                            Button(state.isFavorite(song)
-                                   ? "取消收藏" : "收藏到歌单") {
-                                state.toggleFavorite(song)
-                            }
-                            ForEach(Array(state.localPlaylists
-                                        .enumerated()),
-                                    id: \.offset) { _, pl in
-                                Button("添加到 \(pl.name)") {
-                                    state.addToLocalPlaylist(pl.id,
-                                                             song: song)
-                                }
-                            }
+                            Button("收藏到歌单") { favSong = song }
                         }
                     if i < count - 1 {
                         Rectangle().fill(G.line)
@@ -1953,6 +2089,10 @@ struct QueueWindowList: View {
         .background(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .fill(G.card))
+        .sheet(item: $favSong) { song in
+            FavoritePlaylistPicker(song: song)
+                .environmentObject(state)
+        }
         .onAppear {
             // 打开列表期间挂 120 帧驱动：系统不把刷新率
             // 降回 60，滑动按 120 帧走；关掉就撤，不常驻
@@ -5838,8 +5978,8 @@ struct PlayerView: View {
     @State private var showLyrics = false
     @State private var showQueue = false
     @State private var queueArtist: ArtistInfo? = nil
-    @State private var queueAlbums: [AlbumInfo] = []
-    @State private var showQueueAlbums = false
+    @State private var queueAlbum: AlbumInfo? = nil
+    @State private var queueFavSong: Song? = nil
     @State private var dragDown: CGFloat = 0
     @State private var coverDragX: CGFloat = 0
     @State private var immersive = false
@@ -7403,7 +7543,7 @@ struct PlayerView: View {
                 .overlay(alignment: .bottom) {
                     // 播放模式在播放列表底部悬浮（照网页位置），
                     // 系统真玻璃，播放页控件栏不放模式键；
-                    // 模式旁三点更多：选模式、定时关闭、收藏
+                    // 模式旁三点更多：定时关闭、音质、收藏、艺人、专辑、分享
                     HStack(spacing: 10) {
                         Button {
                             player.cycleMode()
@@ -7415,20 +7555,8 @@ struct PlayerView: View {
                         }
                         .systemGlassButton()
                         Menu {
-                            ForEach(PlayMode.allCases, id: \.self) { m in
-                                Button {
-                                    player.setMode(m)
-                                } label: {
-                                    if player.mode == m {
-                                        Label(m.rawValue,
-                                              systemImage: "checkmark")
-                                    } else {
-                                        Text(m.rawValue)
-                                    }
-                                }
-                            }
-                            Divider()
-                            // 定时关闭和音质选择同样子菜单打勾，
+                            // 更多里不放三种播放模式，模式点旁边
+                            // 那个按钮切换；定时关闭和音质选择子菜单打勾，
                             // 不加倍速
                             Menu("定时关闭") {
                                 ForEach([10, 15, 30, 45, 60],
@@ -7480,15 +7608,16 @@ struct PlayerView: View {
                             }
                             if let song = player.current {
                                 Divider()
-                                Button(state.isFavorite(song)
-                                       ? "取消收藏" : "收藏") {
-                                    state.toggleFavorite(song)
+                                Button("收藏到歌单") {
+                                    // 先收播放列表，收藏弹窗才摆得出来
+                                    showQueue = false
+                                    queueFavSong = song
                                 }
                                 Button("查看艺人") {
                                     openQueueArtist(song)
                                 }
                                 Button("查看专辑") {
-                                    openQueueAlbums(song)
+                                    openQueueAlbum(song)
                                 }
                                 ShareLink(
                                     item: "\(song.title) - \(song.artist)") {
@@ -7530,15 +7659,17 @@ struct PlayerView: View {
             .environmentObject(state).environmentObject(player)
             .environmentObject(player.clock)
         }
-        .sheet(isPresented: $showQueueAlbums) {
+        .sheet(item: $queueAlbum) { album in
             NavigationStack {
-                AlbumGridView(
-                    artistName: player.current?.artist ?? "",
-                    albums: queueAlbums,
-                    showPlayer: .constant(true))
+                AlbumDetailView(album: album,
+                                showPlayer: .constant(true))
             }
             .environmentObject(state).environmentObject(player)
             .environmentObject(player.clock)
+        }
+        .sheet(item: $queueFavSong) { song in
+            FavoritePlaylistPicker(song: song)
+                .environmentObject(state)
         }
     }
 
@@ -7561,28 +7692,15 @@ struct PlayerView: View {
         }
     }
 
-    /// 更多里查看专辑：查该艺人专辑列表，点进整张
-    private func openQueueAlbums(_ song: Song) {
-        let name = song.artist.split(separator: "/").first
-            .map { String($0).trimmingCharacters(in: .whitespaces) }
-            ?? song.artist
+    /// 更多里查看专辑：直接跳这首歌所在的那张专辑，
+    /// 不摆艺人的专辑列表让她自己找
+    private func openQueueAlbum(_ song: Song) {
         Task { @MainActor in
-            let hits = await API.searchArtists(name)
-            guard let hit = hits.first(where: {
-                API.normalizeName($0.name)
-                    == API.normalizeName(name)
-            }) ?? hits.first else {
-                state.showToast("没找到专辑")
-                return
-            }
-            let detail = await API.artistDetail(
-                id: hit.id, name: hit.name, alias: hit.alias)
-            if detail.albums.isEmpty {
-                state.showToast("没找到专辑")
-            } else {
-                queueAlbums = detail.albums
+            if let album = await resolveSongAlbum(song) {
                 showQueue = false
-                showQueueAlbums = true
+                queueAlbum = album
+            } else {
+                state.showToast("没找到专辑")
             }
         }
     }

@@ -10633,9 +10633,45 @@ final class AppState: ObservableObject {
         }
         save()
         pushCloud()
-        // 同步到歌曲所在平台的「我喜欢」（有该平台账号才同步，
-        // 失败只提示，不回滚本地）
-        let nowLiked = intendedLiked
+        syncPlatformLiked(song, liked: intendedLiked)
+    }
+
+    /// 收藏弹窗选「我喜欢的音乐」：只动喜欢列表，
+    /// 不看设置里预设的收藏目标
+    func toggleLikedSong(_ song: Song) {
+        let nowLiked = !favorites.contains { $0.key == song.key }
+        if nowLiked {
+            favorites.insert(song, at: 0)
+            showToast("已添加到 我喜欢的音乐")
+        } else {
+            favorites.removeAll { $0.key == song.key }
+            showToast("已从 我喜欢的音乐 移除")
+        }
+        save()
+        pushCloud()
+        syncPlatformLiked(song, liked: nowLiked)
+    }
+
+    /// 收藏弹窗选某个本地歌单：已在里面就拿出来，
+    /// 不在就加进去，云端跟着同步
+    func toggleSong(_ song: Song, inLocalPlaylist playlistId: String) {
+        guard let i = localPlaylists.firstIndex(
+            where: { $0.id == playlistId }) else { return }
+        if localPlaylists[i].songs.contains(
+            where: { $0.key == song.key }) {
+            localPlaylists[i].songs.removeAll { $0.key == song.key }
+            showToast("已从 \(localPlaylists[i].name) 移除")
+        } else {
+            localPlaylists[i].songs.insert(song, at: 0)
+            showToast("已添加到 \(localPlaylists[i].name)")
+        }
+        save()
+        pushCloud()
+    }
+
+    // 同步到歌曲所在平台的「我喜欢」（有该平台账号才同步，
+    // 失败只提示，不回滚本地）
+    private func syncPlatformLiked(_ song: Song, liked nowLiked: Bool) {
         if AccountStore.account(for: song.source) != nil {
             if nowLiked { accountLikedKeys.insert(song.key) }
             else { accountLikedKeys.remove(song.key) }
