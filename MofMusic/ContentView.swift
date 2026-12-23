@@ -7642,7 +7642,9 @@ struct PlayerView: View {
                             makeMenu: { queueMoreMenu() })
                             .frame(width: 48, height: 48)
                     }
-                    .padding(.horizontal, 16).padding(.bottom, 10)
+                    // 模式和更多两个一起往下一点（她截图定的），
+                    // 定位小圆位置不动、和它们不重叠
+                    .padding(.horizontal, 16).padding(.bottom, 2)
                 }
                 .navigationTitle("播放列表").navigationBarTitleDisplayMode(.inline)
                 // 打开定位当前歌居中，上一首下一首都能看到；
