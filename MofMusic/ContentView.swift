@@ -1717,7 +1717,7 @@ func presentSongShare(_ song: Song) {
                                       with: "https://")
             let urlText = coverHTTPS.hasPrefix("https://")
                 ? coverHTTPS
-                : "https://mmmmmof.us.ci/icon-glass-512.png"
+                : "https://mmmmmof.us.ci/mof-logo.png"
             if let url = URL(string: urlText) {
                 var req = URLRequest(url: url)
                 req.timeoutInterval = 3
