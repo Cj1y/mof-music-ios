@@ -2205,7 +2205,7 @@ struct MontagePlayerView: View {
                         .rotationEffect(.degrees((h1 - 0.5) * 3),
                                         anchor: UnitPoint(x: 0.5, y: 0.6))
                         .opacity(ease)
-                        .scaleEffect(0.55 + 0.45 * ease,
+                        .scaleEffect(CGFloat(0.55 + 0.45 * ease),
                                      anchor: UnitPoint(x: 0.5, y: 0.6))
                 }
             }
@@ -2519,7 +2519,8 @@ extension AppState {
                     with: m.range(at: 1)))
                 let artist = unescape(ns.substring(
                     with: m.range(at: 2)))
-                return title.isEmpty ? nil : (title, artist)
+                if title.isEmpty { return nil }
+                return (title, artist)
             }
         }
         var name = ""
