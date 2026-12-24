@@ -7512,6 +7512,11 @@ struct PlayerView: View {
                             .offset(y: -84)
                         }
                         .frame(height: 84)
+                    } else if vinyl {
+                        // 唱片样式不要音量/播放按钮/进度条/常规
+                        // 播放列表：点唱片暂停播放，左右滑切歌，
+                        // 上滑专辑架选歌，底部只留一点边距
+                        Color.clear.frame(height: 12)
                     } else {
                         // 经典控件照网页逐项对齐：整排居中、间距 10；
                         // 爱心盒 44x58 图标 30，上一首/下一首盒 58x58
