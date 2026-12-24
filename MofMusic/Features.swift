@@ -3620,7 +3620,7 @@ struct LocalPlaylistDetailView: View {
                     .position(x: geo.size.width - 28 - 24,
                               y: geo.size.height
                                   + geo.safeAreaInsets.bottom
-                                  - 76 - 24)
+                                  - 181 - 24)
                 }
             }
         }

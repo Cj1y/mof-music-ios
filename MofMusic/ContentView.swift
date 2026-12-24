@@ -4130,11 +4130,11 @@ struct SongListView: View {
                         }
                     }
                     // 右边和右下搜索圆钮对齐：右边缘离屏边 28，
-                    // 底边离屏底 76（直径 48，中心再往里 24）
+                    // 底边离屏底 181（约截图飞1999那行高度）（直径 48，中心再往里 24）
                     .position(x: geo.size.width - 28 - 24,
                               y: geo.size.height
                                   + geo.safeAreaInsets.bottom
-                                  - 76 - 24)
+                                  - 181 - 24)
                 }
             }
         }
