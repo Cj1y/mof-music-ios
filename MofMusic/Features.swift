@@ -1,5 +1,6 @@
 import SwiftUI
 import SceneKit
+import QuartzCore
 import UIKit
 import AppIntents
 import NaturalLanguage
