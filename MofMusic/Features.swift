@@ -567,102 +567,44 @@ struct VinylAlbumListView: View {
             ?? Color(red: 0.62, green: 0.92, blue: 0.86)
     }
 
+    @State private var appeared = false
     var body: some View {
         GeometryReader { geo in
             let w = geo.size.width
-            let box = min(w * 0.52, 220)
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    // 头部：立体专辑盒 + 身后露出发光黑胶
-                    ZStack {
-                        Circle()
-                            .fill(LinearGradient(
-                                colors: [tint.opacity(0.95),
-                                         .white.opacity(0.85),
-                                         tint.opacity(0.75)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing))
-                            .frame(width: box * 0.96, height: box * 0.96)
-                            .overlay {
-                                ForEach(0..<6, id: \.self) { i in
-                                    Circle()
-                                        .stroke(.white.opacity(0.35),
-                                                lineWidth: 1)
-                                        .frame(
-                                            width: box * (0.9 - Double(i) * 0.11),
-                                            height: box * (0.9 - Double(i) * 0.11))
-                                }
-                            }
-                            .overlay {
-                                CoverImage(url: album.cover,
-                                           size: box * 0.34,
-                                           cornerRadius: box * 0.17,
-                                           onDark: true)
-                            }
-                            .shadow(color: tint.opacity(0.8),
-                                    radius: 28, y: 4)
-                            .offset(x: box * 0.52)
-                        ZStack {
-                            Rectangle()
-                                .fill(LinearGradient(
-                                    colors: [.white.opacity(0.28),
-                                             .black.opacity(0.55)],
-                                    startPoint: .leading,
-                                    endPoint: .trailing))
-                                .frame(width: 16, height: box * 0.985)
-                                .offset(x: box / 2 + 8, y: 3)
-                            Rectangle().fill(.white.opacity(0.20))
-                                .frame(width: box * 0.985, height: 12)
-                                .offset(x: 4, y: -box / 2 - 6)
-                            Rectangle().fill(Color(white: 0.12))
-                                .frame(width: box, height: box)
-                            CoverImage(url: album.cover, size: box,
-                                       cornerRadius: 4, onDark: true)
+                    // 专辑内页头：专辑名居中衬线、歌手在下，
+                    // 左边露出封面书脊，内页从专辑里滑出
+                    HStack(alignment: .top, spacing: 0) {
+                        CoverImage(url: album.cover, size: w * 0.20,
+                                   cornerRadius: 2, onDark: true)
+                            .frame(width: w * 0.20, height: w * 0.42)
+                            .clipped()
+                            .rotation3DEffect(.degrees(24),
+                                              axis: (x: 0, y: 1, z: 0),
+                                              perspective: 0.5)
+                            .offset(x: appeared ? -w * 0.06 : w * 0.10)
+                        VStack(spacing: 6) {
+                            Text(album.name)
+                                .font(.system(size: 21, weight: .semibold,
+                                              design: .serif))
+                                .foregroundStyle(.white)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(2)
+                            Text([artistName, album.yearText]
+                                    .filter { !$0.isEmpty }
+                                    .joined(separator: " · "))
+                                .font(.system(size: 12))
+                                .foregroundStyle(.white.opacity(0.55))
+                            Rectangle().fill(tint.opacity(0.7))
+                                .frame(width: 44, height: 1)
+                                .padding(.top, 4)
                         }
-                        .frame(width: box, height: box)
-                        .shadow(color: .black.opacity(0.6),
-                                radius: 20, x: 12, y: 16)
-                        .offset(x: -box * 0.28)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 18)
+                        .padding(.trailing, 14)
                     }
-                    .rotation3DEffect(.degrees(14),
-                                      axis: (x: 0, y: 1, z: 0),
-                                      perspective: 0.55)
-                    .frame(width: w, height: box + 56)
-                    .padding(.top, 28)
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(album.name)
-                            .font(.system(size: 26, weight: .heavy))
-                            .foregroundStyle(.white)
-                            .lineLimit(2)
-                        Text([artistName, album.yearText,
-                              songs.isEmpty ? "" : "\(songs.count) 首"]
-                                .filter { !$0.isEmpty }
-                                .joined(separator: " · "))
-                            .font(.system(size: 14))
-                            .foregroundStyle(.white.opacity(0.6))
-                        Button {
-                            guard !songs.isEmpty else { return }
-                            player.play(songs: songs, startAt: 0)
-                            onClose()
-                        } label: {
-                            HStack(spacing: 6) {
-                                PlayPauseIcon(isPlaying: false, size: 15)
-                                Text("播放全部")
-                            }
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 9)
-                            .background(tint, in: Capsule())
-                            .shadow(color: tint.opacity(0.6),
-                                    radius: 12, y: 4)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(songs.isEmpty)
-                        .padding(.top, 8)
-                    }
-                    .padding(.horizontal, 22)
+                    .padding(.top, 26)
 
                     // 曲目：唱片内页歌单，歌多时拟真翻页
                     // （左右滑翻另一页，3D 翻页动作），点歌即播
@@ -677,7 +619,7 @@ struct VinylAlbumListView: View {
                                 let i = start + j
                                 let playing = player.current?.key == song.key
                                 HStack(spacing: 14) {
-                                    Text("\(i + 1)")
+                                    Text(String(format: "%02d", i + 1))
                                         .font(.system(size: 14,
                                                       weight: .heavy))
                                         .foregroundStyle(
@@ -752,14 +694,17 @@ struct VinylAlbumListView: View {
                         }
                         .padding(8)
                         .frame(height: 520)
-                        .background(.white.opacity(0.05),
+                        .background(LinearGradient(
+                                colors: [Color(white: 0.10),
+                                         Color(white: 0.05)],
+                                startPoint: .top, endPoint: .bottom),
                                     in: RoundedRectangle(
-                                        cornerRadius: 20,
+                                        cornerRadius: 4,
                                         style: .continuous))
                         .overlay {
-                            RoundedRectangle(cornerRadius: 20,
+                            RoundedRectangle(cornerRadius: 4,
                                              style: .continuous)
-                                .strokeBorder(.white.opacity(0.09),
+                                .strokeBorder(.white.opacity(0.14),
                                               lineWidth: 1)
                         }
                         // 拟真翻页：拖动时整页绕左脊 3D 翻起，
@@ -811,10 +756,40 @@ struct VinylAlbumListView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.top, 32)
                     }
+                    if !songs.isEmpty {
+                        Button {
+                            player.play(songs: songs, startAt: 0)
+                            onClose()
+                        } label: {
+                            HStack(spacing: 12) {
+                                ZStack {
+                                    Circle().stroke(tint, lineWidth: 1.5)
+                                        .frame(width: 44, height: 44)
+                                    PlayPauseIcon(isPlaying: false, size: 18)
+                                        .foregroundStyle(tint)
+                                }
+                                Text("播放全部")
+                                    .font(.system(size: 14))
+                                    .foregroundStyle(.white.opacity(0.85))
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.leading, 22).padding(.top, 18)
+                    }
                     Color.clear.frame(height: 48)
                 }
             }
             .background(Color.black)
+            // 内页从专辑滑出、镜头拉近
+            .scaleEffect(appeared ? 1 : 0.90)
+            .offset(x: appeared ? 0 : -46)
+            .opacity(appeared ? 1 : 0.4)
+            .onAppear {
+                withAnimation(.spring(response: 0.62,
+                                      dampingFraction: 0.86)) {
+                    appeared = true
+                }
+            }
         }
         .task { await load() }
     }
