@@ -10934,20 +10934,61 @@ struct VinylPlayerScene: View {
                 }
                     .frame(width: imgW, height: imgH)
                     .position(x: px(0.5), y: py(0.5))
-                // 盘色取色发光：叠在原盘上染色+外发光，
-                // 唱臂是黑的，染色后仍是暗的
+                // 盘体先去色：原薄荷绿盘面抽成浅灰透明，
+                // 再以取色做盘体本身上色（渐变+纹路），
+                // 不是在绿盘上叠一层颜色
                 Ellipse()
-                    .fill(tint)
+                    .fill(Color(white: 0.82))
                     .frame(width: discW, height: discH)
-                    .blendMode(.color)
-                    .opacity(0.55)
+                    .blendMode(.saturation)
                     .position(x: px(0.482), y: py(0.806))
                     .allowsHitTesting(false)
+                Ellipse()
+                    .fill(LinearGradient(
+                        colors: [tint.opacity(0.92),
+                                 tint.opacity(0.62),
+                                 tint.opacity(0.88)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing))
+                    .frame(width: discW, height: discH)
+                    .position(x: px(0.482), y: py(0.806))
+                    .allowsHitTesting(false)
+                // 盘面纹路圈
+                ForEach(0..<7, id: \.self) { i in
+                    Ellipse()
+                        .stroke(.white.opacity(0.20), lineWidth: 1)
+                        .frame(width: discW * (0.96 - Double(i) * 0.09),
+                               height: discH * (0.96 - Double(i) * 0.09))
+                        .position(x: px(0.482), y: py(0.806))
+                        .allowsHitTesting(false)
+                }
                 Ellipse()
                     .fill(tint.opacity(0.35))
                     .frame(width: discW * 0.98, height: discH * 0.96)
                     .blur(radius: 26)
                     .position(x: px(0.482), y: py(0.806))
+                    .allowsHitTesting(false)
+                // 唱臂压回盘面上（盘体上色后重画，不被盖住）
+                Path { p in
+                    p.move(to: CGPoint(x: px(0.748), y: py(0.735)))
+                    p.addLine(to: CGPoint(x: px(0.718), y: py(0.868)))
+                }
+                .stroke(Color(white: 0.08),
+                        style: StrokeStyle(lineWidth: 7,
+                                           lineCap: .round))
+                .allowsHitTesting(false)
+                Circle().fill(Color(white: 0.10))
+                    .frame(width: 34, height: 34)
+                    .overlay(Circle().stroke(.white.opacity(0.35),
+                                             lineWidth: 2)
+                        .frame(width: 18, height: 18))
+                    .position(x: px(0.748), y: py(0.735))
+                    .allowsHitTesting(false)
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(Color(white: 0.08))
+                    .frame(width: 20, height: 34)
+                    .rotationEffect(.degrees(14))
+                    .position(x: px(0.716), y: py(0.872))
                     .allowsHitTesting(false)
                 // 盘心封面跟着唱片旋转 + 转动光纹
                 TimelineView(.animation(minimumInterval: 1.0 / 30.0,
