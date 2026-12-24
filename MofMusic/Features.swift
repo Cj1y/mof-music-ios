@@ -587,7 +587,7 @@ struct VinylAlbumListView: View {
                     .ignoresSafeArea()
                 Color.clear
                     .contentShape(Rectangle())
-                    .onTapGesture { onClose() }
+                    .onTapGesture { closeAnimated() }
                 // 歌曲列表贴在滑出的内页卡面上（右大半）
                 VStack(spacing: 0) {
                     VStack(spacing: 5) {
@@ -683,7 +683,7 @@ struct VinylAlbumListView: View {
                             .contentShape(Rectangle())
                             .onTapGesture {
                                 player.play(songs: songs, startAt: i)
-                                onClose()
+                                closeAnimated()
                             }
                             if j < pageSongs.count - 1 {
                                 Rectangle()
@@ -706,7 +706,7 @@ struct VinylAlbumListView: View {
                         }
                         Button {
                             player.play(songs: songs, startAt: 0)
-                            onClose()
+                            closeAnimated()
                         } label: {
                             HStack(spacing: 10) {
                                 ZStack {
@@ -773,6 +773,18 @@ struct VinylAlbumListView: View {
             }
         }
         .task { await load() }
+    }
+
+    /// 点空白/选歌：内页滑回盒内、镜头拉远，
+    /// 回到唱片界面后再关掉这一层
+    private func closeAnimated() {
+        withAnimation(.spring(response: 0.5,
+                              dampingFraction: 0.88)) {
+            appeared = false
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.52) {
+            onClose()
+        }
     }
 
     private func load() async {
