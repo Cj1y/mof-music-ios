@@ -7957,8 +7957,12 @@ struct PlayerView: View {
         }
         .sheet(item: $queueAlbum) { album in
             NavigationStack {
-                AlbumDetailView(album: album,
-                                showPlayer: .constant(true))
+                if state.playerStyle == "唱片" {
+                    VinylAlbumListView(album: album)
+                } else {
+                    AlbumDetailView(album: album,
+                                    showPlayer: .constant(true))
+                }
             }
             .environmentObject(state).environmentObject(player)
             .environmentObject(player.clock)

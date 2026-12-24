@@ -538,6 +538,246 @@ struct AlbumDetailView: View {
     }
 }
 
+
+/// 唱片样式点立体专辑展开的拟真专辑列表：照唱片画面——
+/// 黑底，立体专辑盒（不发光）旁露出取色发光的黑胶，
+/// 下面曲目像唱片内页歌单，点一首整张专辑进队列播放。
+struct VinylAlbumListView: View {
+    let album: AlbumInfo
+    @EnvironmentObject var player: Player
+    @Environment(\.dismiss) private var dismiss
+    @State private var songs: [Song] = []
+    @State private var artistName: String
+    @State private var loaded = false
+
+    init(album: AlbumInfo) {
+        self.album = album
+        self._artistName = State(initialValue: album.artist ?? "")
+    }
+    private var tint: Color {
+        MontageColorCache.seed(cover: album.cover)?.color
+            ?? Color(red: 0.62, green: 0.92, blue: 0.86)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let box = min(w * 0.52, 220)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    // 头部：立体专辑盒 + 身后露出发光黑胶
+                    ZStack {
+                        Circle()
+                            .fill(LinearGradient(
+                                colors: [tint.opacity(0.95),
+                                         .white.opacity(0.85),
+                                         tint.opacity(0.75)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing))
+                            .frame(width: box * 0.96, height: box * 0.96)
+                            .overlay {
+                                ForEach(0..<6, id: \.self) { i in
+                                    Circle()
+                                        .stroke(.white.opacity(0.35),
+                                                lineWidth: 1)
+                                        .frame(
+                                            width: box * (0.9 - Double(i) * 0.11),
+                                            height: box * (0.9 - Double(i) * 0.11))
+                                }
+                            }
+                            .overlay {
+                                CoverImage(url: album.cover,
+                                           size: box * 0.34,
+                                           cornerRadius: box * 0.17,
+                                           onDark: true)
+                            }
+                            .shadow(color: tint.opacity(0.8),
+                                    radius: 28, y: 4)
+                            .offset(x: box * 0.52)
+                        ZStack {
+                            Rectangle()
+                                .fill(LinearGradient(
+                                    colors: [.white.opacity(0.28),
+                                             .black.opacity(0.55)],
+                                    startPoint: .leading,
+                                    endPoint: .trailing))
+                                .frame(width: 16, height: box * 0.985)
+                                .offset(x: box / 2 + 8, y: 3)
+                            Rectangle().fill(.white.opacity(0.20))
+                                .frame(width: box * 0.985, height: 12)
+                                .offset(x: 4, y: -box / 2 - 6)
+                            Rectangle().fill(Color(white: 0.12))
+                                .frame(width: box, height: box)
+                            CoverImage(url: album.cover, size: box,
+                                       cornerRadius: 4, onDark: true)
+                        }
+                        .frame(width: box, height: box)
+                        .shadow(color: .black.opacity(0.6),
+                                radius: 20, x: 12, y: 16)
+                        .offset(x: -box * 0.28)
+                    }
+                    .rotation3DEffect(.degrees(14),
+                                      axis: (x: 0, y: 1, z: 0),
+                                      perspective: 0.55)
+                    .frame(width: w, height: box + 56)
+                    .padding(.top, 28)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(album.name)
+                            .font(.system(size: 26, weight: .heavy))
+                            .foregroundStyle(.white)
+                            .lineLimit(2)
+                        Text([artistName, album.yearText,
+                              songs.isEmpty ? "" : "\(songs.count) 首"]
+                                .filter { !$0.isEmpty }
+                                .joined(separator: " · "))
+                            .font(.system(size: 14))
+                            .foregroundStyle(.white.opacity(0.6))
+                        Button {
+                            guard !songs.isEmpty else { return }
+                            player.play(songs: songs, startAt: 0)
+                            dismiss()
+                        } label: {
+                            HStack(spacing: 6) {
+                                PlayPauseIcon(isPlaying: false, size: 15)
+                                Text("播放全部")
+                            }
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 9)
+                            .background(tint, in: Capsule())
+                            .shadow(color: tint.opacity(0.6),
+                                    radius: 12, y: 4)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(songs.isEmpty)
+                        .padding(.top, 8)
+                    }
+                    .padding(.horizontal, 22)
+
+                    // 曲目：唱片内页式列表，点歌即播
+                    if !songs.isEmpty {
+                        LazyVStack(spacing: 0) {
+                            ForEach(Array(songs.enumerated()),
+                                    id: \.offset) { i, song in
+                                let playing = player.current?.key == song.key
+                                HStack(spacing: 14) {
+                                    Text("\(i + 1)")
+                                        .font(.system(size: 14,
+                                                      weight: .heavy))
+                                        .foregroundStyle(
+                                            playing ? tint
+                                                : .white.opacity(0.35))
+                                        .frame(width: 26,
+                                               alignment: .trailing)
+                                    VStack(alignment: .leading,
+                                           spacing: 2) {
+                                        Text(song.title)
+                                            .font(.system(
+                                                size: 15,
+                                                weight: playing
+                                                    ? .semibold : .medium))
+                                            .foregroundStyle(
+                                                playing ? tint : .white)
+                                            .lineLimit(1)
+                                        Text(song.artist)
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(
+                                                .white.opacity(0.45))
+                                            .lineLimit(1)
+                                    }
+                                    .frame(maxWidth: .infinity,
+                                           alignment: .leading)
+                                    if playing {
+                                        PlayPauseIcon(
+                                            isPlaying: player.isPlaying,
+                                            size: 16)
+                                            .foregroundStyle(tint)
+                                    }
+                                    Text(song.durationText)
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(
+                                            .white.opacity(0.4))
+                                }
+                                .padding(.vertical, 11)
+                                .padding(.horizontal, 16)
+                                .background(
+                                    playing
+                                        ? tint.opacity(0.12)
+                                        : Color.clear,
+                                    in: RoundedRectangle(
+                                        cornerRadius: 12,
+                                        style: .continuous))
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    player.play(songs: songs,
+                                                startAt: i)
+                                    dismiss()
+                                }
+                                if i < songs.count - 1 {
+                                    Rectangle()
+                                        .fill(.white.opacity(0.07))
+                                        .frame(height: 1)
+                                        .padding(.leading, 56)
+                                }
+                            }
+                        }
+                        .padding(8)
+                        .background(.white.opacity(0.05),
+                                    in: RoundedRectangle(
+                                        cornerRadius: 20,
+                                        style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 20,
+                                             style: .continuous)
+                                .strokeBorder(.white.opacity(0.09),
+                                              lineWidth: 1)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 22)
+                    } else if !loaded {
+                        ProgressView()
+                            .tint(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 40)
+                    } else {
+                        Button("重新加载") {
+                            loaded = false
+                            Task { await load() }
+                        }
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(tint)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 32)
+                    }
+                    Color.clear.frame(height: 48)
+                }
+            }
+            .background(Color.black)
+        }
+        .task { await load() }
+    }
+
+    private func load() async {
+        let key = "album-\(album.source ?? "netease")-\(album.remoteId ?? String(album.id))"
+        if songs.isEmpty, let cached = await PlaylistCache.load(key) {
+            songs = cached.songs
+            loaded = true
+        }
+        let fresh = await API.albumSongs(album: album)
+        if !fresh.songs.isEmpty {
+            songs = fresh.songs
+            PlaylistCache.save(key: key, name: fresh.name,
+                               cover: fresh.cover,
+                               songs: fresh.songs)
+        }
+        if !fresh.artist.isEmpty { artistName = fresh.artist }
+        loaded = true
+        await API.prefetchPlayURLs(Array(songs.prefix(12)))
+    }
+}
+
 // MARK: - 主页样式「瀑布」（照网页）
 //
 // 整屏黑底封面墙，4 列（横屏也 4 列只是放大），正视近大远小
