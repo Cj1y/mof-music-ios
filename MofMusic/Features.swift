@@ -2086,7 +2086,7 @@ enum MontageColorCache {
     }
 
     static let fallback = Entry(r: 0.91, g: 0, b: 0.05)  // #E8000D
-    private static let defaultsKey = "montageCoverColorsV1"
+    private static let defaultsKey = "montageCoverColorsV2"
     private static var memory: [String: Entry] = [:]
     private static var loaded = false
     private static var last: Entry?
@@ -2183,10 +2183,16 @@ enum MontageColorCache {
             let r = Double(pixels[i * 4])
             let g = Double(pixels[i * 4 + 1])
             let b = Double(pixels[i * 4 + 2])
+            // 中心加权：封面主体色在中间，边缘大片底色
+            // （如上粉下黄的黄）不该抢走发光色
+            let cx = Double(i % w) / Double(w - 1) - 0.5
+            let cy = Double(i / w) / Double(h - 1) - 0.5
+            let weight = max(0.35, 1.7 - 2.2 * (cx * cx + cy * cy))
             let bucket = (Int(r) >> 5) << 6 | (Int(g) >> 5) << 3
                 | (Int(b) >> 5)
             var e = buckets[bucket] ?? (0, 0, 0, 0)
-            e.n += 1; e.r += r; e.g += g; e.b += b
+            e.n += weight; e.r += r * weight
+            e.g += g * weight; e.b += b * weight
             buckets[bucket] = e
         }
         var best: (r: Double, g: Double, b: Double)?
@@ -2195,7 +2201,8 @@ enum MontageColorCache {
             let r = e.r / e.n, g = e.g / e.n, b = e.b / e.n
             let mx = max(r, g, b), mn = min(r, g, b)
             let sat = mx > 0 ? (mx - mn) / mx : 0
-            let score = e.n * (0.72 + 0.55 * sat)
+            // 鲜艳色明显加权，灰白黑压低
+            let score = e.n * (0.30 + 1.25 * sat)
             if score > bestScore { bestScore = score; best = (r, g, b) }
         }
         guard let best else { return nil }

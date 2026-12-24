@@ -10875,8 +10875,17 @@ struct VinylPlayerScene: View {
     @State private var switchOpacity: Double = 1
 
     private var tint: Color {
-        MontageColorCache.seed(cover: song.cover)?.color
-            ?? Color(red: 0.62, green: 0.92, blue: 0.86)
+        guard let e = MontageColorCache.seed(cover: song.cover)
+        else { return Color(red: 0.62, green: 0.92, blue: 0.86) }
+        // 发光色提饱和：原色偏灰时盘面发光不显色
+        var hue: CGFloat = 0, sat: CGFloat = 0
+        var bri: CGFloat = 0, alpha: CGFloat = 0
+        UIColor(red: e.r, green: e.g, blue: e.b, alpha: 1)
+            .getHue(&hue, saturation: &sat, brightness: &bri,
+                    alpha: &alpha)
+        return Color(hue: Double(hue),
+                     saturation: min(max(Double(sat), 0.55), 0.95),
+                     brightness: min(max(Double(bri), 0.72), 0.98))
     }
     private func angle(at date: Date) -> Double {
         baseAngle + (player.isPlaying
@@ -10899,14 +10908,15 @@ struct VinylPlayerScene: View {
         GeometryReader { geo in
             let w = geo.size.width
             let h = geo.size.height
-            // 底图 1080x2400 占满裁切，算出图在屏上的实际矩形，
-            // 唱片/专辑/歌词都按图内比例定位，不随屏变错位
+            // 底图 1080x2400 按宽铺满、底边对齐：顶部大片
+            // 黑底可裁，底部唱机底座必须完整显示（照效果图），
+            // 不能上下居中裁切把底座切掉
             let imgAspect: CGFloat = 1080.0 / 2400.0
-            let scale = max(w / imgAspect, h)
+            let scale = w / imgAspect
             let imgW = imgAspect * scale
             let imgH = scale
             let imgX = (w - imgW) / 2
-            let imgY = (h - imgH) / 2
+            let imgY = h - imgH
             let px: (CGFloat) -> CGFloat = { imgX + imgW * $0 }
             let py: (CGFloat) -> CGFloat = { imgY + imgH * $0 }
             // 原盘：中心 (0.482, 0.806)，宽约图宽 1.0，
@@ -10922,9 +10932,8 @@ struct VinylPlayerScene: View {
                         Color.black
                     }
                 }
-                    .scaledToFill()
-                    .frame(width: w, height: h)
-                    .clipped()
+                    .frame(width: imgW, height: imgH)
+                    .position(x: px(0.5), y: py(0.5))
                 // 盘色取色发光：叠在原盘上染色+外发光，
                 // 唱臂是黑的，染色后仍是暗的
                 Ellipse()
@@ -10999,21 +11008,60 @@ struct VinylPlayerScene: View {
                         }
                     }
                     .frame(width: album * 1.5, alignment: .leading)
-                    ZStack {
-                        Rectangle()
-                            .fill(LinearGradient(
-                                colors: [.white.opacity(0.35),
-                                         .black.opacity(0.55)],
-                                startPoint: .leading, endPoint: .trailing))
-                            .frame(width: 12, height: album * 0.985)
-                            .offset(x: -album / 2 - 6, y: 2)
-                        Rectangle().fill(Color(white: 0.12))
-                            .frame(width: album, height: album)
-                        SongCoverImage(song: song, size: album,
-                                       cornerRadius: 3, onDark: true)
+                    // 真立体包装盒：正面封面 + 左侧书脊面 +
+                    // 顶面，厚度错位画出盒体，塑封斜光扫过正面
+                    let depth = album * 0.10
+                    let dy = depth * 0.62
+                    ZStack(alignment: .topLeading) {
+                        // 顶面
+                        Path { p in
+                            p.move(to: CGPoint(x: 0, y: 0))
+                            p.addLine(to: CGPoint(x: album, y: 0))
+                            p.addLine(to: CGPoint(x: album + depth, y: dy))
+                            p.addLine(to: CGPoint(x: depth, y: dy))
+                            p.closeSubpath()
+                        }
+                        .fill(LinearGradient(
+                            colors: [.white.opacity(0.55),
+                                     .white.opacity(0.16)],
+                            startPoint: .top, endPoint: .bottom))
+                        // 左侧书脊面（盒厚）
+                        Path { p in
+                            p.move(to: CGPoint(x: 0, y: 0))
+                            p.addLine(to: CGPoint(x: depth, y: dy))
+                            p.addLine(to: CGPoint(x: depth,
+                                                  y: dy + album))
+                            p.addLine(to: CGPoint(x: 0, y: album))
+                            p.closeSubpath()
+                        }
+                        .fill(LinearGradient(
+                            colors: [.white.opacity(0.34),
+                                     .black.opacity(0.42)],
+                            startPoint: .leading, endPoint: .trailing))
+                        // 正面封面
+                        ZStack {
+                            Rectangle().fill(Color(white: 0.12))
+                                .frame(width: album, height: album)
+                            SongCoverImage(song: song, size: album,
+                                           cornerRadius: 2, onDark: true)
+                            // 塑封斜光
+                            LinearGradient(
+                                colors: [.clear,
+                                         .white.opacity(0.20), .clear],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing)
+                                .frame(width: album, height: album)
+                                .allowsHitTesting(false)
+                            Rectangle()
+                                .stroke(.white.opacity(0.28),
+                                        lineWidth: 1)
+                                .frame(width: album, height: album)
+                        }
+                        .frame(width: album, height: album)
+                        .offset(x: depth, y: dy)
                     }
-                    .frame(width: album, height: album)
-                    .shadow(color: .black.opacity(0.6),
+                    .frame(width: album + depth, height: album + dy)
+                    .shadow(color: .black.opacity(0.65),
                             radius: 16, x: 8, y: 12)
                     .contentShape(Rectangle())
                     .highPriorityGesture(TapGesture().onEnded {
@@ -11021,12 +11069,15 @@ struct VinylPlayerScene: View {
                     })
                     .accessibilityLabel("展开专辑")
                 }
-                .rotation3DEffect(.degrees(18),
+                .rotation3DEffect(.degrees(10),
                                   axis: (x: 0, y: 1, z: 0),
                                   perspective: 0.55)
                 .offset(x: switchOffset + dragX * 0.5)
                 .opacity(switchOpacity)
-                .position(x: px(0.27), y: py(0.50))
+                // 左边留边，歌词和专辑不被屏边裁掉
+                .frame(width: w, alignment: .leading)
+                .padding(.leading, 22)
+                .position(x: w / 2, y: py(0.50))
             }
             .frame(width: w, height: h)
             .clipped()
