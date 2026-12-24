@@ -4114,27 +4114,6 @@ struct VinylAlbum3DScene: UIViewRepresentable {
         glow.position = SCNVector3(0.4, -0.9, 2.6)
         root.addChildNode(glow)
 
-        // 地面
-        let floor = SCNNode(geometry: SCNPlane(width: 16, height: 10))
-        floor.geometry?.materials = [material(
-            UIColor(white: 0.045, alpha: 1))]
-        floor.eulerAngles.x = -.pi / 2
-        floor.position = SCNVector3(0, -1.62, 0.4)
-        root.addChildNode(floor)
-
-        // 左上歌词平面（同空间，斜朝镜头）
-        let lyricImg = Self.textImage(title: title, artist: artist)
-        let lyricMat = SCNMaterial()
-        lyricMat.diffuse.contents = lyricImg
-        lyricMat.emission.contents = lyricImg
-        lyricMat.isDoubleSided = true
-        let lyrics = SCNNode(geometry: SCNPlane(width: 3.0, height: 1.35))
-        lyrics.geometry?.materials = [lyricMat]
-        lyrics.position = SCNVector3(-1.65, 2.55, -0.9)
-        lyrics.eulerAngles.y = 0.30
-        lyrics.eulerAngles.z = 0.06
-        root.addChildNode(lyrics)
-
         // 专辑盒：真盒体厚度，左后方只露部分
         let box = SCNBox(width: 2.25, height: 2.65, length: 0.17,
                          chamferRadius: 0.015)
@@ -4196,20 +4175,6 @@ struct VinylAlbum3DScene: UIViewRepresentable {
         context.coordinator.disc = discGroup
         discGroup.runAction(.repeatForever(
             .rotateBy(x: 0, y: .pi * 2, z: 0, duration: 7)))
-
-        // 唱臂
-        let arm = SCNNode(geometry: SCNCylinder(radius: 0.035,
-                                                height: 1.65))
-        arm.geometry?.materials = [material(UIColor(white: 0.05, alpha: 1))]
-        arm.position = SCNVector3(1.72, -1.05, 1.45)
-        arm.eulerAngles.z = 0.22
-        arm.eulerAngles.x = 0.55
-        root.addChildNode(arm)
-        let pivot = SCNNode(geometry: SCNCylinder(radius: 0.17,
-                                                  height: 0.22))
-        pivot.geometry?.materials = [material(UIColor(white: 0.16, alpha: 1))]
-        pivot.position = SCNVector3(1.95, -1.42, 0.72)
-        root.addChildNode(pivot)
 
         // 封面贴到盒正面和盘心
         if let url = URL(string: cover), !cover.isEmpty {
