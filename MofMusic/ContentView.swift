@@ -10965,66 +10965,13 @@ struct VinylPlayerScene: View {
                 }
                     .frame(width: imgW, height: imgH)
                     .position(x: px(0.5), y: py(0.5))
-                // 底图唱片已去薄荷绿、是浅灰半透明盘（纹路
-                // 边缘发亮都在图里）；这里只给灰盘上封面色：
-                // color 混合只换色相饱和、保留盘面明暗纹路，
-                // 不是不透明实心色层盖盘
-                Ellipse()
-                    .fill(RadialGradient(
-                        colors: [tint.opacity(0.85),
-                                 tint.opacity(0.55),
-                                 tint.opacity(0.78)],
-                        center: .center,
-                        startRadius: discW * 0.10,
-                        endRadius: discW * 0.52))
-                    .frame(width: discW, height: discH)
-                    .blendMode(.color)
-                    .opacity(0.62)
-                    .position(x: px(0.50), y: py(0.798))
+                // 背景图已去掉唱片；只有发光唱片和立体
+                // 专辑是真 3D 模型，叠在背景图上
+                Vinyl3DObjects(cover: song.cover,
+                               tint: UIColor(tint),
+                               playing: player.isPlaying)
+                    .frame(width: w, height: h)
                     .allowsHitTesting(false)
-                // 发光：同色柔光只提亮盘沿和纹路
-                Ellipse()
-                    .stroke(tint.opacity(0.55), lineWidth: 3)
-                    .frame(width: discW * 0.99, height: discH * 0.99)
-                    .blur(radius: 5)
-                    .blendMode(.screen)
-                    .position(x: px(0.50), y: py(0.798))
-                    .allowsHitTesting(false)
-                Ellipse()
-                    .fill(tint.opacity(0.16))
-                    .frame(width: discW * 0.96, height: discH * 0.94)
-                    .blur(radius: 22)
-                    .blendMode(.screen)
-                    .position(x: px(0.50), y: py(0.798))
-                    .allowsHitTesting(false)
-                // 盘心封面跟着唱片旋转（原唱臂在底图里，
-                // 不重画假唱臂）
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0,
-                                        paused: !player.isPlaying)) { ctx in
-                    ZStack {
-                        SongCoverImage(song: song,
-                                       size: discW * 0.365,
-                                       cornerRadius: discW * 0.1825,
-                                       onDark: true)
-                            .id(song.key)
-                            .transition(.opacity)
-                        Circle()
-                            .trim(from: 0.02, to: 0.30)
-                            .stroke(.white.opacity(0.22),
-                                    style: StrokeStyle(
-                                        lineWidth: discW * 0.05,
-                                        lineCap: .round))
-                            .frame(width: discW * 0.80,
-                                   height: discW * 0.80)
-                            .blur(radius: 6)
-                            .blendMode(.screen)
-                    }
-                    .frame(width: discW, height: discW)
-                    .rotationEffect(.degrees(angle(at: ctx.date)))
-                    .scaleEffect(y: discH / discW)
-                }
-                .position(x: px(0.50), y: py(0.790))
-                .allowsHitTesting(false)
                 Ellipse()
                     .fill(.clear)
                     .frame(width: discW, height: discH)
@@ -11068,100 +11015,13 @@ struct VinylPlayerScene: View {
                                       axis: (x: 0.25, y: 1, z: 0),
                                       anchor: .bottomLeading,
                                       perspective: 0.55)
-                    // 包装盒：左后方书脊侧面（厚度）+ 正面
-                    // 梯形透视封面 + 顶边厚度 + 塑封光 + 落影
-                    ZStack(alignment: .topLeading) {
-                        Ellipse()
-                            .fill(.black.opacity(0.55))
-                            .frame(width: album * 1.05, height: 18)
-                            .blur(radius: 8)
-                            .offset(x: depth * 0.4, y: frontH - 6)
-                        // 书脊侧面
-                        Path { p in
-                            p.move(to: CGPoint(x: 0, y: slope * 0.75))
-                            p.addLine(to: CGPoint(x: depth, y: slope))
-                            p.addLine(to: CGPoint(x: depth, y: frontH))
-                            p.addLine(to: CGPoint(x: 0,
-                                                  y: frontH - slope * 0.25))
-                            p.closeSubpath()
-                        }
-                        .fill(LinearGradient(
-                            colors: [Color(white: 0.72),
-                                     Color(white: 0.38),
-                                     Color(white: 0.20)],
-                            startPoint: .leading, endPoint: .trailing))
-                        Text(song.title)
-                            .font(.system(size: 8, weight: .medium))
-                            .foregroundStyle(.black.opacity(0.55))
-                            .lineLimit(1)
-                            .frame(width: frontH * 0.8)
-                            .rotationEffect(.degrees(-90))
-                            .position(x: depth * 0.48,
-                                      y: frontH * 0.52)
-                            .allowsHitTesting(false)
-                        // 正面封面（梯形透视：顶/底边向右上斜）
-                        ZStack {
-                            Rectangle().fill(Color(white: 0.12))
-                            SongCoverImage(song: song, size: album,
-                                           cornerRadius: 0, onDark: true)
-                                .scaleEffect(x: 1, y: frontH / album)
-                            LinearGradient(
-                                colors: [.black.opacity(0.28), .clear,
-                                         .white.opacity(0.14), .clear],
-                                startPoint: .leading,
-                                endPoint: .trailing)
-                            LinearGradient(
-                                colors: [.clear,
-                                         .white.opacity(0.18), .clear],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing)
-                        }
-                        .frame(width: album, height: frontH)
-                        .mask {
-                            Path { p in
-                                p.move(to: CGPoint(x: 0, y: slope))
-                                p.addLine(to: CGPoint(x: album, y: 0))
-                                p.addLine(to: CGPoint(
-                                    x: album, y: frontH - slope))
-                                p.addLine(to: CGPoint(x: 0, y: frontH))
-                                p.closeSubpath()
-                            }
-                            .fill(.white)
-                        }
-                        .overlay {
-                            Path { p in
-                                p.move(to: CGPoint(x: 0, y: slope))
-                                p.addLine(to: CGPoint(x: album, y: 0))
-                                p.addLine(to: CGPoint(
-                                    x: album, y: frontH - slope))
-                                p.addLine(to: CGPoint(x: 0, y: frontH))
-                                p.closeSubpath()
-                            }
-                            .stroke(.white.opacity(0.35), lineWidth: 1)
-                        }
-                        .offset(x: depth, y: 0)
-                        // 顶边厚度
-                        Path { p in
-                            p.move(to: CGPoint(x: 0, y: slope * 0.75))
-                            p.addLine(to: CGPoint(x: depth, y: slope))
-                            p.addLine(to: CGPoint(x: depth + album, y: 0))
-                            p.addLine(to: CGPoint(x: album - depth * 0.4,
-                                                  y: -slope * 0.22))
-                            p.closeSubpath()
-                        }
-                        .fill(LinearGradient(
-                            colors: [Color(white: 0.55),
-                                     Color(white: 0.16)],
-                            startPoint: .leading, endPoint: .trailing))
-                    }
-                    .frame(width: album + depth, height: frontH + 8)
-                    .shadow(color: .black.opacity(0.6),
-                            radius: 14, x: 6, y: 10)
-                    .contentShape(Rectangle())
-                    .highPriorityGesture(TapGesture().onEnded {
-                        onTapAlbum()
-                    })
-                    .accessibilityLabel("展开专辑")
+                    Color.clear
+                        .frame(width: album + depth, height: frontH + 8)
+                        .contentShape(Rectangle())
+                        .highPriorityGesture(TapGesture().onEnded {
+                            onTapAlbum()
+                        })
+                        .accessibilityLabel("展开专辑")
                 }
                 .offset(x: switchOffset + dragX * 0.5)
                 .opacity(switchOpacity)

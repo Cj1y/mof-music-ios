@@ -580,12 +580,16 @@ struct VinylAlbumListView: View {
             ZStack {
                 // 真 3D 空间：盒/内页卡/唱片/歌词同场景，
                 // 卡片从盒内右滑，镜头移动拉近跟卡
-                VinylAlbum3DScene(
-                    cover: album.cover, tint: tintUIColor,
-                    title: player.current?.title ?? album.name,
-                    artist: player.current?.artist ?? artistName,
-                    opened: appeared, playing: player.isPlaying)
+                if let bg = VinylSceneImage.uiImage {
+                    Image(uiImage: bg).resizable()
+                        .scaledToFill()
+                        .ignoresSafeArea()
+                }
+                Vinyl3DObjects(cover: album.cover, tint: tintUIColor,
+                               playing: player.isPlaying,
+                               zoomed: appeared)
                     .ignoresSafeArea()
+                    .allowsHitTesting(false)
                 Color.clear
                     .contentShape(Rectangle())
                     .onTapGesture { closeAnimated() }
@@ -4051,180 +4055,160 @@ final class SiriMediaHandler: NSObject,
 /// 专辑内页真 3D 空间：专辑盒（左、只露部分）、内页卡片、
 /// 下方唱片、左上歌词同在一个 SceneKit 场景里前后远近；
 /// 点开时卡片从盒内向右滑出，镜头同时移动拉近跟到卡片。
-struct VinylAlbum3DScene: UIViewRepresentable {
+/// 只有发光唱片和立体专辑是真 3D 模型，其他（背景图、
+/// 歌词、内页列表）都是普通界面。背景图已去掉唱片。
+struct Vinyl3DObjects: UIViewRepresentable {
     let cover: String
     let tint: UIColor
-    let title: String
-    let artist: String
-    let opened: Bool
     let playing: Bool
+    var zoomed = false
 
     final class Coordinator {
+        var scene: SCNScene?
         var camera: SCNNode?
-        var card: SCNNode?
         var disc: SCNNode?
-        var lastOpened = false
-        var coverLoaded = false
+        var front: SCNMaterial?
+        var label: SCNMaterial?
+        var spine: SCNMaterial?
+        var discMat: SCNMaterial?
+        var key = ""
+        var zoomed = false
+        var playing = false
     }
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    private func material(_ color: UIColor,
-                          emission: UIColor? = nil,
-                          opacity: CGFloat = 1) -> SCNMaterial {
-        let m = SCNMaterial()
-        m.diffuse.contents = color
-        m.specular.contents = UIColor.white
-        m.shininess = 0.55
-        m.transparency = opacity
-        if let emission { m.emission.contents = emission }
-        return m
-    }
-
     func makeUIView(context: Context) -> SCNView {
-        let view = SCNView()
-        view.backgroundColor = .black
-        view.antialiasingMode = .multisampling4X
-        view.preferredFramesPerSecond = 60
-        let scene = SCNScene()
-        scene.background.contents = UIColor.black
-        view.scene = scene
-        let root = scene.rootNode
-
-        let camera = SCNNode()
-        camera.camera = SCNCamera()
-        camera.camera?.fieldOfView = 46
-        camera.position = SCNVector3(0, 1.7, 8.2)
-        camera.look(at: SCNVector3(0, 0.55, 0))
-        root.addChildNode(camera)
-        context.coordinator.camera = camera
-
-        let ambient = SCNNode()
-        ambient.light = SCNLight(); ambient.light?.type = .ambient
-        ambient.light?.intensity = 520
-        root.addChildNode(ambient)
-        let key = SCNNode()
-        key.light = SCNLight(); key.light?.type = .directional
-        key.light?.intensity = 950
-        key.position = SCNVector3(-3, 6, 6)
-        key.look(at: SCNVector3(0, 0, 0))
-        root.addChildNode(key)
-        let glow = SCNNode()
-        glow.light = SCNLight(); glow.light?.type = .omni
-        glow.light?.color = tint; glow.light?.intensity = 650
-        glow.position = SCNVector3(0.4, -0.9, 2.6)
-        root.addChildNode(glow)
-
-        // 专辑盒：真盒体厚度，左后方只露部分
-        let box = SCNBox(width: 2.25, height: 2.65, length: 0.17,
-                         chamferRadius: 0.015)
-        let spine = material(tint.withAlphaComponent(0.88),
-                             emission: tint.withAlphaComponent(0.18))
-        let dark = material(tint.withAlphaComponent(0.42))
-        let front = material(UIColor(white: 0.16, alpha: 1))
-        front.name = "coverFront"
-        box.materials = [front, dark, dark, spine, dark, dark]
-        let albumNode = SCNNode(geometry: box)
-        albumNode.name = "albumBox"
-        albumNode.position = SCNVector3(-2.05, 0.42, -0.62)
-        albumNode.eulerAngles.y = 0.34
-        root.addChildNode(albumNode)
-
-        // 内页卡片：先藏在盒内，打开向右滑出
-        let cardGeo = SCNBox(width: 3.15, height: 3.95, length: 0.055,
-                             chamferRadius: 0.03)
-        let cardFront = material(
-            UIColor(red: 0.035, green: 0.05, blue: 0.09, alpha: 1),
-            emission: tint.withAlphaComponent(0.10))
-        let cardEdge = material(tint.withAlphaComponent(0.75),
-                                emission: tint.withAlphaComponent(0.45))
-        cardGeo.materials = [cardFront, cardEdge, dark,
-                             cardEdge, cardEdge, dark]
-        let card = SCNNode(geometry: cardGeo)
-        card.position = SCNVector3(-1.55, 0.38, -0.25)
-        card.eulerAngles.y = -0.10
-        root.addChildNode(card)
-        context.coordinator.card = card
-
-        // 下方唱片：浅灰半透明盘体取封面色发光，纹路圈圈
-        let discGroup = SCNNode()
-        discGroup.position = SCNVector3(0.42, -1.78, 1.25)
-        let discMat = material(tint.withAlphaComponent(0.92),
-                               emission: tint.withAlphaComponent(0.55),
-                               opacity: 0.58)
-        let disc = SCNNode(geometry: SCNCylinder(radius: 1.95,
-                                                 height: 0.045))
-        disc.geometry?.materials = [discMat]
-        discGroup.addChildNode(disc)
-        for i in 0..<7 {
-            let ring = SCNNode(geometry: SCNTorus(
-                ringRadius: 0.78 + CGFloat(i) * 0.17, pipeRadius: 0.006))
-            ring.geometry?.materials = [material(
-                UIColor.white.withAlphaComponent(0.85),
-                emission: tint.withAlphaComponent(0.7), opacity: 0.55)]
-            ring.position.y = 0.028
-            discGroup.addChildNode(ring)
-        }
-        let labelMat = material(UIColor(white: 0.12, alpha: 1))
-        labelMat.name = "coverLabel"
-        let label = SCNNode(geometry: SCNCylinder(radius: 0.64,
-                                                  height: 0.055))
-        label.geometry?.materials = [labelMat]
-        label.position.y = 0.012
-        discGroup.addChildNode(label)
-        root.addChildNode(discGroup)
-        context.coordinator.disc = discGroup
-        discGroup.runAction(.repeatForever(
-            .rotateBy(x: 0, y: .pi * 2, z: 0, duration: 7)))
-
-        // 封面贴到盒正面和盘心
-        if let url = URL(string: cover), !cover.isEmpty {
-            URLSession.shared.dataTask(with: url) { data, _, _ in
-                guard let data, let img = UIImage(data: data)
-                else { return }
-                DispatchQueue.main.async {
-                    front.diffuse.contents = img
-                    labelMat.diffuse.contents = img
-                }
-            }.resume()
-        }
-        return view
-    }
-
-    func updateUIView(_ view: SCNView, context: Context) {
+        let v = SCNView()
+        v.backgroundColor = .clear
+        v.isOpaque = false
+        v.antialiasingMode = .multisampling4X
+        v.preferredFramesPerSecond = 60
+        v.rendersContinuously = true
         let c = context.coordinator
-        c.disc?.speed = playing ? 1 : 0
-        guard opened != c.lastOpened else { return }
-        c.lastOpened = opened
-        SCNTransaction.begin()
-        SCNTransaction.animationDuration = 0.5
-        SCNTransaction.animationTimingFunction =
-            CAMediaTimingFunction(name: .easeInEaseOut)
-        if opened {
-            c.card?.position = SCNVector3(0.62, 0.42, 0.15)
-            c.camera?.position = SCNVector3(0.72, 1.38, 6.1)
-            c.camera?.look(at: SCNVector3(0.45, 0.55, 0))
-        } else {
-            c.card?.position = SCNVector3(-1.55, 0.38, -0.25)
-            c.camera?.position = SCNVector3(0, 1.7, 8.2)
-            c.camera?.look(at: SCNVector3(0, 0.55, 0))
+        let scene = SCNScene()
+        scene.background.contents = UIColor.clear
+        let cam = SCNCamera()
+        cam.fieldOfView = 46
+        cam.zNear = 0.1
+        cam.zFar = 60
+        let camNode = SCNNode()
+        camNode.camera = cam
+        camNode.position = SCNVector3(0, 2.4, 9.5)
+        camNode.look(at: SCNVector3(0, -0.3, 0))
+        scene.rootNode.addChildNode(camNode)
+        let amb = SCNNode()
+        amb.light = SCNLight()
+        amb.light?.type = .ambient
+        amb.light?.intensity = 650
+        scene.rootNode.addChildNode(amb)
+        let key = SCNNode()
+        key.light = SCNLight()
+        key.light?.type = .directional
+        key.light?.intensity = 900
+        key.position = SCNVector3(3, 6, 6)
+        key.look(at: SCNVector3(0, 0, 0))
+        scene.rootNode.addChildNode(key)
+        // 立体专辑盒模型：封面贴正面，侧面封面取色填充
+        let front = SCNMaterial()
+        front.diffuse.contents = UIColor(white: 0.15, alpha: 1)
+        front.roughness.contents = 0.35
+        let spine = SCNMaterial()
+        spine.diffuse.contents = tint.withAlphaComponent(0.9)
+        spine.emission.contents = tint.withAlphaComponent(0.18)
+        let side = SCNMaterial()
+        side.diffuse.contents = tint.withAlphaComponent(0.45)
+        let box = SCNBox(width: 2.15, height: 2.5, length: 0.17,
+                         chamferRadius: 0.02)
+        box.materials = [front, side, side, spine, side, side]
+        let albumNode = SCNNode(geometry: box)
+        albumNode.position = SCNVector3(-1.72, 0.32, -0.9)
+        albumNode.eulerAngles = SCNVector3(0, 0.34, 0)
+        scene.rootNode.addChildNode(albumNode)
+        // 发光唱片模型：浅灰半透明底、封面色发光、
+        // 纹路圈、盘心封面贴图，跟着转
+        let discGroup = SCNNode()
+        discGroup.position = SCNVector3(0.1, -2.72, 0.7)
+        let discMat = SCNMaterial()
+        discMat.diffuse.contents = tint.withAlphaComponent(0.42)
+        discMat.emission.contents = tint.withAlphaComponent(0.55)
+        discMat.transparency = 0.78
+        discMat.roughness.contents = 0.15
+        let disc = SCNCylinder(radius: 2.42, height: 0.045)
+        disc.materials = [discMat]
+        discGroup.addChildNode(SCNNode(geometry: disc))
+        for i in 0..<8 {
+            let r = 0.95 + CGFloat(i) * 0.19
+            let ringMat = SCNMaterial()
+            ringMat.diffuse.contents =
+                UIColor.white.withAlphaComponent(0.5)
+            ringMat.emission.contents = tint.withAlphaComponent(0.7)
+            let ring = SCNTorus(ringRadius: r, pipeRadius: 0.012)
+            ring.materials = [ringMat]
+            let rn = SCNNode(geometry: ring)
+            rn.eulerAngles = SCNVector3(Float.pi / 2, 0, 0)
+            rn.position = SCNVector3(0, 0.03, 0)
+            discGroup.addChildNode(rn)
         }
-        SCNTransaction.commit()
+        let label = SCNMaterial()
+        label.diffuse.contents = UIColor(white: 0.12, alpha: 1)
+        let labelGeo = SCNCylinder(radius: 0.88, height: 0.055)
+        labelGeo.materials = [label]
+        discGroup.addChildNode(SCNNode(geometry: labelGeo))
+        scene.rootNode.addChildNode(discGroup)
+        v.scene = scene
+        c.scene = scene
+        c.camera = camNode
+        c.disc = discGroup
+        c.front = front
+        c.label = label
+        c.spine = spine
+        c.discMat = discMat
+        return v
     }
 
-    private static func textImage(title: String,
-                                  artist: String) -> UIImage {
-        let size = CGSize(width: 900, height: 405)
-        return UIGraphicsImageRenderer(size: size).image { _ in
-            UIColor.clear.setFill()
-            UIRectFill(CGRect(origin: .zero, size: size))
-            let t = NSAttributedString(string: title, attributes: [
-                .font: UIFont.systemFont(ofSize: 92, weight: .semibold),
-                .foregroundColor: UIColor.white])
-            t.draw(at: CGPoint(x: 10, y: 30))
-            let a = NSAttributedString(string: artist, attributes: [
-                .font: UIFont.systemFont(ofSize: 54, weight: .regular),
-                .foregroundColor: UIColor.white.withAlphaComponent(0.62)])
-            a.draw(at: CGPoint(x: 12, y: 180))
+    func updateUIView(_ v: SCNView, context: Context) {
+        let c = context.coordinator
+        if c.key != cover {
+            c.key = cover
+            if let url = URL(string: cover) {
+                let front = c.front
+                let label = c.label
+                URLSession.shared.dataTask(with: url) { data, _, _ in
+                    guard let data, let img = UIImage(data: data)
+                    else { return }
+                    DispatchQueue.main.async {
+                        front?.diffuse.contents = img
+                        label?.diffuse.contents = img
+                    }
+                }.resume()
+            }
+        }
+        c.spine?.diffuse.contents = tint.withAlphaComponent(0.9)
+        c.discMat?.diffuse.contents = tint.withAlphaComponent(0.42)
+        c.discMat?.emission.contents = tint.withAlphaComponent(0.55)
+        if c.playing != playing {
+            c.playing = playing
+            c.disc?.removeAction(forKey: "spin")
+            if playing {
+                c.disc?.runAction(.repeatForever(
+                    .rotateBy(x: 0, y: CGFloat.pi * 2, z: 0,
+                              duration: 3.0)), forKey: "spin")
+            }
+        }
+        if c.zoomed != zoomed {
+            c.zoomed = zoomed
+            SCNTransaction.begin()
+            SCNTransaction.animationDuration = 0.5
+            SCNTransaction.animationTimingFunction =
+                CAMediaTimingFunction(name: .easeInEaseOut)
+            if zoomed {
+                c.camera?.position = SCNVector3(0.72, 1.8, 7.0)
+                c.camera?.look(at: SCNVector3(0.42, -0.2, 0))
+            } else {
+                c.camera?.position = SCNVector3(0, 2.4, 9.5)
+                c.camera?.look(at: SCNVector3(0, -0.3, 0))
+            }
+            SCNTransaction.commit()
         }
     }
 }
