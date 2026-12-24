@@ -7902,10 +7902,25 @@ struct PlayerView: View {
                         // 左滑下一首、右滑上一首（上一首不看播了几秒）
                         // 沉浸时直接切，不唤醒控件
                         if !immersive { pokeImmersive() }
-                        if dx < 0 { player.next() } else { player.previous(force: true) }
-                        withAnimation(.easeOut(duration: 0.18)) {
-                            coverDragX = 0
-                            dragDown = 0
+                        // 切歌动画自然：旧封面顺滑动方向移出
+                        // 画面外，新封面从另一边画面外进入
+                        // 目标位置，背景颜色慢慢过渡（见背景层）
+                        let dir: CGFloat = dx < 0 ? -1 : 1
+                        let off = max(screenWidth, 320)
+                        dragDown = 0
+                        withAnimation(.easeIn(duration: 0.22)) {
+                            coverDragX = dir * off
+                        }
+                        Task { @MainActor in
+                            try? await Task.sleep(
+                                nanoseconds: 220_000_000)
+                            if dir < 0 { player.next() }
+                            else { player.previous(force: true) }
+                            coverDragX = -dir * off
+                            withAnimation(.spring(response: 0.45,
+                                                  dampingFraction: 0.88)) {
+                                coverDragX = 0
+                            }
                         }
                     } else if dy <= -56, abs(dy) > abs(dx) {
                         // 上滑直接开列表，沉浸时不先唤醒；
