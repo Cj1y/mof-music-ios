@@ -7086,7 +7086,7 @@ struct PlayerView: View {
             if near, sameSong {
                 doubleTapFavorite(song)
             } else {
-                showLyrics = true
+                withAnimation(.easeInOut(duration: 0.35)) { showLyrics = true }
             }
             return
         }
@@ -7104,7 +7104,7 @@ struct PlayerView: View {
             guard !closing, !showLyrics, !immersive, !landscapeNow,
                   dragDown == 0, coverDragX == 0,
                   player.current?.key == key else { return }
-            showLyrics = true
+            withAnimation(.easeInOut(duration: 0.35)) { showLyrics = true }
         }
     }
 
@@ -7296,9 +7296,11 @@ struct PlayerView: View {
                                    onInteract: { pokeImmersive() },
                                    onBlankTap: {
                                        if immersive { wakeImmersive() }
-                                       else { pokeImmersive(); showLyrics = false }
+                                       else { pokeImmersive(); withAnimation(.easeInOut(duration: 0.35)) { showLyrics = false } }
                                    })
                             .frame(maxHeight: .infinity)
+                            .transition(.opacity.combined(
+                                with: .offset(y: 28)))
                             // 经典沉浸歌词往下延进藏起来的控件那截（照网页 -116）
                             .padding(.bottom, immersive && !minimal ? -116 : 0)
                     } else if let song = player.current {
@@ -7330,6 +7332,8 @@ struct PlayerView: View {
                                 .modifier(CoverTapModifier {
                                     handleCoverTap(at: $0)
                                 })
+                                .transition(.opacity.combined(
+                                    with: .scale(scale: 0.97)))
                         } else if minimal {
                             // 歌词贴歌名上方：不再按封面底锚定（那样
                             // 歌词在中下、下面空一大截）。上方整块是
@@ -7455,7 +7459,7 @@ struct PlayerView: View {
                                 .onTapGesture {
                                     guard showLyrics else { return }
                                     if immersive { wakeImmersive() }
-                                    else { pokeImmersive(); showLyrics = false }
+                                    else { pokeImmersive(); withAnimation(.easeInOut(duration: 0.35)) { showLyrics = false } }
                                 }
                             progressBar(height: 40, line: 4, bottomPad: 2)
                                 .padding(.horizontal, 20)
@@ -7495,7 +7499,7 @@ struct PlayerView: View {
                                     if immersive { wakeImmersive() }
                                     else {
                                         pokeImmersive()
-                                        showLyrics.toggle()
+                                        withAnimation(.easeInOut(duration: 0.35)) { showLyrics.toggle() }
                                     }
                                 } label: {
                                     Color.clear
@@ -7595,7 +7599,7 @@ struct PlayerView: View {
                                 Color.clear
                                     .contentShape(Rectangle())
                                     .onTapGesture {
-                                        pokeImmersive(); showLyrics = false
+                                        pokeImmersive(); withAnimation(.easeInOut(duration: 0.35)) { showLyrics = false }
                                     }
                             }
                         }
@@ -7657,7 +7661,7 @@ struct PlayerView: View {
             }
             .onChange(of: landscape) { isLand in
                 landscapeNow = isLand
-                if isLand { showLyrics = false }
+                if isLand { withAnimation(.easeInOut(duration: 0.35)) { showLyrics = false } }
                 // 排版尺寸按新方向窗口最终尺寸一次定好，不拿
                 // 转屏半路的 geo 尺寸，不然控件转完还要跳一下
                 let winBounds = UIApplication.shared.connectedScenes
@@ -7768,7 +7772,7 @@ struct PlayerView: View {
                     // 点顶部算空白区切封面页，不让系统把歌词滚回顶部
                     .onTapGesture {
                         if immersive { wakeImmersive() }
-                        else { pokeImmersive(); showLyrics = false }
+                        else { pokeImmersive(); withAnimation(.easeInOut(duration: 0.35)) { showLyrics = false } }
                     }
                     .gesture(
                         DragGesture(minimumDistance: 12)
