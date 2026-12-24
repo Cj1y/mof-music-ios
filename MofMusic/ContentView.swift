@@ -8242,7 +8242,12 @@ struct PlayerView: View {
                                maxPixelCap: 480, minPixel: 360)
                         .blur(radius: minimal ? 38 : 26)
                         .drawingGroup()
-                        .transaction { $0.animation = nil }
+                        // 切歌先换封面，背景渐变填充慢慢
+                        // 从当前颜色自然过渡到目标色
+                        .id(song.key)
+                        .transition(.opacity)
+                        .animation(.easeInOut(duration: 1.2),
+                                   value: song.key)
                         // 小图放大铺满屏，虚化后看不出
                         .scaleEffect(max(w, h) * 1.15 / 360)
                         .opacity(minimal ? 0.75 : 0.6)
