@@ -843,16 +843,11 @@ struct VinylAlbumListView: View {
 /// 选中播放后镜头自然过渡回播放器。点空白/下滑回播放器。
 struct VinylShelfView: View {
     @EnvironmentObject var player: Player
+    @EnvironmentObject var state: AppState
+    @State private var albums: [Song] = []
     var onPick: (Song) -> Void = { _ in }
     var onClose: () -> Void = {}
 
-    private var albums: [Song] {
-        var seen = Set<String>()
-        return player.queue.filter { song in
-            let key = song.cover.isEmpty ? song.key : song.cover
-            return seen.insert(key).inserted
-        }
-    }
 
     var body: some View {
         GeometryReader { geo in
@@ -863,7 +858,7 @@ struct VinylShelfView: View {
                 Color.black.opacity(0.92).ignoresSafeArea()
                     .onTapGesture { onClose() }
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
                         Text("专辑架")
                             .font(.system(size: 26, weight: .heavy))
                             .foregroundStyle(.white)
@@ -901,7 +896,9 @@ struct VinylShelfView: View {
                                                 SongCoverImage(
                                                     song: song, size: box,
                                                     cornerRadius: 3,
-                                                    onDark: true)
+                                                    onDark: true,
+                                                    maxPixelCap: 360,
+                                                    minPixel: 240)
                                             }
                                             .frame(width: box, height: box)
                                             .shadow(color: .black.opacity(0.6),
@@ -945,6 +942,37 @@ struct VinylShelfView: View {
         .gesture(DragGesture(minimumDistance: 30).onEnded { v in
             if v.translation.height > 70 { onClose() }
         })
+        .task { await loadAlbums() }
+    }
+
+    /// 歌单全部专辑：本地歌单 + 当前队列 + 已缓存的同步/账号
+    /// 歌单歌曲，按封面去重一次算好；架子 LazyVStack 滑到哪
+    /// 画到哪，封面只解小图，不卡不耗电。不为架子批量联网拉歌单。
+    private func loadAlbums() async {
+        var seen = Set<String>()
+        var out: [Song] = []
+        func add(_ songs: [Song]) {
+            for song in songs {
+                let key = song.cover.isEmpty ? song.key : song.cover
+                if seen.insert(key).inserted { out.append(song) }
+            }
+        }
+        add(player.queue)
+        for pl in state.localPlaylists { add(pl.songs) }
+        albums = out
+        for pl in state.syncedPlaylists + state.accountPlaylists {
+            let key: String
+            if let source = pl.source, let accountId = pl.accountId {
+                key = "pl-\(source)-\(accountId)-\(pl.remoteId ?? String(pl.id))"
+            } else {
+                key = "pl-\(pl.id)"
+            }
+            if let cached = PlaylistCache.memory(key)
+                ?? await PlaylistCache.load(key) {
+                add(cached.songs)
+            }
+        }
+        albums = out
     }
 }
 

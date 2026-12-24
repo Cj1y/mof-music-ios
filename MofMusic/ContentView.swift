@@ -8890,7 +8890,7 @@ struct VinylPlayerScene: View {
                 Ellipse()
                     .fill(tint.opacity(0.28))
                     .frame(width: disc, height: disc * 0.46)
-                    .blur(radius: 42)
+                    .blur(radius: 24)
                     .position(x: w / 2, y: h * 0.80)
                 // 立体专辑 + 上方歌词：同组同朝向 3D 倾斜
                 VStack(alignment: .leading, spacing: 20) {
@@ -8954,7 +8954,8 @@ struct VinylPlayerScene: View {
                             radius: 24, y: 16)
                     .position(x: w / 2, y: h * 0.83)
                 // 发光黑胶：转动层先转再压扁，盘心封面跟着转
-                TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { ctx in
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0,
+                                        paused: !player.isPlaying)) { ctx in
                     ZStack {
                         Ellipse()
                             .fill(LinearGradient(
