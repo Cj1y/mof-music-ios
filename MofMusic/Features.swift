@@ -552,7 +552,7 @@ struct VinylAlbumListView: View {
     @State private var loaded = false
     @State private var page = 0
     @State private var flipDrag: CGFloat = 0
-    private let pageSize = 8
+    private let pageSize = 6
     private var pageCount: Int {
         max(1, (songs.count + pageSize - 1) / pageSize)
     }
@@ -568,183 +568,166 @@ struct VinylAlbumListView: View {
     }
 
     @State private var appeared = false
+    private var tintUIColor: UIColor {
+        guard let e = MontageColorCache.seed(cover: album.cover)
+        else { return UIColor(red: 0.62, green: 0.92, blue: 0.86, alpha: 1) }
+        return UIColor(red: e.r, green: e.g, blue: e.b, alpha: 1)
+    }
     var body: some View {
         GeometryReader { geo in
             let w = geo.size.width
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    // 专辑内页头：专辑名居中衬线、歌手在下，
-                    // 左边露出封面书脊，内页从专辑里滑出
-                    HStack(alignment: .top, spacing: 0) {
-                        CoverImage(url: album.cover, size: w * 0.20,
-                                   cornerRadius: 2, onDark: true)
-                            .frame(width: w * 0.20, height: w * 0.42)
-                            .clipped()
-                            .rotation3DEffect(.degrees(24),
-                                              axis: (x: 0, y: 1, z: 0),
-                                              perspective: 0.5)
-                            .offset(x: appeared ? -w * 0.06 : w * 0.10)
-                        VStack(spacing: 6) {
-                            Text(album.name)
-                                .font(.system(size: 21, weight: .semibold,
-                                              design: .serif))
-                                .foregroundStyle(.white)
-                                .multilineTextAlignment(.center)
-                                .lineLimit(2)
-                            Text([artistName, album.yearText]
-                                    .filter { !$0.isEmpty }
-                                    .joined(separator: " · "))
-                                .font(.system(size: 12))
-                                .foregroundStyle(.white.opacity(0.55))
-                            Rectangle().fill(tint.opacity(0.7))
-                                .frame(width: 44, height: 1)
-                                .padding(.top, 4)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 18)
-                        .padding(.trailing, 14)
+            ZStack {
+                // 真 3D 空间：盒/内页卡/唱片/歌词同场景，
+                // 卡片从盒内右滑，镜头移动拉近跟卡
+                VinylAlbum3DScene(
+                    cover: album.cover, tint: tintUIColor,
+                    title: player.current?.title ?? album.name,
+                    artist: player.current?.artist ?? artistName,
+                    opened: appeared, playing: player.isPlaying)
+                    .ignoresSafeArea()
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture { onClose() }
+                // 歌曲列表贴在滑出的内页卡面上（右大半）
+                VStack(spacing: 0) {
+                    VStack(spacing: 5) {
+                        Text(album.name)
+                            .font(.system(size: 20, weight: .semibold,
+                                          design: .serif))
+                            .foregroundStyle(.white)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                        Text([artistName, album.yearText]
+                                .filter { !$0.isEmpty }
+                                .joined(separator: " · "))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.white.opacity(0.55))
+                        Rectangle().fill(tint.opacity(0.7))
+                            .frame(width: 44, height: 1)
+                            .padding(.top, 3)
                     }
-                    .padding(.top, 26)
-
-                    // 曲目：唱片内页歌单，歌多时拟真翻页
-                    // （左右滑翻另一页，3D 翻页动作），点歌即播
+                    .padding(.top, 20).padding(.bottom, 10)
                     if !songs.isEmpty {
                         let start = min(page, pageCount - 1) * pageSize
                         let pageSongs = Array(
                             songs[start..<min(start + pageSize,
                                               songs.count)])
-                        VStack(spacing: 0) {
-                            ForEach(Array(pageSongs.enumerated()),
-                                    id: \.offset) { j, song in
-                                let i = start + j
-                                let playing = player.current?.key == song.key
-                                HStack(spacing: 14) {
-                                    Text(String(format: "%02d", i + 1))
-                                        .font(.system(size: 14,
-                                                      weight: .heavy))
+                        ForEach(Array(pageSongs.enumerated()),
+                                id: \.offset) { j, song in
+                            let i = start + j
+                            let playing = player.current?.key == song.key
+                            HStack(spacing: 12) {
+                                Text(String(format: "%02d", i + 1))
+                                    .font(.system(size: 13,
+                                                  weight: .heavy))
+                                    .foregroundStyle(
+                                        playing ? tint
+                                            : .white.opacity(0.35))
+                                    .frame(width: 26,
+                                           alignment: .trailing)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(song.title)
+                                        .font(.system(
+                                            size: 15,
+                                            weight: playing
+                                                ? .semibold : .medium))
                                         .foregroundStyle(
-                                            playing ? tint
-                                                : .white.opacity(0.35))
-                                        .frame(width: 26,
-                                               alignment: .trailing)
-                                    VStack(alignment: .leading,
-                                           spacing: 2) {
-                                        Text(song.title)
-                                            .font(.system(
-                                                size: 15,
-                                                weight: playing
-                                                    ? .semibold : .medium))
-                                            .foregroundStyle(
-                                                playing ? tint : .white)
-                                            .lineLimit(1)
-                                        Text(song.artist)
-                                            .font(.system(size: 13))
-                                            .foregroundStyle(
-                                                .white.opacity(0.45))
-                                            .lineLimit(1)
-                                    }
-                                    .frame(maxWidth: .infinity,
-                                           alignment: .leading)
-                                    if playing {
-                                        PlayPauseIcon(
-                                            isPlaying: player.isPlaying,
-                                            size: 16)
-                                            .foregroundStyle(tint)
-                                    }
-                                    Text(song.durationText)
-                                        .font(.system(size: 13))
+                                            playing ? tint : .white)
+                                        .lineLimit(1)
+                                    Text(song.artist)
+                                        .font(.system(size: 12))
                                         .foregroundStyle(
-                                            .white.opacity(0.4))
+                                            .white.opacity(0.45))
+                                        .lineLimit(1)
                                 }
-                                .padding(.vertical, 11)
-                                .padding(.horizontal, 16)
-                                .background(
-                                    playing
-                                        ? tint.opacity(0.12)
-                                        : Color.clear,
-                                    in: RoundedRectangle(
+                                .frame(maxWidth: .infinity,
+                                       alignment: .leading)
+                                Text(song.durationText)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(
+                                        .white.opacity(0.4))
+                                ZStack {
+                                    Circle()
+                                        .fill(playing ? tint
+                                              : Color.clear)
+                                        .overlay(Circle().stroke(
+                                            .white.opacity(0.35),
+                                            lineWidth: 1))
+                                        .frame(width: 30, height: 30)
+                                    PlayPauseIcon(
+                                        isPlaying: playing
+                                            && player.isPlaying,
+                                        size: 13)
+                                        .foregroundStyle(
+                                            playing ? .black : .white)
+                                }
+                            }
+                            .padding(.vertical, 9)
+                            .padding(.horizontal, 14)
+                            .background(
+                                playing ? tint.opacity(0.16)
+                                    : Color.clear,
+                                in: RoundedRectangle(
+                                    cornerRadius: 12,
+                                    style: .continuous))
+                            .overlay {
+                                if playing {
+                                    RoundedRectangle(
                                         cornerRadius: 12,
-                                        style: .continuous))
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    player.play(songs: songs,
-                                                startAt: i)
-                                    onClose()
-                                }
-                                if j < pageSongs.count - 1 {
-                                    Rectangle()
-                                        .fill(.white.opacity(0.07))
-                                        .frame(height: 1)
-                                        .padding(.leading, 56)
+                                        style: .continuous)
+                                        .strokeBorder(
+                                            tint.opacity(0.65),
+                                            lineWidth: 1)
                                 }
                             }
-                            Spacer(minLength: 0)
-                            if pageCount > 1 {
-                                HStack(spacing: 6) {
-                                    ForEach(0..<pageCount, id: \.self) { p in
-                                        Capsule()
-                                            .fill(p == page ? tint
-                                                  : .white.opacity(0.25))
-                                            .frame(width: p == page ? 18 : 6,
-                                                   height: 6)
-                                    }
-                                }
-                                .padding(.vertical, 12)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                player.play(songs: songs, startAt: i)
+                                onClose()
+                            }
+                            if j < pageSongs.count - 1 {
+                                Rectangle()
+                                    .fill(.white.opacity(0.07))
+                                    .frame(height: 1)
+                                    .padding(.leading, 52)
                             }
                         }
-                        .padding(8)
-                        .frame(height: 520)
-                        .background(LinearGradient(
-                                colors: [Color(white: 0.10),
-                                         Color(white: 0.05)],
-                                startPoint: .top, endPoint: .bottom),
-                                    in: RoundedRectangle(
-                                        cornerRadius: 4,
-                                        style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 4,
-                                             style: .continuous)
-                                .strokeBorder(.white.opacity(0.14),
-                                              lineWidth: 1)
-                        }
-                        // 拟真翻页：拖动时整页绕左脊 3D 翻起，
-                        // 松手过半翻到另一页，不够弹回
-                        .rotation3DEffect(
-                            .degrees(Double(flipDrag) / 6),
-                            axis: (x: 0, y: 1, z: 0),
-                            anchor: flipDrag < 0 ? .leading : .trailing,
-                            perspective: 0.55)
-                        .offset(x: flipDrag * 0.35)
-                        .shadow(color: .black.opacity(
-                                    min(abs(flipDrag) / 300, 0.5)),
-                                radius: 18, x: flipDrag < 0 ? 12 : -12)
-                        .gesture(
-                            DragGesture(minimumDistance: 24)
-                                .onChanged { v in
-                                    guard abs(v.translation.width)
-                                            > abs(v.translation.height)
-                                    else { return }
-                                    flipDrag = v.translation.width
+                        if pageCount > 1 {
+                            HStack(spacing: 6) {
+                                ForEach(0..<pageCount, id: \.self) { p in
+                                    Capsule()
+                                        .fill(p == page ? tint
+                                              : .white.opacity(0.25))
+                                        .frame(width: p == page ? 18 : 6,
+                                               height: 6)
                                 }
-                                .onEnded { v in
-                                    let dx = v.translation.width
-                                    withAnimation(.spring(
-                                        response: 0.5,
-                                        dampingFraction: 0.85)) {
-                                        if dx < -60, page < pageCount - 1 {
-                                            page += 1
-                                        } else if dx > 60, page > 0 {
-                                            page -= 1
-                                        }
-                                        flipDrag = 0
-                                    }
-                                })
+                            }
+                            .padding(.vertical, 10)
+                        }
+                        Button {
+                            player.play(songs: songs, startAt: 0)
+                            onClose()
+                        } label: {
+                            HStack(spacing: 10) {
+                                ZStack {
+                                    Circle().stroke(tint, lineWidth: 1.5)
+                                        .frame(width: 40, height: 40)
+                                    PlayPauseIcon(isPlaying: false,
+                                                  size: 16)
+                                        .foregroundStyle(tint)
+                                }
+                                Text("播放全部")
+                                    .font(.system(size: 14))
+                                    .foregroundStyle(
+                                        .white.opacity(0.85))
+                                Spacer()
+                            }
+                        }
+                        .buttonStyle(.plain)
                         .padding(.horizontal, 16)
-                        .padding(.top, 22)
+                        .padding(.vertical, 8)
                     } else if !loaded {
-                        ProgressView()
-                            .tint(.white)
-                            .frame(maxWidth: .infinity)
+                        ProgressView().tint(.white)
                             .padding(.top, 40)
                     } else {
                         Button("重新加载") {
@@ -753,40 +736,38 @@ struct VinylAlbumListView: View {
                         }
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(tint)
-                        .frame(maxWidth: .infinity)
                         .padding(.top, 32)
                     }
-                    if !songs.isEmpty {
-                        Button {
-                            player.play(songs: songs, startAt: 0)
-                            onClose()
-                        } label: {
-                            HStack(spacing: 12) {
-                                ZStack {
-                                    Circle().stroke(tint, lineWidth: 1.5)
-                                        .frame(width: 44, height: 44)
-                                    PlayPauseIcon(isPlaying: false, size: 18)
-                                        .foregroundStyle(tint)
-                                }
-                                Text("播放全部")
-                                    .font(.system(size: 14))
-                                    .foregroundStyle(.white.opacity(0.85))
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.leading, 22).padding(.top, 18)
-                    }
-                    Color.clear.frame(height: 48)
+                    Spacer(minLength: 0)
                 }
+                .frame(width: w * 0.79, height: geo.size.height * 0.62)
+                .rotation3DEffect(.degrees(-7),
+                                  axis: (x: 0, y: 1, z: 0),
+                                  perspective: 0.55)
+                .scaleEffect(appeared ? 1 : 0.88)
+                .offset(x: appeared ? w * 0.095 : -w * 0.30,
+                        y: -geo.size.height * 0.045)
+                .opacity(appeared ? 1 : 0)
+                .gesture(
+                    DragGesture(minimumDistance: 24)
+                        .onEnded { v in
+                            let dx = v.translation.width
+                            guard abs(dx) > abs(v.translation.height)
+                            else { return }
+                            withAnimation(.spring(response: 0.45,
+                                                  dampingFraction: 0.86)) {
+                                if dx < -60, page < pageCount - 1 {
+                                    page += 1
+                                } else if dx > 60, page > 0 {
+                                    page -= 1
+                                }
+                            }
+                        })
             }
             .background(Color.black)
-            // 内页从专辑滑出、镜头拉近
-            .scaleEffect(appeared ? 1 : 0.90)
-            .offset(x: appeared ? 0 : -46)
-            .opacity(appeared ? 1 : 0.4)
             .onAppear {
-                withAnimation(.spring(response: 0.62,
-                                      dampingFraction: 0.86)) {
+                withAnimation(.spring(response: 0.85,
+                                      dampingFraction: 0.88)) {
                     appeared = true
                 }
             }
@@ -4052,3 +4033,221 @@ final class SiriMediaHandler: NSObject,
     }
 }
 #endif
+
+import SceneKit
+
+/// 专辑内页真 3D 空间：专辑盒（左、只露部分）、内页卡片、
+/// 下方唱片、左上歌词同在一个 SceneKit 场景里前后远近；
+/// 点开时卡片从盒内向右滑出，镜头同时移动拉近跟到卡片。
+struct VinylAlbum3DScene: UIViewRepresentable {
+    let cover: String
+    let tint: UIColor
+    let title: String
+    let artist: String
+    let opened: Bool
+    let playing: Bool
+
+    final class Coordinator {
+        var camera: SCNNode?
+        var card: SCNNode?
+        var disc: SCNNode?
+        var lastOpened = false
+        var coverLoaded = false
+    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    private func material(_ color: UIColor,
+                          emission: UIColor? = nil,
+                          opacity: CGFloat = 1) -> SCNMaterial {
+        let m = SCNMaterial()
+        m.diffuse.contents = color
+        m.specular.contents = UIColor.white
+        m.shininess = 0.55
+        m.transparency = opacity
+        if let emission { m.emission.contents = emission }
+        return m
+    }
+
+    func makeUIView(context: Context) -> SCNView {
+        let view = SCNView()
+        view.backgroundColor = .black
+        view.antialiasingMode = .multisampling4X
+        view.preferredFramesPerSecond = 60
+        let scene = SCNScene()
+        scene.background.contents = UIColor.black
+        view.scene = scene
+        let root = scene.rootNode
+
+        let camera = SCNNode()
+        camera.camera = SCNCamera()
+        camera.camera?.fieldOfView = 46
+        camera.position = SCNVector3(0, 1.7, 8.2)
+        camera.look(at: SCNVector3(0, 0.55, 0))
+        root.addChildNode(camera)
+        context.coordinator.camera = camera
+
+        let ambient = SCNNode()
+        ambient.light = SCNLight(); ambient.light?.type = .ambient
+        ambient.light?.intensity = 520
+        root.addChildNode(ambient)
+        let key = SCNNode()
+        key.light = SCNLight(); key.light?.type = .directional
+        key.light?.intensity = 950
+        key.position = SCNVector3(-3, 6, 6)
+        key.look(at: SCNVector3(0, 0, 0))
+        root.addChildNode(key)
+        let glow = SCNNode()
+        glow.light = SCNLight(); glow.light?.type = .omni
+        glow.light?.color = tint; glow.light?.intensity = 650
+        glow.position = SCNVector3(0.4, -0.9, 2.6)
+        root.addChildNode(glow)
+
+        // 地面
+        let floor = SCNNode(geometry: SCNPlane(width: 16, height: 10))
+        floor.geometry?.materials = [material(
+            UIColor(white: 0.045, alpha: 1))]
+        floor.eulerAngles.x = -.pi / 2
+        floor.position = SCNVector3(0, -1.62, 0.4)
+        root.addChildNode(floor)
+
+        // 左上歌词平面（同空间，斜朝镜头）
+        let lyricImg = Self.textImage(title: title, artist: artist)
+        let lyricMat = SCNMaterial()
+        lyricMat.diffuse.contents = lyricImg
+        lyricMat.emission.contents = lyricImg
+        lyricMat.isDoubleSided = true
+        let lyrics = SCNNode(geometry: SCNPlane(width: 3.0, height: 1.35))
+        lyrics.geometry?.materials = [lyricMat]
+        lyrics.position = SCNVector3(-1.65, 2.55, -0.9)
+        lyrics.eulerAngles.y = 0.30
+        lyrics.eulerAngles.z = 0.06
+        root.addChildNode(lyrics)
+
+        // 专辑盒：真盒体厚度，左后方只露部分
+        let box = SCNBox(width: 2.25, height: 2.65, length: 0.17,
+                         chamferRadius: 0.015)
+        let spine = material(UIColor(white: 0.62, alpha: 1))
+        let dark = material(UIColor(white: 0.10, alpha: 1))
+        let front = material(UIColor(white: 0.16, alpha: 1))
+        front.name = "coverFront"
+        box.materials = [front, dark, dark, spine, dark, dark]
+        let albumNode = SCNNode(geometry: box)
+        albumNode.name = "albumBox"
+        albumNode.position = SCNVector3(-2.05, 0.42, -0.62)
+        albumNode.eulerAngles.y = 0.34
+        root.addChildNode(albumNode)
+
+        // 内页卡片：先藏在盒内，打开向右滑出
+        let cardGeo = SCNBox(width: 3.15, height: 3.95, length: 0.055,
+                             chamferRadius: 0.03)
+        let cardFront = material(
+            UIColor(red: 0.035, green: 0.05, blue: 0.09, alpha: 1),
+            emission: tint.withAlphaComponent(0.10))
+        let cardEdge = material(tint.withAlphaComponent(0.75),
+                                emission: tint.withAlphaComponent(0.45))
+        cardGeo.materials = [cardFront, cardEdge, dark,
+                             cardEdge, cardEdge, dark]
+        let card = SCNNode(geometry: cardGeo)
+        card.position = SCNVector3(-1.55, 0.38, -0.25)
+        card.eulerAngles.y = -0.10
+        root.addChildNode(card)
+        context.coordinator.card = card
+
+        // 下方唱片：浅灰半透明盘体取封面色发光，纹路圈圈
+        let discGroup = SCNNode()
+        discGroup.position = SCNVector3(0.42, -1.78, 1.25)
+        let discMat = material(tint.withAlphaComponent(0.92),
+                               emission: tint.withAlphaComponent(0.55),
+                               opacity: 0.58)
+        let disc = SCNNode(geometry: SCNCylinder(radius: 1.95,
+                                                 height: 0.045))
+        disc.geometry?.materials = [discMat]
+        discGroup.addChildNode(disc)
+        for i in 0..<7 {
+            let ring = SCNNode(geometry: SCNTorus(
+                ringRadius: 0.78 + CGFloat(i) * 0.17, pipeRadius: 0.006))
+            ring.geometry?.materials = [material(
+                UIColor.white.withAlphaComponent(0.85),
+                emission: tint.withAlphaComponent(0.7), opacity: 0.55)]
+            ring.position.y = 0.028
+            discGroup.addChildNode(ring)
+        }
+        let labelMat = material(UIColor(white: 0.12, alpha: 1))
+        labelMat.name = "coverLabel"
+        let label = SCNNode(geometry: SCNCylinder(radius: 0.64,
+                                                  height: 0.055))
+        label.geometry?.materials = [labelMat]
+        label.position.y = 0.012
+        discGroup.addChildNode(label)
+        root.addChildNode(discGroup)
+        context.coordinator.disc = discGroup
+        discGroup.runAction(.repeatForever(
+            .rotateBy(x: 0, y: .pi * 2, z: 0, duration: 7)))
+
+        // 唱臂
+        let arm = SCNNode(geometry: SCNCylinder(radius: 0.035,
+                                                height: 1.65))
+        arm.geometry?.materials = [material(UIColor(white: 0.05, alpha: 1))]
+        arm.position = SCNVector3(1.72, -1.05, 1.45)
+        arm.eulerAngles.z = 0.22
+        arm.eulerAngles.x = 0.55
+        root.addChildNode(arm)
+        let pivot = SCNNode(geometry: SCNCylinder(radius: 0.17,
+                                                  height: 0.22))
+        pivot.geometry?.materials = [material(UIColor(white: 0.16, alpha: 1))]
+        pivot.position = SCNVector3(1.95, -1.42, 0.72)
+        root.addChildNode(pivot)
+
+        // 封面贴到盒正面和盘心
+        if let url = URL(string: cover), !cover.isEmpty {
+            Task.detached {
+                guard let (data, _) = try? await URLSession.shared
+                    .data(from: url), let img = UIImage(data: data)
+                else { return }
+                await MainActor.run {
+                    front.diffuse.contents = img
+                    labelMat.diffuse.contents = img
+                }
+            }
+        }
+        return view
+    }
+
+    func updateUIView(_ view: SCNView, context: Context) {
+        let c = context.coordinator
+        c.disc?.speed = playing ? 1 : 0
+        guard opened != c.lastOpened else { return }
+        c.lastOpened = opened
+        SCNTransaction.begin()
+        SCNTransaction.animationDuration = 0.85
+        SCNTransaction.animationTimingFunction =
+            CAMediaTimingFunction(name: .easeInEaseOut)
+        if opened {
+            c.card?.position = SCNVector3(0.62, 0.42, 0.15)
+            c.camera?.position = SCNVector3(0.72, 1.38, 6.1)
+            c.camera?.look(at: SCNVector3(0.45, 0.55, 0))
+        } else {
+            c.card?.position = SCNVector3(-1.55, 0.38, -0.25)
+            c.camera?.position = SCNVector3(0, 1.7, 8.2)
+            c.camera?.look(at: SCNVector3(0, 0.55, 0))
+        }
+        SCNTransaction.commit()
+    }
+
+    private static func textImage(title: String,
+                                  artist: String) -> UIImage {
+        let size = CGSize(width: 900, height: 405)
+        return UIGraphicsImageRenderer(size: size).image { _ in
+            UIColor.clear.setFill()
+            UIRectFill(CGRect(origin: .zero, size: size))
+            let t = NSAttributedString(string: title, attributes: [
+                .font: UIFont.systemFont(ofSize: 92, weight: .semibold),
+                .foregroundColor: UIColor.white])
+            t.draw(at: CGPoint(x: 10, y: 30))
+            let a = NSAttributedString(string: artist, attributes: [
+                .font: UIFont.systemFont(ofSize: 54, weight: .regular),
+                .foregroundColor: UIColor.white.withAlphaComponent(0.62)])
+            a.draw(at: CGPoint(x: 12, y: 180))
+        }
+    }
+}

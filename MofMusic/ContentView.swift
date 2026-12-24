@@ -7327,7 +7327,7 @@ struct PlayerView: View {
                                 // 列表盖上来方便选歌；点空白退出
                                 // 镜头回到正常视角
                                 .scaleEffect(vinylAlbum == nil ? 1 : 1.22)
-                                .blur(radius: vinylAlbum == nil ? 0 : 3)
+                                .blur(radius: 0)
                                 .animation(.spring(response: 0.55,
                                                    dampingFraction: 0.86),
                                            value: vinylAlbum?.id)
@@ -7855,12 +7855,7 @@ struct PlayerView: View {
                     .environmentObject(state)
                     .environmentObject(player)
                     .environmentObject(player.clock)
-                    .clipShape(RoundedRectangle(cornerRadius: 28,
-                                                style: .continuous))
-                    .shadow(color: .black.opacity(0.65),
-                            radius: 30, y: 18)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 36)
+                    .ignoresSafeArea()
                 }
                 .transition(.scale(scale: 0.72, anchor: .center)
                     .combined(with: .opacity))
