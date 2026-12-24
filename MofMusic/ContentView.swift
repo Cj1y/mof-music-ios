@@ -6317,6 +6317,7 @@ struct PlayerView: View {
     @State private var queueArtist: ArtistInfo? = nil
     @State private var queueAlbum: AlbumInfo? = nil
     @State private var vinylAlbum: AlbumInfo? = nil
+    @State private var showVinylShelf = false
     @State private var queueFavSong: Song? = nil
     @State private var dragDown: CGFloat = 0
     @State private var coverDragX: CGFloat = 0
@@ -7800,6 +7801,28 @@ struct PlayerView: View {
         }
          .overlay { favPopOverlay }
         .overlay {
+            if showVinylShelf {
+                VinylShelfView(onPick: { song in
+                    // 选中专辑展开列表选歌，播了自然过渡回播放器
+                    withAnimation(.spring(response: 0.5,
+                                          dampingFraction: 0.88)) {
+                        showVinylShelf = false
+                    }
+                    openQueueAlbum(song)
+                }, onClose: {
+                    withAnimation(.spring(response: 0.5,
+                                          dampingFraction: 0.88)) {
+                        showVinylShelf = false
+                    }
+                })
+                .environmentObject(state)
+                .environmentObject(player)
+                .environmentObject(player.clock)
+                .transition(.move(edge: .bottom)
+                    .combined(with: .opacity))
+            }
+        }
+        .overlay {
             if let album = vinylAlbum {
                 ZStack {
                     Color.black.opacity(0.45)
@@ -7876,11 +7899,19 @@ struct PlayerView: View {
                             dragDown = 0
                         }
                     } else if dy <= -56, abs(dy) > abs(dx) {
-                        // 上滑直接开列表，沉浸时不先唤醒
+                        // 上滑直接开列表，沉浸时不先唤醒；
+                        // 唱片样式上滑视角上移进专辑架选歌
                         if !immersive { pokeImmersive() }
                         coverDragX = 0
                         dragDown = 0
-                        showQueue = true
+                        if vinyl, vinylAlbum == nil {
+                            withAnimation(.spring(response: 0.55,
+                                                  dampingFraction: 0.88)) {
+                                showVinylShelf = true
+                            }
+                        } else {
+                            showQueue = true
+                        }
                     } else if (dy > 80 || v.predictedEndTranslation.height > 220),
                               abs(dy) > abs(dx) {
                         closePlayer()

@@ -837,6 +837,117 @@ struct VinylAlbumListView: View {
     }
 }
 
+
+/// 唱片样式上滑进入的专辑架：当前队列的歌按封面去重摆上
+/// 木架，立体专辑盒一排排，点一张展开它的专辑列表选歌，
+/// 选中播放后镜头自然过渡回播放器。点空白/下滑回播放器。
+struct VinylShelfView: View {
+    @EnvironmentObject var player: Player
+    var onPick: (Song) -> Void = { _ in }
+    var onClose: () -> Void = {}
+
+    private var albums: [Song] {
+        var seen = Set<String>()
+        return player.queue.filter { song in
+            let key = song.cover.isEmpty ? song.key : song.cover
+            return seen.insert(key).inserted
+        }
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let cols = 3
+            let box = (w - 64) / CGFloat(cols)
+            ZStack {
+                Color.black.opacity(0.92).ignoresSafeArea()
+                    .onTapGesture { onClose() }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("专辑架")
+                            .font(.system(size: 26, weight: .heavy))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 22)
+                            .padding(.top, 54)
+                            .padding(.bottom, 18)
+                        let rows = stride(from: 0, to: albums.count,
+                                          by: cols).map {
+                            Array(albums[$0..<min($0 + cols,
+                                                   albums.count)])
+                        }
+                        ForEach(Array(rows.enumerated()),
+                                id: \.offset) { _, row in
+                            VStack(spacing: 0) {
+                                HStack(alignment: .bottom,
+                                       spacing: 16) {
+                                    ForEach(row) { song in
+                                        VStack(spacing: 8) {
+                                            ZStack {
+                                                Rectangle()
+                                                    .fill(LinearGradient(
+                                                        colors: [
+                                                            .white.opacity(0.28),
+                                                            .black.opacity(0.55)],
+                                                        startPoint: .leading,
+                                                        endPoint: .trailing))
+                                                    .frame(width: 10,
+                                                           height: box * 0.985)
+                                                    .offset(x: box / 2 + 5,
+                                                            y: 2)
+                                                Rectangle()
+                                                    .fill(Color(white: 0.12))
+                                                    .frame(width: box,
+                                                           height: box)
+                                                SongCoverImage(
+                                                    song: song, size: box,
+                                                    cornerRadius: 3,
+                                                    onDark: true)
+                                            }
+                                            .frame(width: box, height: box)
+                                            .shadow(color: .black.opacity(0.6),
+                                                    radius: 10, x: 6, y: 8)
+                                            Text(song.title)
+                                                .font(.system(size: 12))
+                                                .foregroundStyle(
+                                                    .white.opacity(0.75))
+                                                .lineLimit(1)
+                                                .frame(width: box)
+                                        }
+                                        .contentShape(Rectangle())
+                                        .onTapGesture { onPick(song) }
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 22)
+                                // 木架板
+                                RoundedRectangle(cornerRadius: 3)
+                                    .fill(LinearGradient(
+                                        colors: [
+                                            Color(red: 0.42, green: 0.29,
+                                                  blue: 0.18),
+                                            Color(red: 0.24, green: 0.16,
+                                                  blue: 0.10)],
+                                        startPoint: .top,
+                                        endPoint: .bottom))
+                                    .frame(height: 10)
+                                    .shadow(color: .black.opacity(0.7),
+                                            radius: 8, y: 6)
+                                    .padding(.horizontal, 14)
+                                    .padding(.top, 6)
+                                    .padding(.bottom, 26)
+                            }
+                        }
+                        Color.clear.frame(height: 60)
+                    }
+                }
+            }
+        }
+        .gesture(DragGesture(minimumDistance: 30).onEnded { v in
+            if v.translation.height > 70 { onClose() }
+        })
+    }
+}
+
 // MARK: - 主页样式「瀑布」（照网页）
 //
 // 整屏黑底封面墙，4 列（横屏也 4 列只是放大），正视近大远小
