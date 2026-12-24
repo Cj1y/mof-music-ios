@@ -557,8 +557,9 @@ struct VinylAlbumListView: View {
         max(1, (songs.count + pageSize - 1) / pageSize)
     }
 
-    init(album: AlbumInfo) {
+    init(album: AlbumInfo, onClose: @escaping () -> Void = {}) {
         self.album = album
+        self.onClose = onClose
         self._artistName = State(initialValue: album.artist ?? "")
     }
     private var tint: Color {
