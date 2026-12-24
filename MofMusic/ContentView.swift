@@ -10907,8 +10907,8 @@ struct VinylPlayerScene: View {
             let imgH = scale
             let imgX = (w - imgW) / 2
             let imgY = (h - imgH) / 2
-            func px(_ fx: CGFloat) -> CGFloat { imgX + imgW * fx }
-            func py(_ fy: CGFloat) -> CGFloat { imgY + imgH * fy }
+            let px: (CGFloat) -> CGFloat = { imgX + imgW * $0 }
+            let py: (CGFloat) -> CGFloat = { imgY + imgH * $0 }
             // 原盘：中心 (0.482, 0.806)，宽约图宽 1.0，
             // 高约图高 0.257；黑心中心 (0.482, 0.790)
             let discW = imgW * 1.0
