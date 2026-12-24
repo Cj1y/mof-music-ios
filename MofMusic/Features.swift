@@ -550,6 +550,12 @@ struct VinylAlbumListView: View {
     @State private var songs: [Song] = []
     @State private var artistName: String
     @State private var loaded = false
+    @State private var page = 0
+    @State private var flipDrag: CGFloat = 0
+    private let pageSize = 8
+    private var pageCount: Int {
+        max(1, (songs.count + pageSize - 1) / pageSize)
+    }
 
     init(album: AlbumInfo) {
         self.album = album
@@ -657,11 +663,17 @@ struct VinylAlbumListView: View {
                     }
                     .padding(.horizontal, 22)
 
-                    // 曲目：唱片内页式列表，点歌即播
+                    // 曲目：唱片内页歌单，歌多时拟真翻页
+                    // （左右滑翻另一页，3D 翻页动作），点歌即播
                     if !songs.isEmpty {
-                        LazyVStack(spacing: 0) {
-                            ForEach(Array(songs.enumerated()),
-                                    id: \.offset) { i, song in
+                        let start = min(page, pageCount - 1) * pageSize
+                        let pageSongs = Array(
+                            songs[start..<min(start + pageSize,
+                                              songs.count)])
+                        VStack(spacing: 0) {
+                            ForEach(Array(pageSongs.enumerated()),
+                                    id: \.offset) { j, song in
+                                let i = start + j
                                 let playing = player.current?.key == song.key
                                 HStack(spacing: 14) {
                                     Text("\(i + 1)")
@@ -716,15 +728,29 @@ struct VinylAlbumListView: View {
                                                 startAt: i)
                                     onClose()
                                 }
-                                if i < songs.count - 1 {
+                                if j < pageSongs.count - 1 {
                                     Rectangle()
                                         .fill(.white.opacity(0.07))
                                         .frame(height: 1)
                                         .padding(.leading, 56)
                                 }
                             }
+                            Spacer(minLength: 0)
+                            if pageCount > 1 {
+                                HStack(spacing: 6) {
+                                    ForEach(0..<pageCount, id: \.self) { p in
+                                        Capsule()
+                                            .fill(p == page ? tint
+                                                  : .white.opacity(0.25))
+                                            .frame(width: p == page ? 18 : 6,
+                                                   height: 6)
+                                    }
+                                }
+                                .padding(.vertical, 12)
+                            }
                         }
                         .padding(8)
+                        .frame(height: 520)
                         .background(.white.opacity(0.05),
                                     in: RoundedRectangle(
                                         cornerRadius: 20,
@@ -735,6 +761,38 @@ struct VinylAlbumListView: View {
                                 .strokeBorder(.white.opacity(0.09),
                                               lineWidth: 1)
                         }
+                        // 拟真翻页：拖动时整页绕左脊 3D 翻起，
+                        // 松手过半翻到另一页，不够弹回
+                        .rotation3DEffect(
+                            .degrees(Double(flipDrag) / 6),
+                            axis: (x: 0, y: 1, z: 0),
+                            anchor: flipDrag < 0 ? .leading : .trailing,
+                            perspective: 0.55)
+                        .offset(x: flipDrag * 0.35)
+                        .shadow(color: .black.opacity(
+                                    min(abs(flipDrag) / 300, 0.5)),
+                                radius: 18, x: flipDrag < 0 ? 12 : -12)
+                        .gesture(
+                            DragGesture(minimumDistance: 24)
+                                .onChanged { v in
+                                    guard abs(v.translation.width)
+                                            > abs(v.translation.height)
+                                    else { return }
+                                    flipDrag = v.translation.width
+                                }
+                                .onEnded { v in
+                                    let dx = v.translation.width
+                                    withAnimation(.spring(
+                                        response: 0.5,
+                                        dampingFraction: 0.85)) {
+                                        if dx < -60, page < pageCount - 1 {
+                                            page += 1
+                                        } else if dx > 60, page > 0 {
+                                            page -= 1
+                                        }
+                                        flipDrag = 0
+                                    }
+                                })
                         .padding(.horizontal, 16)
                         .padding(.top, 22)
                     } else if !loaded {
