@@ -1208,7 +1208,7 @@ struct WaterfallView: View {
                 // 瀑布背景跟随系统：浅色日间浅底，深色黑底
                 (colorScheme == .dark
                     ? Color.black
-                    : Color(red: 0.96, green: 0.96, blue: 0.97))
+                    : Color(red: 0.92, green: 0.92, blue: 0.93))
                     .ignoresSafeArea()
                 if usesSystemScroll {
                     // 看不见的真滚动层垫在墙下，拖墙即滚它，
