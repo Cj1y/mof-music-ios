@@ -6316,6 +6316,7 @@ struct PlayerView: View {
     @State private var showQueue = false
     @State private var queueArtist: ArtistInfo? = nil
     @State private var queueAlbum: AlbumInfo? = nil
+    @State private var vinylAlbum: AlbumInfo? = nil
     @State private var queueFavSong: Song? = nil
     @State private var dragDown: CGFloat = 0
     @State private var coverDragX: CGFloat = 0
@@ -7316,6 +7317,14 @@ struct PlayerView: View {
                                              })
                                 .frame(maxWidth: .infinity,
                                        maxHeight: .infinity)
+                                // 点专辑镜头拉近：整景放大推近，
+                                // 列表盖上来方便选歌；点空白退出
+                                // 镜头回到正常视角
+                                .scaleEffect(vinylAlbum == nil ? 1 : 1.22)
+                                .blur(radius: vinylAlbum == nil ? 0 : 3)
+                                .animation(.spring(response: 0.55,
+                                                   dampingFraction: 0.86),
+                                           value: vinylAlbum?.id)
                                 .contentShape(Rectangle())
                                 .modifier(CoverTapModifier {
                                     handleCoverTap(at: $0)
@@ -7789,7 +7798,38 @@ struct PlayerView: View {
                     )
             }
         }
-        .overlay { favPopOverlay }
+         .overlay { favPopOverlay }
+        .overlay {
+            if let album = vinylAlbum {
+                ZStack {
+                    Color.black.opacity(0.45)
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            withAnimation(.spring(response: 0.5,
+                                                  dampingFraction: 0.88)) {
+                                vinylAlbum = nil
+                            }
+                        }
+                    VinylAlbumListView(album: album, onClose: {
+                        withAnimation(.spring(response: 0.5,
+                                              dampingFraction: 0.88)) {
+                            vinylAlbum = nil
+                        }
+                    })
+                    .environmentObject(state)
+                    .environmentObject(player)
+                    .environmentObject(player.clock)
+                    .clipShape(RoundedRectangle(cornerRadius: 28,
+                                                style: .continuous))
+                    .shadow(color: .black.opacity(0.65),
+                            radius: 30, y: 18)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 36)
+                }
+                .transition(.scale(scale: 0.72, anchor: .center)
+                    .combined(with: .opacity))
+            }
+        }
         .gesture(
             DragGesture(minimumDistance: 24)
                 .onChanged { v in
@@ -8071,7 +8111,14 @@ struct PlayerView: View {
         Task { @MainActor in
             if let album = await resolveSongAlbum(song) {
                 showQueue = false
-                queueAlbum = album
+                if vinyl {
+                    withAnimation(.spring(response: 0.55,
+                                          dampingFraction: 0.86)) {
+                        vinylAlbum = album
+                    }
+                } else {
+                    queueAlbum = album
+                }
             } else {
                 state.showToast("没找到专辑")
             }

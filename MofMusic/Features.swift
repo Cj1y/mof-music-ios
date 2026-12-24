@@ -544,6 +544,7 @@ struct AlbumDetailView: View {
 /// 下面曲目像唱片内页歌单，点一首整张专辑进队列播放。
 struct VinylAlbumListView: View {
     let album: AlbumInfo
+    var onClose: () -> Void = {}
     @EnvironmentObject var player: Player
     @Environment(\.dismiss) private var dismiss
     @State private var songs: [Song] = []
@@ -636,7 +637,7 @@ struct VinylAlbumListView: View {
                         Button {
                             guard !songs.isEmpty else { return }
                             player.play(songs: songs, startAt: 0)
-                            dismiss()
+                            onClose()
                         } label: {
                             HStack(spacing: 6) {
                                 PlayPauseIcon(isPlaying: false, size: 15)
@@ -713,7 +714,7 @@ struct VinylAlbumListView: View {
                                 .onTapGesture {
                                     player.play(songs: songs,
                                                 startAt: i)
-                                    dismiss()
+                                    onClose()
                                 }
                                 if i < songs.count - 1 {
                                     Rectangle()
