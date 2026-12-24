@@ -766,7 +766,7 @@ struct VinylAlbumListView: View {
             }
             .background(Color.black)
             .onAppear {
-                withAnimation(.spring(response: 0.85,
+                withAnimation(.spring(response: 0.5,
                                       dampingFraction: 0.88)) {
                     appeared = true
                 }
@@ -4126,8 +4126,9 @@ struct VinylAlbum3DScene: UIViewRepresentable {
         // 专辑盒：真盒体厚度，左后方只露部分
         let box = SCNBox(width: 2.25, height: 2.65, length: 0.17,
                          chamferRadius: 0.015)
-        let spine = material(UIColor(white: 0.62, alpha: 1))
-        let dark = material(UIColor(white: 0.10, alpha: 1))
+        let spine = material(tint.withAlphaComponent(0.88),
+                             emission: tint.withAlphaComponent(0.18))
+        let dark = material(tint.withAlphaComponent(0.42))
         let front = material(UIColor(white: 0.16, alpha: 1))
         front.name = "coverFront"
         box.materials = [front, dark, dark, spine, dark, dark]
@@ -4219,7 +4220,7 @@ struct VinylAlbum3DScene: UIViewRepresentable {
         guard opened != c.lastOpened else { return }
         c.lastOpened = opened
         SCNTransaction.begin()
-        SCNTransaction.animationDuration = 0.85
+        SCNTransaction.animationDuration = 0.5
         SCNTransaction.animationTimingFunction =
             CAMediaTimingFunction(name: .easeInEaseOut)
         if opened {
