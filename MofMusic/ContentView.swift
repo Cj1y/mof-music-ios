@@ -5505,7 +5505,7 @@ struct SettingsView: View {
 
                 settingsGroup("播放页和歌词") {
                     choiceRow("播放器样式", value: state.playerStyle,
-                              options: [("极简", "极简"), ("经典", "经典")],
+                              options: [("极简", "极简"), ("经典", "经典"), ("唱片", "唱片")],
                               selected: state.playerStyle) { state.playerStyle = $0; state.persist() }
                     rowDivider
                     choiceRow("横屏播放样式", value: state.landStyle,
@@ -7009,6 +7009,7 @@ struct PlayerView: View {
     }
 
     private var minimal: Bool { state.playerStyle == "极简" }
+    private var vinyl: Bool { state.playerStyle == "唱片" }
     /// 沉浸进/出主曲线照网页 FLIP：540ms cubic-bezier(.32,.72,.24,1)。
     /// 封面只动缩放和位置（transform），控件淡出下退同曲线，
     /// 布局尺寸一帧不动，才不跳不闪。减动效时直接切（照网页）。
@@ -7299,7 +7300,27 @@ struct PlayerView: View {
                             // 经典沉浸歌词往下延进藏起来的控件那截（照网页 -116）
                             .padding(.bottom, immersive && !minimal ? -116 : 0)
                     } else if let song = player.current {
-                        if minimal {
+                        if vinyl {
+                            // 唱片样式：黑胶场景占满封面区，点唱片
+                            // 暂停/播放，左右滑切歌走整页手势，
+                            // 切歌专辑/歌词/盘心封面有切换动画
+                            VinylPlayerScene(song: song,
+                                             dragX: coverDragX,
+                                             onTapDisc: {
+                                                 pokeImmersive()
+                                                 player.toggle()
+                                             },
+                                             onTapAlbum: {
+                                                 pokeImmersive()
+                                                 openQueueAlbum(song)
+                                             })
+                                .frame(maxWidth: .infinity,
+                                       maxHeight: .infinity)
+                                .contentShape(Rectangle())
+                                .modifier(CoverTapModifier {
+                                    handleCoverTap(at: $0)
+                                })
+                        } else if minimal {
                             // 歌词贴歌名上方：不再按封面底锚定（那样
                             // 歌词在中下、下面空一大截）。上方整块是
                             // 点封面进歌词页的区域，歌词底边离底部
@@ -8117,9 +8138,10 @@ struct PlayerView: View {
             let w = screenWidth > 0 ? screenWidth : g.size.width
             let h = screenHeight > 0 ? screenHeight : g.size.height
             ZStack {
-                (minimal ? Color(red: 0.08, green: 0.09, blue: 0.11)
+                (vinyl ? Color.black
+                       : minimal ? Color(red: 0.08, green: 0.09, blue: 0.11)
                          : Color(red: 0.17, green: 0.18, blue: 0.21))
-                if let song = player.current, !song.cover.isEmpty {
+                if !vinyl, let song = player.current, !song.cover.isEmpty {
                     // 背景只用小图虚化，不拿原图大图虚化（爆内存闪退）
                     // 固定小尺寸虚化：以前按屏宽高算，转屏每帧
                     // 换尺寸重解码+整屏 blur55 重画，整页卡死黑屏
@@ -8733,6 +8755,217 @@ struct WrapWidthLayout: Layout {
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize,
                        subviews: Subviews, cache: inout ()) {
         subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
+    }
+}
+
+/// 唱片样式：照效果图——黑底，左侧立体专辑（在播封面构成、
+/// 不发光），专辑上方歌词和封面同朝向（同组 3D 倾斜）、
+/// 整齐左对齐；下方发光黑胶，盘色从封面取色，盘心封面
+/// 跟着唱片实时旋转（先转再压扁，透视自然），唱臂压在盘上。
+/// 点唱片暂停/播放；左右滑切歌走整页手势；切歌时专辑、
+/// 歌词、盘心封面滑入淡入切换。
+struct VinylPlayerScene: View {
+    @EnvironmentObject var player: Player
+    @EnvironmentObject var clock: PlaybackClock
+    let song: Song
+    var dragX: CGFloat = 0
+    var onTapDisc: () -> Void = {}
+    var onTapAlbum: () -> Void = {}
+    @State private var baseAngle: Double = 0
+    @State private var spinStart = Date()
+    @State private var switchOffset: CGFloat = 0
+    @State private var switchOpacity: Double = 1
+
+    private var tint: Color {
+        MontageColorCache.seed(cover: song.cover)?.color
+            ?? Color(red: 0.62, green: 0.92, blue: 0.86)
+    }
+    private func angle(at date: Date) -> Double {
+        baseAngle + (player.isPlaying
+                     ? date.timeIntervalSince(spinStart) * 120 : 0)
+    }
+    private var lyricLines: [(text: String, current: Bool)] {
+        let lines = player.lyrics.filter { !$0.text.isEmpty }
+        guard !lines.isEmpty else {
+            return [(song.title, true), (song.artist, false)]
+        }
+        let idx = lines.lastIndex { $0.time <= clock.time } ?? 0
+        return (0..<3).compactMap { i in
+            let j = idx + i
+            guard j < lines.count else { return nil }
+            return (lines[j].text, i == 0)
+        }
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            let album = min(w * 0.44, 190)
+            let disc = w * 1.06
+            ZStack {
+                // 盘色氛围光（只唱片发光，专辑不发光）
+                Ellipse()
+                    .fill(tint.opacity(0.28))
+                    .frame(width: disc, height: disc * 0.46)
+                    .blur(radius: 42)
+                    .position(x: w / 2, y: h * 0.80)
+                // 立体专辑 + 上方歌词：同组同朝向 3D 倾斜
+                VStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(lyricLines.enumerated()),
+                                id: \.offset) { _, line in
+                            Text(line.text)
+                                .font(.system(
+                                    size: line.current ? 18 : 15,
+                                    weight: line.current
+                                        ? .semibold : .regular))
+                                .foregroundStyle(.white.opacity(
+                                    line.current ? 0.96 : 0.45))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .frame(height: 24, alignment: .leading)
+                        }
+                    }
+                    .frame(width: album * 1.45, alignment: .leading)
+                    ZStack {
+                        // 侧面脊 + 顶面，构成专辑盒厚度
+                        Rectangle()
+                            .fill(LinearGradient(
+                                colors: [.white.opacity(0.28),
+                                         .black.opacity(0.55)],
+                                startPoint: .leading, endPoint: .trailing))
+                            .frame(width: 16, height: album * 0.985)
+                            .offset(x: album / 2 + 8, y: 3)
+                        Rectangle()
+                            .fill(.white.opacity(0.20))
+                            .frame(width: album * 0.985, height: 12)
+                            .offset(x: 4, y: -album / 2 - 6)
+                        Rectangle().fill(Color(white: 0.12))
+                            .frame(width: album, height: album)
+                        SongCoverImage(song: song, size: album,
+                                       cornerRadius: 4, onDark: true)
+                    }
+                    .frame(width: album, height: album)
+                    .shadow(color: .black.opacity(0.55),
+                            radius: 18, x: 10, y: 14)
+                    .contentShape(Rectangle())
+                    .highPriorityGesture(TapGesture().onEnded {
+                        onTapAlbum()
+                    })
+                    .accessibilityLabel("展开专辑")
+                }
+                .rotation3DEffect(.degrees(17),
+                                  axis: (x: 0, y: 1, z: 0),
+                                  perspective: 0.55)
+                .offset(x: switchOffset + dragX * 0.5)
+                .opacity(switchOpacity)
+                .position(x: w * 0.34, y: h * 0.36)
+                // 唱机底座
+                RoundedRectangle(cornerRadius: 26, style: .continuous)
+                    .fill(LinearGradient(
+                        colors: [Color(white: 0.96),
+                                 Color(white: 0.78)],
+                        startPoint: .top, endPoint: .bottom))
+                    .frame(width: w * 1.02, height: disc * 0.52)
+                    .shadow(color: .black.opacity(0.6),
+                            radius: 24, y: 16)
+                    .position(x: w / 2, y: h * 0.83)
+                // 发光黑胶：转动层先转再压扁，盘心封面跟着转
+                TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { ctx in
+                    ZStack {
+                        Ellipse()
+                            .fill(LinearGradient(
+                                colors: [tint.opacity(0.95),
+                                         .white.opacity(0.85),
+                                         tint.opacity(0.75)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing))
+                        ZStack {
+                            Circle().fill(tint.opacity(0.55))
+                            ForEach(0..<7, id: \.self) { i in
+                                Circle()
+                                    .stroke(.white.opacity(0.35),
+                                            lineWidth: 1)
+                                    .frame(
+                                        width: disc * (0.96 - Double(i) * 0.09),
+                                        height: disc * (0.96 - Double(i) * 0.09))
+                            }
+                            // 盘心封面（切歌淡入切换）
+                            SongCoverImage(song: song,
+                                           size: disc * 0.34,
+                                           cornerRadius: disc * 0.17,
+                                           onDark: true)
+                                .id(song.key)
+                                .transition(.opacity)
+                            Circle().fill(.black.opacity(0.85))
+                                .frame(width: 10, height: 10)
+                        }
+                        .frame(width: disc, height: disc)
+                        .rotationEffect(.degrees(angle(at: ctx.date)))
+                        .scaleEffect(y: 0.44)
+                        .clipShape(Ellipse())
+                        // 固定光影，不跟着转
+                        Ellipse()
+                            .fill(LinearGradient(
+                                colors: [.white.opacity(0.38),
+                                         .clear, .black.opacity(0.18)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing))
+                        Ellipse()
+                            .stroke(.white.opacity(0.55), lineWidth: 1.5)
+                    }
+                    .frame(width: disc, height: disc * 0.44)
+                    .shadow(color: tint.opacity(0.75),
+                            radius: 30, y: 6)
+                }
+                .offset(x: dragX)
+                .position(x: w / 2, y: h * 0.80)
+                .contentShape(Ellipse())
+                .highPriorityGesture(TapGesture().onEnded { onTapDisc() })
+                .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
+                // 唱臂
+                ZStack {
+                    Capsule().fill(Color(white: 0.08))
+                        .frame(width: 7, height: disc * 0.52)
+                    Circle().fill(Color(white: 0.15))
+                        .frame(width: 30, height: 30)
+                        .offset(y: -disc * 0.26)
+                    Circle().stroke(.white.opacity(0.5), lineWidth: 2)
+                        .frame(width: 16, height: 16)
+                        .offset(y: -disc * 0.26)
+                    RoundedRectangle(cornerRadius: 3)
+                        .fill(Color(white: 0.1))
+                        .frame(width: 12, height: 26)
+                        .offset(y: disc * 0.26)
+                }
+                .rotationEffect(.degrees(24))
+                .shadow(color: .black.opacity(0.5), radius: 6, y: 4)
+                .position(x: w * 0.78, y: h * 0.68)
+                .allowsHitTesting(false)
+            }
+            .frame(width: w, height: h)
+        }
+        .onAppear { spinStart = Date() }
+        .onChange(of: player.isPlaying) { playing in
+            if playing {
+                spinStart = Date()
+            } else {
+                baseAngle = angle(at: Date())
+            }
+        }
+        .onChange(of: song.key) { _ in
+            // 切歌切换动画：专辑/歌词从滑动方向滑入淡入，
+            // 盘心封面在转动层里淡入（见 .id + transition）
+            switchOffset = dragX < 0 ? 46 : -46
+            switchOpacity = 0
+            withAnimation(.spring(response: 0.45,
+                                  dampingFraction: 0.86)) {
+                switchOffset = 0
+                switchOpacity = 1
+            }
+        }
+        .animation(.easeInOut(duration: 0.35), value: song.key)
     }
 }
 
@@ -10424,6 +10657,10 @@ enum VoiceCommand {
         case "经典模式", "经典播放器", "换经典":
             state.playerStyle = "经典"; state.persist()
             state.showToast("经典")
+            return true
+        case "唱片模式", "唱片播放器", "换唱片", "黑胶模式":
+            state.playerStyle = "唱片"; state.persist()
+            state.showToast("唱片")
             return true
         case "瀑布主页", "瀑布模式", "打开瀑布":
             state.homeStyle = "瀑布"; state.persist()
