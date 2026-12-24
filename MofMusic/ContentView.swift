@@ -5626,7 +5626,7 @@ struct SettingsView: View {
 
                 settingsGroup("播放页和歌词") {
                     choiceRow("播放器样式", value: state.playerStyle,
-                              options: [("极简", "极简"), ("经典", "经典"), ("唱片", "唱片")],
+                              options: [("极简", "极简"), ("经典", "经典")],
                               selected: state.playerStyle) { state.playerStyle = $0; state.persist() }
                     rowDivider
                     choiceRow("横屏播放样式", value: state.landStyle,
@@ -7132,7 +7132,7 @@ struct PlayerView: View {
     }
 
     private var minimal: Bool { state.playerStyle == "极简" }
-    private var vinyl: Bool { state.playerStyle == "唱片" }
+    private var vinyl: Bool { false }
     /// 沉浸进/出主曲线照网页 FLIP：540ms cubic-bezier(.32,.72,.24,1)。
     /// 封面只动缩放和位置（transform），控件淡出下退同曲线，
     /// 布局尺寸一帧不动，才不跳不闪。减动效时直接切（照网页）。
@@ -12864,8 +12864,7 @@ enum VoiceCommand {
             state.showToast("经典")
             return true
         case "唱片模式", "唱片播放器", "换唱片", "黑胶模式":
-            state.playerStyle = "唱片"; state.persist()
-            state.showToast("唱片")
+            state.showToast("唱片样式暂未开放")
             return true
         case "瀑布主页", "瀑布模式", "打开瀑布":
             state.homeStyle = "瀑布"; state.persist()

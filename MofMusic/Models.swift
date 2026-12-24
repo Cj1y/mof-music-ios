@@ -11172,7 +11172,7 @@ final class AppState: ObservableObject {
         if !["每日推荐", "无限"].contains(homeRecommendMode) {
             homeRecommendMode = "每日推荐"
         }
-        if !["经典", "极简", "唱片"].contains(playerStyle) { playerStyle = "经典" }
+        if !["经典", "极简"].contains(playerStyle) { playerStyle = "经典" }
         if !["跟随", "空间", "蒙太奇"].contains(landStyle) { landStyle = "跟随" }
         if !cacheGB.isFinite || cacheGB <= 0 || cacheGB > 20 { cacheGB = 2 }
         if !coverCacheGB.isFinite || coverCacheGB <= 0
