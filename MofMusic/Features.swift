@@ -3052,6 +3052,8 @@ struct LocalPlaylistDetailView: View {
     }
 
     var body: some View {
+        // 过滤结果一次算好，列表和定位钮共用，不重复扫
+        let found = playlistFiltered(songs, query: query)
         ScrollViewReader { proxy in
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
@@ -3114,7 +3116,6 @@ struct LocalPlaylistDetailView: View {
                         .font(.subheadline).foregroundStyle(G.inkSoft)
                         .frame(maxWidth: .infinity).padding(.vertical, 28)
                 } else if selecting {
-                    let found = playlistFiltered(songs, query: query)
                     LazyVStack(spacing: 0) {
                         ForEach(Array(found.enumerated()), id: \.offset) { i, pair in
                             let song = pair.1
@@ -3143,7 +3144,6 @@ struct LocalPlaylistDetailView: View {
                     }
                     .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                 } else {
-                    let found = playlistFiltered(songs, query: query)
                     if found.isEmpty {
                         Text("歌单里没找到")
                             .font(.subheadline).foregroundStyle(G.inkSoft)
@@ -3164,22 +3164,26 @@ struct LocalPlaylistDetailView: View {
             }
             .padding(.horizontal, 16)
         }
-        .overlay(alignment: .bottomTrailing) {
-            if !selecting, let key = player.current?.key,
-               playlistFiltered(songs, query: query)
-                   .contains(where: { $0.1.key == key }) {
-                LocateCurrentButton {
-                    let found = playlistFiltered(songs, query: query)
-                    if let i = found.firstIndex(
-                        where: { $0.1.key == key }) {
-                        withAnimation(.easeInOut(duration: 0.35)) {
-                            proxy.scrollTo(i, anchor: .center)
+        // 歌单内搜索：滑动列表就收起输入法
+        .scrollDismissesKeyboard(.immediately)
+        // 定位钮位置固定：按屏底算位置，不跟播放控件展开/折叠跳
+        .overlay {
+            GeometryReader { geo in
+                if !selecting, let key = player.current?.key,
+                   found.contains(where: { $0.1.key == key }) {
+                    LocateCurrentButton {
+                        if let i = found.firstIndex(
+                            where: { $0.1.key == key }) {
+                            withAnimation(.easeInOut(duration: 0.35)) {
+                                proxy.scrollTo(i, anchor: .center)
+                            }
                         }
                     }
+                    .position(x: geo.size.width - 28 - 24,
+                              y: geo.size.height
+                                  + geo.safeAreaInsets.bottom
+                                  - 76 - 24)
                 }
-                // 右边和右下搜索圆钮对齐：搜索圆右边缘离屏边 28
-                .padding(.trailing, 28)
-                .padding(.bottom, 76)
             }
         }
         // 定位钮不被输入法顶起：键盘弹起这页不跟着抬

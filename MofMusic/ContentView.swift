@@ -1195,6 +1195,22 @@ enum CoverMemory {
         c.totalCostLimit = 192 * 1024 * 1024
         return c
     }()
+    /// 头图/播放页大图钉住：滑几百首封面把内存缓存顶满时，
+    /// 头图不被顶掉，滑回顶部不用重新解 1200 大图，
+    /// 不和反弹/遮罩/玻璃按钮/播放控件展开同一帧抢。
+    /// 最多钉 8 张，超了放掉最旧的。
+    private static var pinned: [String: UIImage] = [:]
+    private static var pinnedOrder: [String] = []
+    static func pinnedImage(_ key: String) -> UIImage? {
+        pinned[key]
+    }
+    static func pin(_ img: UIImage, key: String) {
+        if pinned[key] == nil { pinnedOrder.append(key) }
+        pinned[key] = img
+        while pinnedOrder.count > 8 {
+            pinned.removeValue(forKey: pinnedOrder.removeFirst())
+        }
+    }
     /// 存内存缓存：已有一张更大的就不拿小图顶掉大图
     /// （瀑布小格解的图不能把播放页大图换小）
     static func store(_ img: UIImage, key: String) {
@@ -1397,6 +1413,7 @@ struct CoverImage: View {
     var body: some View {
         Group {
             if let shown = (loadedURL == url ? image : nil)
+                ?? CoverMemory.pinnedImage(memoryKey)
                 ?? CoverMemory.cache.object(forKey: memoryKey as NSString) {
                 Image(uiImage: shown).resizable().scaledToFill()
             } else {
@@ -1435,6 +1452,7 @@ struct CoverImage: View {
         if let hit = CoverMemory.cache.object(forKey: memoryKey as NSString) {
             image = hit
             loadedURL = wantURL
+            if size >= 300 { CoverMemory.pin(hit, key: memoryKey) }
             // 已有图够大就不用再解；不够大先摆着，下面后台解大图换上
             if hit.size.width * hit.scale >= maxPixel * 0.9 { return }
         }
@@ -1498,6 +1516,8 @@ struct CoverImage: View {
         guard !Task.isCancelled, wantURL == url, let img else { return }
         image = img
         loadedURL = wantURL
+        // 大图（头图/播放页）钉住，滑远再回来不重解码
+        if size >= 300 { CoverMemory.pin(img, key: memoryKey) }
     }
 }
 
@@ -4093,20 +4113,29 @@ struct SongListView: View {
             }
         }
         .ignoresSafeArea(edges: .top)
-        .overlay(alignment: .bottomTrailing) {
-            if let key = player.current?.key,
-               found.contains(where: { $0.1.key == key }) {
-                LocateCurrentButton {
-                    if let i = found.firstIndex(
-                        where: { $0.1.key == key }) {
-                        withAnimation(.easeInOut(duration: 0.35)) {
-                            proxy.scrollTo(i, anchor: .center)
+        // 歌单内搜索：滑动列表就收起输入法
+        .scrollDismissesKeyboard(.immediately)
+        // 定位钮位置固定：按屏底算位置，播放控件展开/折叠
+        // 安全区变高变低都不跟着上下跳
+        .overlay {
+            GeometryReader { geo in
+                if let key = player.current?.key,
+                   found.contains(where: { $0.1.key == key }) {
+                    LocateCurrentButton {
+                        if let i = found.firstIndex(
+                            where: { $0.1.key == key }) {
+                            withAnimation(.easeInOut(duration: 0.35)) {
+                                proxy.scrollTo(i, anchor: .center)
+                            }
                         }
                     }
+                    // 右边和右下搜索圆钮对齐：右边缘离屏边 28，
+                    // 底边离屏底 76（直径 48，中心再往里 24）
+                    .position(x: geo.size.width - 28 - 24,
+                              y: geo.size.height
+                                  + geo.safeAreaInsets.bottom
+                                  - 76 - 24)
                 }
-                // 右边和右下搜索圆钮对齐：搜索圆右边缘离屏边 28
-                .padding(.trailing, 28)
-                .padding(.bottom, 76)
             }
         }
         // 定位钮不被输入法顶起：键盘弹起这页不跟着抬，
