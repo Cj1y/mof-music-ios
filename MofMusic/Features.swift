@@ -1190,6 +1190,7 @@ private final class WaterfallMotion: ObservableObject {
 }
 
 struct WaterfallView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
     @Binding var showPlayer: Bool
@@ -1230,7 +1231,11 @@ struct WaterfallView: View {
             // 摆好图，滑进来不闪。备太多行每帧重画几十格拖帧率。
             let rows = min(max(Int(ceil(h / cell)) + 8, 1), 40)
             ZStack {
-                Color.black.ignoresSafeArea()
+                // 瀑布背景跟随系统：浅色日间浅底，深色黑底
+                (colorScheme == .dark
+                    ? Color.black
+                    : Color(red: 0.96, green: 0.96, blue: 0.97))
+                    .ignoresSafeArea()
                 if usesSystemScroll {
                     // 看不见的真滚动层垫在墙下，拖墙即滚它，
                     // 系统底栏照图二折叠/展开
@@ -1249,7 +1254,7 @@ struct WaterfallView: View {
                 if songs.isEmpty {
                     Text(state.isSynced ? "暂无封面" : "同步歌单后，这里会出现封面")
                         .font(.system(size: 15))
-                        .foregroundStyle(.white.opacity(0.7))
+                        .foregroundStyle(colorScheme == .dark ? .white.opacity(0.7) : .black.opacity(0.55))
                 } else {
                     // 墙上下各多出 22% 屏高，倾斜后上下都不露边。
                     // 各列位置由 WaterfallMotion 按屏幕刷新步进

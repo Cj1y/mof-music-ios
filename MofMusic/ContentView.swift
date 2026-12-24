@@ -7086,7 +7086,7 @@ struct PlayerView: View {
             if near, sameSong {
                 doubleTapFavorite(song)
             } else {
-                withAnimation(.easeInOut(duration: 0.35)) { showLyrics = true }
+                withAnimation(.easeInOut(duration: 0.28)) { showLyrics = true }
             }
             return
         }
@@ -7104,7 +7104,7 @@ struct PlayerView: View {
             guard !closing, !showLyrics, !immersive, !landscapeNow,
                   dragDown == 0, coverDragX == 0,
                   player.current?.key == key else { return }
-            withAnimation(.easeInOut(duration: 0.35)) { showLyrics = true }
+            withAnimation(.easeInOut(duration: 0.28)) { showLyrics = true }
         }
     }
 
@@ -7296,7 +7296,7 @@ struct PlayerView: View {
                                    onInteract: { pokeImmersive() },
                                    onBlankTap: {
                                        if immersive { wakeImmersive() }
-                                       else { pokeImmersive(); withAnimation(.easeInOut(duration: 0.35)) { showLyrics = false } }
+                                       else { pokeImmersive(); withAnimation(.easeInOut(duration: 0.28)) { showLyrics = false } }
                                    })
                             .frame(maxHeight: .infinity)
                             .transition(.opacity.combined(
@@ -7459,7 +7459,7 @@ struct PlayerView: View {
                                 .onTapGesture {
                                     guard showLyrics else { return }
                                     if immersive { wakeImmersive() }
-                                    else { pokeImmersive(); withAnimation(.easeInOut(duration: 0.35)) { showLyrics = false } }
+                                    else { pokeImmersive(); withAnimation(.easeInOut(duration: 0.28)) { showLyrics = false } }
                                 }
                             progressBar(height: 40, line: 4, bottomPad: 2)
                                 .padding(.horizontal, 20)
@@ -7499,7 +7499,7 @@ struct PlayerView: View {
                                     if immersive { wakeImmersive() }
                                     else {
                                         pokeImmersive()
-                                        withAnimation(.easeInOut(duration: 0.35)) { showLyrics.toggle() }
+                                        withAnimation(.easeInOut(duration: 0.28)) { showLyrics.toggle() }
                                     }
                                 } label: {
                                     Color.clear
@@ -7599,7 +7599,7 @@ struct PlayerView: View {
                                 Color.clear
                                     .contentShape(Rectangle())
                                     .onTapGesture {
-                                        pokeImmersive(); withAnimation(.easeInOut(duration: 0.35)) { showLyrics = false }
+                                        pokeImmersive(); withAnimation(.easeInOut(duration: 0.28)) { showLyrics = false }
                                     }
                             }
                         }
@@ -7661,7 +7661,7 @@ struct PlayerView: View {
             }
             .onChange(of: landscape) { isLand in
                 landscapeNow = isLand
-                if isLand { withAnimation(.easeInOut(duration: 0.35)) { showLyrics = false } }
+                if isLand { withAnimation(.easeInOut(duration: 0.28)) { showLyrics = false } }
                 // 排版尺寸按新方向窗口最终尺寸一次定好，不拿
                 // 转屏半路的 geo 尺寸，不然控件转完还要跳一下
                 let winBounds = UIApplication.shared.connectedScenes
@@ -7772,7 +7772,7 @@ struct PlayerView: View {
                     // 点顶部算空白区切封面页，不让系统把歌词滚回顶部
                     .onTapGesture {
                         if immersive { wakeImmersive() }
-                        else { pokeImmersive(); withAnimation(.easeInOut(duration: 0.35)) { showLyrics = false } }
+                        else { pokeImmersive(); withAnimation(.easeInOut(duration: 0.28)) { showLyrics = false } }
                     }
                     .gesture(
                         DragGesture(minimumDistance: 12)
@@ -7908,16 +7908,16 @@ struct PlayerView: View {
                         let dir: CGFloat = dx < 0 ? -1 : 1
                         let off = max(screenWidth, 320)
                         dragDown = 0
-                        withAnimation(.easeIn(duration: 0.22)) {
+                        withAnimation(.easeIn(duration: 0.16)) {
                             coverDragX = dir * off
                         }
                         Task { @MainActor in
                             try? await Task.sleep(
-                                nanoseconds: 220_000_000)
+                                nanoseconds: 160_000_000)
                             if dir < 0 { player.next() }
                             else { player.previous(force: true) }
                             coverDragX = -dir * off
-                            withAnimation(.spring(response: 0.45,
+                            withAnimation(.spring(response: 0.34,
                                                   dampingFraction: 0.88)) {
                                 coverDragX = 0
                             }
@@ -8261,7 +8261,7 @@ struct PlayerView: View {
                         // 从当前颜色自然过渡到目标色
                         .id(song.key)
                         .transition(.opacity)
-                        .animation(.easeInOut(duration: 1.2),
+                        .animation(.easeInOut(duration: 0.9),
                                    value: song.key)
                         // 小图放大铺满屏，虚化后看不出
                         .scaleEffect(max(w, h) * 1.15 / 360)
