@@ -3492,25 +3492,45 @@ enum QQDirect {
         let dissid = [p["dissid"], p["diss_id"], p["tid"],
                       p["dirid"]].map { PJSON.str($0) }
             .first { !$0.isEmpty && $0 != "0" } ?? ""
-        let dirid = PJSON.int(p["dirid"])
+        let dirid = [p["dirid"], p["dirId"], p["dir_id"]]
+            .map { PJSON.int($0) }.first { $0 > 0 } ?? 0
         let name = [p["dirName"], p["diss_name"], p["name"],
                     p["title"]].map { PJSON.str($0) }
             .first { !$0.isEmpty } ?? ""
         guard !dissid.isEmpty, !name.isEmpty,
               !name.contains("空间背景") else { return nil }
-        let cover = [p["logo"], p["picurl"], p["cover"],
-                     p["imgurl"]].map { PJSON.str($0) }
-            .first { $0.hasPrefix("http") } ?? ""
+        // QQ 我喜欢 dirid 不一定是 201，名字也认
+        let liked = dirid == 201 || name == "我喜欢"
+            || name == "我喜欢的音乐"
+        var cover = [p["logo"], p["picurl"], p["picUrl"],
+                     p["cover"], p["imgurl"], p["imgUrl"],
+                     p["diss_pic"], p["pic"], p["coverUrl"],
+                     p["dirPic"], p["album_pic"]]
+            .map { PJSON.str($0) }
+            .first { $0.hasPrefix("http") || $0.hasPrefix("//") }
+            ?? ""
+        if cover.isEmpty {
+            // 封面藏在嵌套字典里也认
+            for key in ["cover", "pic", "logo", "img"] {
+                let d = PJSON.dict(p[key])
+                let u = [d["url"], d["picurl"], d["logo"]]
+                    .map { PJSON.str($0) }
+                    .first { $0.hasPrefix("http")
+                        || $0.hasPrefix("//") } ?? ""
+                if !u.isEmpty { cover = u; break }
+            }
+        }
+        if cover.hasPrefix("//") { cover = "https:" + cover }
         let count = [p["songNum"], p["song_cnt"], p["songnum"],
                      p["total"]].map { PJSON.int($0) }
             .first { $0 > 0 } ?? 0
         return PlaylistInfo(
             id: Int64(dissid) ?? Int64(abs(dissid.hashValue)),
-            name: dirid == 201 ? "我喜欢的音乐" : name,
-            cover: cover, count: count, liked: dirid == 201,
+            name: liked ? "我喜欢的音乐" : name,
+            cover: cover, count: count, liked: liked,
             source: "qq", remoteId: dissid,
             accountId: account.id,
-            subtitle: dirid == 201 ? "我喜欢" : subtitle)
+            subtitle: liked ? "我喜欢" : subtitle)
     }
 
     static func playlists(account: MusicAccount) async
@@ -3531,8 +3551,26 @@ enum QQDirect {
                 playlistInfo($0, account: account, subtitle: "自建")
             })
         }
-        let encrypt = account.extra["encryptUin"]
+        var encrypt = account.extra["encryptUin"]
             ?? account.cookies["encryptUin"] ?? ""
+        if encrypt.isEmpty {
+            // 网页扫码登录常常没存 encrypt_uin，
+            // 没它收藏歌单拿不到，先去主页接口补
+            let url = "https://c.y.qq.com/rsc/fcgi-bin/"
+                + "fcg_get_profile_homepage.fcg?cid=205360838"
+                + "&userid=0&g_tk=\(gTk(account.cookies))"
+                + "&loginUin=\(account.userId)&format=json"
+            if let (json, _) = await ProviderHTTP.json(
+                url, headers: [
+                    "User-Agent": webUA,
+                    "Cookie": CookieBox.header(account.cookies),
+                    "Referer": "https://y.qq.com/",
+                ]) {
+                let creator = PJSON.dict(
+                    PJSON.dict(json["data"])["creator"])
+                encrypt = PJSON.str(creator["encrypt_uin"])
+            }
+        }
         if !encrypt.isEmpty,
            let (datas, _) = await musicu(
             [("music.musicasset.PlaylistFavRead",
@@ -3566,6 +3604,33 @@ enum QQDirect {
                         playlistInfo($0, account: account,
                                      subtitle: "自建")
                     })
+            }
+        }
+        // 歌单列表接口不给封面时，拿每单第一首的封面顶上，
+        // 不摆灰色空框。只拿 1 首，不拉整单。
+        for i in out.indices where out[i].cover.isEmpty {
+            let dissid = out[i].remoteId ?? String(out[i].id)
+            if let (datas, _) = await musicu(
+                [("music.srfDissInfo.aiDissInfo",
+                  "uniform_get_Dissinfo",
+                  ["disstid": Int(dissid) ?? 0, "userinfo": 1,
+                   "tag": 1, "song_begin": 0, "song_num": 1])],
+                kind: "app", cookies: account.cookies),
+               let data = datas.first {
+                var cover = [data["logo"], data["picurl"],
+                             data["cover"], data["imgurl"]]
+                    .map { PJSON.str($0) }
+                    .first { $0.hasPrefix("http")
+                        || $0.hasPrefix("//") } ?? ""
+                if cover.isEmpty,
+                   let first = PJSON.list(data["songlist"]).first,
+                   let s = song(first) {
+                    cover = s.cover
+                }
+                if cover.hasPrefix("//") {
+                    cover = "https:" + cover
+                }
+                if !cover.isEmpty { out[i].cover = cover }
             }
         }
         return out
@@ -7239,10 +7304,30 @@ enum AppleDirect {
         return ""
     }
 
+    /// 资料库授权和 Apple Music 授权是两回事：
+    /// 只认后者时歌单查询会回空，主页我喜欢 0 首。
+    private static func mediaAuthorized() async -> Bool {
+        switch MPMediaLibrary.authorizationStatus() {
+        case .authorized:
+            return true
+        case .notDetermined:
+            let status: MPMediaLibraryAuthorizationStatus =
+                await callbackTimeout(
+                    seconds: 15,
+                    fallback: MPMediaLibrary.authorizationStatus()) {
+                    done in
+                    MPMediaLibrary.requestAuthorization { done($0) }
+                }
+            return status == .authorized
+        default:
+            return authorizationStatus() == .authorized
+        }
+    }
+
     static func playlists(account: MusicAccount) async -> [PlaylistInfo] {
-        guard authorizationStatus() == .authorized else { return [] }
+        guard await mediaAuthorized() else { return [] }
         let collections = MPMediaQuery.playlists().collections ?? []
-        let bases: [(Int, PlaylistInfo, [MPMediaItem])] =
+        var bases: [(Int, PlaylistInfo, [MPMediaItem])] =
             collections.enumerated().compactMap { index, collection in
                 guard let playlist = collection as? MPMediaPlaylist,
                       let name = playlist.name, !name.isEmpty
@@ -7250,7 +7335,10 @@ enum AppleDirect {
                 let remoteId = String(playlist.persistentID)
                 let liked = name.contains("最爱")
                     || name.contains("喜欢")
+                    || name.contains("喜爱")
+                    || name.contains("红心")
                     || name.lowercased().contains("favorite")
+                    || name.lowercased().contains("loved")
                 let info = PlaylistInfo(
                     id: stableId("apple:" + remoteId), name: name,
                     cover: "", count: collection.count, liked: liked,
@@ -7258,6 +7346,22 @@ enum AppleDirect {
                     accountId: account.id, subtitle: "Apple Music")
                 return (index, info, collection.items)
             }
+        // 没有「最爱」歌单时，用资料库里评过分的歌
+        // 合成我喜欢，主页不摆 0 首
+        if !bases.contains(where: { $0.1.liked }) {
+            let rated = (MPMediaQuery.songs().items ?? [])
+                .filter { $0.rating > 0 }
+            if !rated.isEmpty {
+                let info = PlaylistInfo(
+                    id: stableId("apple:liked"),
+                    name: "我喜欢的音乐", cover: "",
+                    count: rated.count, liked: true,
+                    source: "apple", remoteId: "apple-liked",
+                    accountId: account.id,
+                    subtitle: "Apple Music")
+                bases.insert((-1, info, rated), at: 0)
+            }
+        }
         // 所有歌单前几首的编号一次批量查目录封面，
         // 切到 Apple 歌单封面马上出，不一单搜一遍
         let byId = await catalogCovers(storeIds: bases.flatMap {
@@ -7282,9 +7386,14 @@ enum AppleDirect {
     }
 
     static func playlistSongs(playlist: PlaylistInfo) async -> [Song] {
-        guard authorizationStatus() == .authorized,
-              let remoteId = playlist.remoteId,
-              let pid = UInt64(remoteId) else { return [] }
+        guard await mediaAuthorized(),
+              let remoteId = playlist.remoteId else { return [] }
+        if remoteId == "apple-liked" {
+            let rated = (MPMediaQuery.songs().items ?? [])
+                .filter { $0.rating > 0 }
+            return await fillCovers(rated.map { song(from: $0) })
+        }
+        guard let pid = UInt64(remoteId) else { return [] }
         let collections = MPMediaQuery.playlists().collections ?? []
         guard let found = collections.first(where: {
             ($0 as? MPMediaPlaylist)?.persistentID == pid
@@ -8639,6 +8748,31 @@ final class Player: ObservableObject {
     }
 
     func play(song: Song) { play(songs: [song], startAt: 0) }
+
+    /// 下一首播放（插队）：插到当前歌后面，当前播完就播它。
+    /// 随机模式同时插到随机顺序的下一位，不被打乱顺序顶掉。
+    /// 没在播就直接播这首。
+    func playNext(_ song: Song) {
+        guard !queue.isEmpty, queue.indices.contains(index) else {
+            play(song: song)
+            return
+        }
+        if current?.key == song.key { return }
+        let insertAt = index + 1
+        queue.insert(song, at: insertAt)
+        if shuffleOrder.count == queue.count - 1 {
+            shuffleOrder = shuffleOrder.map {
+                $0 >= insertAt ? $0 + 1 : $0
+            }
+            if let pos = shuffleOrder.firstIndex(of: index) {
+                shuffleOrder.insert(insertAt, at: pos + 1)
+            } else {
+                shuffleOrder.append(insertAt)
+            }
+        }
+        queueOrderVersion += 1
+        warmAhead()
+    }
 
     private func rebuildShuffle() {
         queueOrderVersion += 1
@@ -10495,7 +10629,15 @@ final class AppState: ObservableObject {
                     self.accounts = AccountStore.all()
                 }
             }
-            if let liked = playlists.first(where: { $0.liked }) {
+            let likedPlaylist = playlists.first(where: { $0.liked })
+                ?? playlists.first(where: {
+                    $0.name.contains("我喜欢")
+                        || $0.name.contains("最爱")
+                        || $0.name.lowercased()
+                            .contains("favorite")
+                        || $0.name.lowercased().contains("loved")
+                })
+            if let liked = likedPlaylist {
                 let songs = await ProviderAPI.playlistSongs(
                     account: account, playlist: liked)
                 guard epoch == self.accountEpoch else { return }

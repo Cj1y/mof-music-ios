@@ -3576,6 +3576,7 @@ struct LocalPlaylistDetailView: View {
                     } else {
                         SongCardList(
                             songs: found.map(\.1),
+                            playlistMenu: true,
                             showPlayer: $showPlayer,
                             onTapIndex: { i in
                                 player.play(songs: songs,

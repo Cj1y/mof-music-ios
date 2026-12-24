@@ -1958,11 +1958,105 @@ private func neteaseAlbum(songId: String,
 /// 系统只建屏幕上那十几行，滑到哪建到哪；不再先摆 48 首
 /// 再后台每 400 毫秒补 160 首反复重排整列，也不用等高
 /// 空位和几万 pt 高的 clipShape/描边层拖合成。
+/// 歌单内歌曲左滑：露出「下一首播放」按钮（插队）。
+/// LazyVStack 没有系统 swipeActions，自己跟手拖，
+/// 横向拖动才动，竖滑列表不受影响。
+struct SwipeNextModifier: ViewModifier {
+    let enabled: Bool
+    let action: () -> Void
+    @State private var offset: CGFloat = 0
+    @State private var base: CGFloat = 0
+    func body(content: Content) -> some View {
+        if !enabled {
+            content
+        } else {
+            ZStack(alignment: .trailing) {
+                Button {
+                    action()
+                    withAnimation(.spring(response: 0.3,
+                                          dampingFraction: 0.85)) {
+                        offset = 0
+                        base = 0
+                    }
+                } label: {
+                    // 自设计胶囊按钮：左滑跟手露出，图标在圆里
+                    HStack(spacing: 6) {
+                        Image(systemName: "forward.end.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(G.blue)
+                            .frame(width: 22, height: 22)
+                            .background(Circle().fill(.white))
+                        Text("下一首")
+                            .font(.system(size: 13, weight: .semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .frame(width: 92, height: 44)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(LinearGradient(
+                                colors: [G.blue,
+                                         Color(red: 0.35, green: 0.34,
+                                               blue: 0.95)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing))
+                            .shadow(color: G.blue.opacity(0.45),
+                                    radius: 8, y: 3))
+                    .scaleEffect(0.85 + 0.15 * min(1, -offset / 98))
+                    .opacity(min(1, -offset / 40))
+                    .padding(.trailing, 6)
+                    .frame(maxHeight: .infinity)
+                }
+                .buttonStyle(.plain)
+                content
+                    .background(G.card)
+                    .offset(x: offset)
+                    .overlay {
+                        if offset != 0 {
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    withAnimation(.spring(
+                                        response: 0.3,
+                                        dampingFraction: 0.85)) {
+                                        offset = 0
+                                        base = 0
+                                    }
+                                }
+                        }
+                    }
+                    .gesture(
+                        DragGesture(minimumDistance: 14)
+                            .onChanged { v in
+                                guard abs(v.translation.width)
+                                        > abs(v.translation.height)
+                                else { return }
+                                offset = min(0, max(-98,
+                                    base + v.translation.width))
+                            }
+                            .onEnded { v in
+                                withAnimation(.spring(
+                                    response: 0.3,
+                                    dampingFraction: 0.85)) {
+                                    offset = (base
+                                        + v.translation.width) < -40
+                                        ? -98 : 0
+                                    base = offset
+                                }
+                            })
+            }
+            .clipped()
+        }
+    }
+}
+
 struct SongCardList: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
     let songs: [Song]
     var numbered = false
+    /// 歌单内列表：长按多出下一首播放/分享，左滑出下一首播放
+    var playlistMenu = false
     @Binding var showPlayer: Bool
     var onTapIndex: ((Int) -> Void)? = nil
     var onLastAppear: (() -> Void)? = nil
@@ -1996,8 +2090,34 @@ struct SongCardList: View {
                         }
                     }
                     .contextMenu {
-                        Button("收藏到歌单") { favSong = song }
+                        Button {
+                            favSong = song
+                        } label: {
+                            Label("收藏到歌单", systemImage: "heart")
+                        }
+                        if playlistMenu {
+                            Button {
+                                player.playNext(song)
+                            } label: {
+                                Label("下一首播放",
+                                      systemImage: "forward.end.fill")
+                            }
+                            Button {
+                                // 等长按菜单收完再弹分享面板
+                                DispatchQueue.main.asyncAfter(
+                                    deadline: .now() + 0.35) {
+                                    presentSongShare(song)
+                                }
+                            } label: {
+                                Label("分享",
+                                      systemImage: "square.and.arrow.up")
+                            }
+                        }
                     }
+                    .modifier(SwipeNextModifier(
+                        enabled: playlistMenu) {
+                        player.playNext(song)
+                    })
             }
         }
         .padding(.vertical, 6).padding(.horizontal, 4)
@@ -4068,6 +4188,7 @@ struct SongListView: View {
                     } else {
                         SongCardList(
                             songs: found.map(\.1), numbered: numbered,
+                            playlistMenu: true,
                             showPlayer: $showPlayer,
                             onTapIndex: { i in
                                 // 队列还是整张歌单，从点中那首播
