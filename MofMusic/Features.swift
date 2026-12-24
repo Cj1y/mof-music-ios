@@ -1,4 +1,5 @@
 import SwiftUI
+import SceneKit
 import UIKit
 import AppIntents
 import NaturalLanguage
@@ -4046,7 +4047,6 @@ final class SiriMediaHandler: NSObject,
 }
 #endif
 
-import SceneKit
 
 /// 专辑内页真 3D 空间：专辑盒（左、只露部分）、内页卡片、
 /// 下方唱片、左上歌词同在一个 SceneKit 场景里前后远近；
@@ -4213,15 +4213,14 @@ struct VinylAlbum3DScene: UIViewRepresentable {
 
         // 封面贴到盒正面和盘心
         if let url = URL(string: cover), !cover.isEmpty {
-            Task.detached {
-                guard let (data, _) = try? await URLSession.shared
-                    .data(from: url), let img = UIImage(data: data)
+            URLSession.shared.dataTask(with: url) { data, _, _ in
+                guard let data, let img = UIImage(data: data)
                 else { return }
-                await MainActor.run {
+                DispatchQueue.main.async {
                     front.diffuse.contents = img
                     labelMat.diffuse.contents = img
                 }
-            }
+            }.resume()
         }
         return view
     }
