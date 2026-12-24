@@ -968,10 +968,9 @@ struct VinylShelfView: View {
             } else {
                 key = "pl-\(pl.id)"
             }
-            if let cached = PlaylistCache.memory(key)
-                ?? await PlaylistCache.load(key) {
-                add(cached.songs)
-            }
+            var cached = PlaylistCache.memory(key)
+            if cached == nil { cached = await PlaylistCache.load(key) }
+            if let cached { add(cached.songs) }
         }
         albums = out
     }
