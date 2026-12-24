@@ -53,16 +53,37 @@ struct HeroFade: View {
 struct StretchyHero<Content: View>: View {
     let width: CGFloat
     let height: CGFloat
+    /// 头图内容记号（标题/封面/首数）：记号没变、拉伸高度没变时
+    /// 头图整块不重画。以前 GeometryReader 每滚一帧就把头图
+    /// 子树（大封面、两层渐变、标题阴影、玻璃按钮）重建一遍，
+    /// 滑回顶部头图进屏那段最卡，还会重影叠字；往上滑时
+    /// 拉伸是 0、内容本来就没变，不该每帧重算。
+    var token: String = ""
     @ViewBuilder var content: (CGFloat) -> Content
     var body: some View {
         GeometryReader { proxy in
             let stretch = max(0, proxy.frame(in: .global).minY)
-            content(height + stretch)
-                .frame(width: width, height: height + stretch)
+            let h = height + stretch
+            StretchyHeroContent(h: (h * 2).rounded() / 2,
+                                width: width, token: token,
+                                content: content(h))
+                .equatable()
+                .frame(width: width, height: h)
                 .offset(y: -stretch)
         }
         .frame(width: width, height: height)
     }
+}
+
+private struct StretchyHeroContent<Content: View>: View, Equatable {
+    let h: CGFloat
+    let width: CGFloat
+    let token: String
+    let content: Content
+    static func == (a: Self, b: Self) -> Bool {
+        a.h == b.h && a.width == b.width && a.token == b.token
+    }
+    var body: some View { content }
 }
 
 struct ArtistPageView: View {
@@ -93,7 +114,8 @@ struct ArtistPageView: View {
                     // 头图：封面铺满宽、高约半屏，下半段渐变压暗，
                     // 名字和播放按钮压在下半段（照网页：名字下移）；
                     // 下拉时头图拉伸填充到屏顶，不露黑块
-                    StretchyHero(width: geo.size.width, height: heroH) { h in
+                    StretchyHero(width: geo.size.width, height: heroH,
+                                 token: "\(artist.name)|\(cover)|\(songs.count)") { h in
                     ZStack(alignment: .bottomLeading) {
                         LinearGradient(colors: [G.cardSoft, G.bg],
                                        startPoint: .top, endPoint: .bottom)
@@ -359,7 +381,8 @@ struct AlbumDetailView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     // 下拉时头图拉伸填充到屏顶，不露黑块（同艺人页）
-                    StretchyHero(width: geo.size.width, height: heroH) { h in
+                    StretchyHero(width: geo.size.width, height: heroH,
+                                 token: "\(album.name)|\(album.cover)|\(artistName)|\(songs.count)") { h in
                     ZStack(alignment: .bottomLeading) {
                         LinearGradient(colors: [G.cardSoft, G.bg],
                                        startPoint: .top, endPoint: .bottom)

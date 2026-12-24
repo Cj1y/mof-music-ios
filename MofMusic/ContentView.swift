@@ -3948,6 +3948,10 @@ struct SongListView: View {
             let landscape = geo.size.width > geo.size.height
             let heroH = landscape ? geo.size.height * 0.72
                 : geo.size.width * 1.02
+            // 过滤结果一次算好，列表和定位钮共用：以前 body 里
+            // 算一遍、定位钮显不显再扫一遍、点定位又算一遍，
+            // 1000 首的单每次重画都白扫三遍
+            let found = playlistFiltered(sortedSongs, query: query)
         ScrollViewReader { proxy in
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
@@ -3955,7 +3959,8 @@ struct SongListView: View {
                 // 下半段渐变化进底色，歌单名/首数/播放全部
                 // 压在头图下半段，不再小封面摆在下面留白
                 StretchyHero(width: geo.size.width,
-                             height: heroH) { h in
+                             height: heroH,
+                             token: "\(title)|\(cover)|\(songs.count)|\(songs.first?.key ?? "")|\(localCoverId ?? "")|\(state.playlistCoverVersion)") { h in
                     ZStack(alignment: .bottomLeading) {
                         LinearGradient(
                             colors: [G.cardSoft, G.bg],
@@ -4035,7 +4040,6 @@ struct SongListView: View {
                         .padding(.bottom, 8)
                 }
                 if !songs.isEmpty {
-                    let found = playlistFiltered(sortedSongs, query: query)
                     if found.isEmpty {
                         Text("歌单里没找到")
                             .font(.subheadline).foregroundStyle(G.inkSoft)
@@ -4091,10 +4095,8 @@ struct SongListView: View {
         .ignoresSafeArea(edges: .top)
         .overlay(alignment: .bottomTrailing) {
             if let key = player.current?.key,
-               playlistFiltered(sortedSongs, query: query)
-                   .contains(where: { $0.1.key == key }) {
+               found.contains(where: { $0.1.key == key }) {
                 LocateCurrentButton {
-                    let found = playlistFiltered(sortedSongs, query: query)
                     if let i = found.firstIndex(
                         where: { $0.1.key == key }) {
                         withAnimation(.easeInOut(duration: 0.35)) {
@@ -12532,7 +12534,8 @@ struct AppleCardDetailView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     StretchyHero(width: geo.size.width,
-                                 height: heroH) { h in
+                                 height: heroH,
+                                 token: "\(card.title)|\(card.subtitle)|\(card.songs.count)|\(card.kind)") { h in
                         ZStack(alignment: .bottomLeading) {
                             heroBackground(width: geo.size.width,
                                            height: h,
