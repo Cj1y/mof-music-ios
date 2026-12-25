@@ -2070,7 +2070,7 @@ struct SwipeNextModifier: ViewModifier {
     }
 }
 
-/// 滚动位置盒子：只记数不触发重画，滑动每帧不刷新整列
+/// 滚动位置盒子：只记数不触发重画，滑动每帧不刷新整列。
 private final class SwipeScrollBox { var lastMinY: CGFloat? = nil }
 
 struct SwipeListScrollKey: PreferenceKey {
