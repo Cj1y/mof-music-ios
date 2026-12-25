@@ -4909,7 +4909,7 @@ struct PlaylistsView: View {
             if let localCoverId {
                 LocalCoverImage(playlistId: localCoverId, fallbackURL: cover, size: 52)
             } else {
-                CoverImage(url: cover, size: 52)
+                QueueCoverImage(url: cover)
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(name)
