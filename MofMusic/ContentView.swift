@@ -602,6 +602,9 @@ struct ContentView: View {
     // 每次打开换一个播放页身份，封面第一帧就按这次的屏幕/
     // 样式/迷你位置定好，不等出现后再调位置闪一下。
     @State private var playerPresentationID = 0
+    // 播放页正在退出：覆盖层立刻放行触摸，底下歌单
+    // 马上能上下滑，不等系统撤页那一下
+    @State private var playerClosing = false
     /// 播放页打开/关闭动画全在播放页自己里面管，系统呈现不带动画。
     /// 所有入口都走这个 binding，免得哪条路漏了又带系统动画。
     private var playerBinding: Binding<Bool> {
@@ -610,7 +613,9 @@ struct ContentView: View {
     private func setPlayerVisible(_ visible: Bool) {
         // 先停迷你位置测量再呈现：呈现动画里迷你栏被系统
         // 盖住/移走，量到的框会漂会变形，不能覆盖真位置
-        if visible, !showPlayer {
+        // 退出途中又点歌/点控件重开，也算新一次打开：
+        // 换新播放页，旧页落稳的撤页回调认代号作废
+        if visible, !showPlayer || playerClosing {
             playerPresentationID += 1
             // 打开那一帧起控件上就没自己的封面：播放页封面
             // 缩小正好放在那个位置，再从那里放大到播放页。
@@ -625,13 +630,20 @@ struct ContentView: View {
                 .isEmpty ?? true)
             let special = !hasCover || (landscape
                 && (state.landStyle == "空间" || state.landStyle == "蒙太奇"))
-            state.miniCoverHiddenForFly = !special
+            MiniCoverFlyState.shared.hidden = !special
                 && !UIAccessibility.isReduceMotionEnabled
+            // 同层覆盖不像系统全屏页会自动收键盘，
+            // 打开播放页先收掉，键盘不盖在播放页上
+            UIApplication.shared.sendAction(
+                #selector(UIResponder.resignFirstResponder),
+                to: nil, from: nil, for: nil)
         } else if !visible {
             // 收回落稳才走到这里：克隆封面正好在控件位置，
             // 同一帧撤播放页、露控件自己的封面，不跳不闪。
-            state.miniCoverHiddenForFly = false
+            MiniCoverFlyState.shared.hidden = false
         }
+        if visible { playerClosing = false }
+        if !visible { playerClosing = false }
         state.playerPresented = visible
         var t = Transaction()
         t.disablesAnimations = true
@@ -694,13 +706,18 @@ struct ContentView: View {
         .environmentObject(state.player)
         .environmentObject(state.player.clock)
         // 播放页照网页 position:fixed; inset:0; z-index:60：
-        // 独立全屏一层盖住主页/底栏/迷你栏，底下页面不参与
-        // 它的排版，横屏安全区不对称也不会把两页挤得重叠错位。
-        // 系统呈现动画关掉（playerBinding），打开/关闭还是
-        // 播放页自己原来的动画；呈现底透明，飞的时候能看见
-        // 底下迷你栏，落稳后播放页实底整屏盖住。
-        .fullScreenCover(isPresented: playerBinding) {
-            playerLayer
+        // 同层全屏覆盖盖住主页/底栏/迷你栏，底下页面不参与
+        // 它的排版。以前走系统 fullScreenCover，退出时系统
+        // 撤页那一下底下歌单短暂滑不动（100% 复现）；同层
+        // 覆盖没有系统转场，退出一开始就放行触摸（见
+        // playerClosing），封面飞回的同时歌单就能上下滑。
+        // 覆盖底透明，飞的时候能看见底下迷你栏。
+        .overlay {
+            if showPlayer {
+                playerLayer
+                    .ignoresSafeArea()
+                    .allowsHitTesting(!playerClosing)
+            }
         }
         .statusBarHidden(state.forceFullscreen)
         // 图标长按菜单真执行：冷启动 onAppear 消费，后台进来 onChange 消费
@@ -777,17 +794,23 @@ struct ContentView: View {
 
     @ViewBuilder
     private var playerLayer: some View {
-        let player = PlayerView(onDismiss: { setPlayerVisible(false) })
+        // 认代号：退出途中重开换了新页，旧页落稳后的
+        // 撤页/放行回调不能把新页关掉
+        let pid = playerPresentationID
+        PlayerView(onDismiss: {
+                if pid == playerPresentationID {
+                    setPlayerVisible(false)
+                }
+            }, onCloseStart: {
+                if pid == playerPresentationID {
+                    playerClosing = true
+                }
+            })
             .environmentObject(state).environmentObject(state.player)
             .environmentObject(state.player.clock)
             .statusBarHidden(state.forceFullscreen)
             .overlay(alignment: .top) { toastView }
-            .id(playerPresentationID)
-        if #available(iOS 16.4, *) {
-            player.presentationBackground(.clear)
-        } else {
-            player
-        }
+            .id(pid)
     }
 
     /// 图二样子：系统底栏胶囊（主页/歌单/我的）+ 单独搜索圆钮，
@@ -983,7 +1006,10 @@ private struct MiniMarqueeText: View {
     @State private var startedAt = Date()
 
     private var needsScroll: Bool {
-        containerWidth > 0 && textWidth > containerWidth + 2
+        // 留 12pt 余量：底栏展开/折叠变形时容器宽度
+        // 一帧帧变，短歌名别在临界点反复进出滚动、
+        // 文字被切一截看着重影
+        containerWidth > 0 && textWidth > containerWidth + 12
     }
 
     private func label(measure: Bool) -> some View {
@@ -1030,13 +1056,13 @@ private struct MiniMarqueeText: View {
                 containerWidth = geo.size.width
                 startedAt = Date()
             }
+            // 宽度变（底栏变形）只记新宽，不重启滚动：
+            // 以前每帧重启，文字在原地抖/被切
             .onChange(of: geo.size.width) {
                 containerWidth = $0
-                startedAt = Date()
             }
             .onChange(of: text) { _ in startedAt = Date() }
             .onChange(of: playing) { _ in startedAt = Date() }
-            .onChange(of: textWidth) { _ in startedAt = Date() }
         }
         .frame(height: height)
     }
@@ -1045,6 +1071,7 @@ private struct MiniMarqueeText: View {
 struct MiniPlayer: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
+    @ObservedObject private var flyState = MiniCoverFlyState.shared
     @Binding var showPlayer: Bool
     /// 在系统槽位里时玻璃底是系统给的，自己不再垫一层；
     /// 兜底悬浮时才用 glassCapsule。
@@ -1081,7 +1108,7 @@ struct MiniPlayer: View {
                     .zIndex(1)
                     // 飞的时候控件上不留自己的封面，只留播放页
                     // 封面缩小放过来的那一张；位置照样占着量。
-                    .opacity(state.miniCoverHiddenForFly ? 0 : 1)
+                    .opacity(flyState.hidden ? 0 : 1)
                     .transaction { $0.animation = nil }
                     // 量迷你封面真位置给播放页飞入/回落用
                     .background {
@@ -1340,9 +1367,14 @@ struct PlayerCover: View {
                     .clipShape(RoundedRectangle(
                         cornerRadius: cornerRadius, style: .continuous))
                     .allowsHitTesting(false)
+                    // 动态封面后到时淡入盖上，不在过渡结尾
+                    // 突然闪现一张动图
+                    .transition(.opacity)
             }
         }
         .frame(width: size, height: size)
+        .animation(.easeInOut(duration: 0.35),
+                   value: player.dynamicCoverURL)
     }
 }
 
@@ -1993,13 +2025,19 @@ struct SwipeNextModifier: ViewModifier {
         } else {
             ZStack(alignment: .trailing) {
                 content
-                    .background(offset == 0 ? Color.clear : G.card)
+                    // 行底色随回弹进度渐隐：以前 offset 到 0
+                    // 那一帧从卡片色硬切透明，结尾闪一下；
+                    // 现在快归位时底色已经淡没，撤不撤都一样
+                    .background(G.card.opacity(
+                        min(1, max(0, -offset / 28))))
                     .offset(x: offset)
                 if offset != 0 {
                 Button {
                     action()
+                    // 临界阻尼收尾：不过冲到原位右边再弹回，
+                    // 结尾不闪一下
                     withAnimation(.spring(response: 0.3,
-                                          dampingFraction: 0.85)) {
+                                          dampingFraction: 1)) {
                         offset = 0
                         base = 0
                     }
@@ -2058,7 +2096,7 @@ struct SwipeNextModifier: ViewModifier {
                                 if offset != 0 {
                                     withAnimation(.spring(
                                         response: 0.4,
-                                        dampingFraction: 0.82)) {
+                                        dampingFraction: 1)) {
                                         offset = 0
                                         base = 0
                                     }
@@ -2079,7 +2117,7 @@ struct SwipeNextModifier: ViewModifier {
                         guard dragAxis == 1 else { return }
                         withAnimation(.spring(
                             response: 0.3,
-                            dampingFraction: 0.85)) {
+                            dampingFraction: 0.95)) {
                             offset = (base
                                 + v.translation.width) < -40
                                 ? -98 : 0
@@ -2091,7 +2129,7 @@ struct SwipeNextModifier: ViewModifier {
                 // 同一时间只开一首：别的行左滑，这行慢慢往右回弹收起
                 if newValue != rowID && offset != 0 {
                     withAnimation(.spring(response: 0.6,
-                                          dampingFraction: 0.82)) {
+                                          dampingFraction: 1)) {
                         offset = 0
                         base = 0
                     }
@@ -2247,9 +2285,15 @@ struct SongCardList: View {
         // 冷启动打开主页第一首点下去，地址和开头已在备，
         // 不等点下去才现拿。备过的去重，不重复发。
         .task(id: "warm|\(songs.count)|\(songs.first?.key ?? "")") {
+            // 刚进歌单先让转场和第一下滑动跑完，
+            // 预备地址延后半秒，不和出现那一下抢帧
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
             await API.prefetchPlayURLs(Array(songs.prefix(12)))
         }
         .task(id: "\(songs.count)|\(songs.first?.key ?? "")|\(songs.last?.key ?? "")") {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
             let keys = Set(songs.map(\.key))
             let found = await Task.detached(priority: .utility) {
                 DiskCache.song.cachedKeysSnapshot().intersection(keys)
@@ -4237,6 +4281,10 @@ struct SongListView: View {
             // 算一遍、定位钮显不显再扫一遍、点定位又算一遍，
             // 1000 首的单每次重画都白扫三遍
             let found = playlistFiltered(sortedSongs, query: query)
+            let foundSongs = found.map(\.1)
+            let currentFoundIndex = player.current.flatMap { cur in
+                found.firstIndex(where: { $0.1.key == cur.key })
+            }
         ScrollViewReader { proxy in
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
@@ -4332,7 +4380,7 @@ struct SongListView: View {
                             .padding(.vertical, 28)
                     } else {
                         SongCardList(
-                            songs: found.map(\.1), numbered: numbered,
+                            songs: foundSongs, numbered: numbered,
                             playlistMenu: true,
                             showPlayer: $showPlayer,
                             onTapIndex: { i in
@@ -4387,14 +4435,10 @@ struct SongListView: View {
         // 安全区变高变低都不跟着上下跳
         .overlay {
             GeometryReader { geo in
-                if let key = player.current?.key,
-                   found.contains(where: { $0.1.key == key }) {
+                if let i = currentFoundIndex {
                     LocateCurrentButton {
-                        if let i = found.firstIndex(
-                            where: { $0.1.key == key }) {
-                            withAnimation(.easeInOut(duration: 0.35)) {
-                                proxy.scrollTo(i, anchor: .center)
-                            }
+                        withAnimation(.easeInOut(duration: 0.35)) {
+                            proxy.scrollTo(i, anchor: .center)
                         }
                     }
                     // 右边和右下搜索圆钮对齐：右边缘离屏边 28，
@@ -4430,6 +4474,9 @@ struct SongListView: View {
         // 打开列表就提前拿前 12 首的播放地址，点下去不用等拿地址；
         // 缓存版先摆、刷新版换上时再补拿，拿过的命中缓存不重复发
         .task(id: "\(title)|\(songs.count)|\(songs.first?.key ?? "")") {
+            // 同上：进页先能滑，预备延后半秒
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
             await API.prefetchPlayURLs(Array(songs.prefix(12)))
         }
     }
@@ -5084,15 +5131,21 @@ struct RemotePlaylistView: View {
         if cached == nil {
             cached = await PlaylistCache.load(key)
             if let cached {
-                songs = cached.songs
+                if songs != cached.songs { songs = cached.songs }
                 if cover.isEmpty { cover = cached.cover }
-                loaded = true
+                if !loaded { loaded = true }
             }
         }
         // 缓存先摆，后台每次打开都刷新一遍：歌单加了新歌，
         // 列表、首数、顶部大封面要跟着变，不能等缓存过期
         // （15 分钟）才换。拿到空的留旧版，不清空。
         _ = cached
+        // 缓存先摆、能滑了再刷新：刚进页就发请求+整单
+        // 对比换列表，会和转场/第一下滑动抢帧，短暂滑不动
+        if cached != nil {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            if Task.isCancelled { return }
+        }
         if let accountId = playlist.accountId,
            let account = AccountStore.all().first(where: { $0.id == accountId }) {
             let fresh = await ProviderAPI.playlistSongs(
@@ -5102,13 +5155,13 @@ struct RemotePlaylistView: View {
                 // 我喜欢大封面跟第一首走（平台封面更新慢，
                 // 还摆上一首的图）；别的歌单封面等账号刷新
                 if playlist.liked, let c = fresh.first?.cover,
-                   !c.isEmpty { cover = c }
+                   !c.isEmpty, cover != c { cover = c }
                 PlaylistCache.save(key: key, name: playlist.name,
                                    cover: cover, songs: fresh)
                 state.updatePlaylistMeta(playlist, cover: cover,
                                          count: fresh.count)
             }
-            loaded = true
+            if !loaded { loaded = true }
             return
         }
         let fresh = await API.playlistSongs(id: playlist.id)
@@ -5119,8 +5172,8 @@ struct RemotePlaylistView: View {
             // 别的认平台最新封面。
             if playlist.liked, let c = fresh.songs.first?.cover,
                !c.isEmpty {
-                cover = c
-            } else if !fresh.cover.isEmpty {
+                if cover != c { cover = c }
+            } else if !fresh.cover.isEmpty, cover != fresh.cover {
                 cover = fresh.cover
             }
             PlaylistCache.save(key: key, name: fresh.name.isEmpty ? playlist.name : fresh.name,
@@ -5129,7 +5182,7 @@ struct RemotePlaylistView: View {
             state.updatePlaylistMeta(playlist, cover: cover,
                                      count: fresh.songs.count)
         }
-        loaded = true
+        if !loaded { loaded = true }
     }
 }
 
@@ -6587,6 +6640,9 @@ struct PlayerView: View {
     @EnvironmentObject var player: Player
     /// 关闭动画放完才回调把播放页撤掉（不用系统 dismiss 动画）
     var onDismiss: () -> Void = {}
+    /// 一开始退出就回调：覆盖层放行触摸，底下歌单
+    /// 在封面飞回的同时就能上下滑
+    var onCloseStart: () -> Void = {}
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showLyrics = false
     @State private var showQueue = false
@@ -7104,6 +7160,7 @@ struct PlayerView: View {
         guard !closing else { return }
         cancelCoverTapPending()
         closing = true
+        onCloseStart()
         flyOpening = false
         immersiveTask?.cancel()
         immersiveTask = nil
@@ -7111,7 +7168,7 @@ struct PlayerView: View {
         let seq = flySeq
         if reduceMotion {
             flyVisible = false
-            state.miniCoverHiddenForFly = false
+            MiniCoverFlyState.shared.hidden = false
             withAnimation(.easeOut(duration: 0.18)) { pageOpacity = 0 }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.19) {
                 onDismiss()
@@ -7122,7 +7179,7 @@ struct PlayerView: View {
             flyVisible = false
             // 整页滑出会露出控件，控件封面先露出来，
             // 不等滑完才突然出现
-            state.miniCoverHiddenForFly = false
+            MiniCoverFlyState.shared.hidden = false
             let h = max(screenHeight, 1)
             let remain = max(0, h - dragDown)
             let dur = min(0.52, max(0.24, Double(remain) / 1050))
@@ -7152,8 +7209,8 @@ struct PlayerView: View {
         captureFlyFramesIfNeeded()
         // 收回缩小到控件：控件上不留自己的封面，
         // 只留这张缩小放过去，落稳再换手
-        if !state.miniCoverHiddenForFly {
-            state.miniCoverHiddenForFly = true
+        if !MiniCoverFlyState.shared.hidden {
+            MiniCoverFlyState.shared.hidden = true
         }
         if !flyVisible { morphP = 0 }
         // 收回弹簧 response 0.336 没有固定时长，这里算的是
@@ -7209,8 +7266,8 @@ struct PlayerView: View {
         flySettling = false
         flyDragging = true
         captureFlyFramesIfNeeded()
-        if !state.miniCoverHiddenForFly {
-            state.miniCoverHiddenForFly = true
+        if !MiniCoverFlyState.shared.hidden {
+            MiniCoverFlyState.shared.hidden = true
         }
         dragDown = 0
         pageOpacity = 1
@@ -8026,7 +8083,7 @@ struct PlayerView: View {
                 pageOpacity = 1
                 dragDown = 0
                 coverDragX = 0
-                state.miniCoverHiddenForFly = false
+                MiniCoverFlyState.shared.hidden = false
             }
             // 播放页屏内：整页钳在屏幕里，封面/歌词/背景都不出边不被切。
             // 钉左上不居中：第一帧容器矮一截时居中会把整页
@@ -8040,6 +8097,10 @@ struct PlayerView: View {
                     y: landscape ? -geo.frame(in: .global).minY : 0)
         }
         .ignoresSafeArea()
+        // 整屏都是播放页的触摸面：同层覆盖时空白处
+        // 不漏到底下歌单，打开时歌单不会被误滑；
+        // 退出时覆盖层整层放行（playerClosing）
+        .contentShape(Rectangle())
         .onAppear { scheduleImmersive() }
         .onDisappear {
             MorphFrameRateDriver.shared.stop()
@@ -8066,7 +8127,7 @@ struct PlayerView: View {
             measuredLandscapeCoverFrame = nil
             measuredCoverScreenSize = .zero
             if !state.playerPresented {
-                state.miniCoverHiddenForFly = false
+                MiniCoverFlyState.shared.hidden = false
             }
         }
         .onChange(of: showQueue) { open in
@@ -8110,7 +8171,7 @@ struct PlayerView: View {
                                 lyricTopClose = true
                                 flyVisible = false
                                 flyOpening = false
-                                state.miniCoverHiddenForFly = false
+                                MiniCoverFlyState.shared.hidden = false
                                 pageOpacity = 1
                                 coverDragX = 0
                                 dragDown = dy
@@ -8238,7 +8299,9 @@ struct PlayerView: View {
                         // 先让新封面在屏外落稳一帧再开弹簧，
                         // 不然切歌、换图、背景淡化全挤在
                         // 弹簧第一帧，进来就卡一下
-                        MorphFrameRateDriver.shared.run(seconds: 0.85)
+                        // 驱动挂到弹簧长尾落稳之后再撤，
+                        // 中途撤掉刷新率结尾会顿/闪一下
+                        MorphFrameRateDriver.shared.run(seconds: 1.15)
                         withAnimation(.easeIn(duration: 0.16)) {
                             coverDragX = dir * off
                         }
@@ -8260,12 +8323,16 @@ struct PlayerView: View {
                                 nanoseconds: 17_000_000)
                             guard switchSeq == coverSwitchSeq,
                                   !closing else { return }
-                            withAnimation(.spring(response: 0.34,
-                                                  dampingFraction: 0.88)) {
+                            // 临界阻尼进来：到中心就稳住，
+                            // 不过冲再弹回、结尾不闪
+                            withAnimation(.spring(response: 0.38,
+                                                  dampingFraction: 1)) {
                                 coverDragX = 0
                             }
+                            // 预备层等落稳透了再撤，撤层重画
+                            // 不挤在动画结尾那一帧
                             try? await Task.sleep(
-                                nanoseconds: 650_000_000)
+                                nanoseconds: 1_100_000_000)
                             guard switchSeq == coverSwitchSeq
                             else { return }
                             coverPrewarmSong = nil
@@ -8609,14 +8676,20 @@ struct PlayerView: View {
         if backdropFade > 0.5 {
             backdropOldSong = backdropSong
         }
-        backdropSong = new
-        backdropFade = 0
         backdropTask?.cancel()
+        // 换层和归零不带动画：连切时上一段淡化还没完，
+        // 带动画归零会让背景先跳一下再淡
+        var reset = Transaction()
+        reset.animation = nil
+        withTransaction(reset) {
+            backdropSong = new
+            backdropFade = 0
+        }
         withAnimation(.easeInOut(duration: 4.2)) {
             backdropFade = 1
         }
         backdropTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 4_400_000_000)
+            try? await Task.sleep(nanoseconds: 4_600_000_000)
             guard !Task.isCancelled else { return }
             backdropOldSong = nil
         }
@@ -8637,8 +8710,13 @@ struct PlayerView: View {
                     // 留着打底，新背景 4.2 秒慢慢盖上，新图没
                     // 下好时旧虚化透出来，不闪黑屏
                     if let old = backdropOldSong, !old.cover.isEmpty {
+                        // 旧层随新层淡入同步淡出：以前两层
+                        // 都摆满透明度叠着，结束撤旧层时
+                        // 画面突然暗一下（结尾闪）；现在旧层
+                        // 淡到 0 才撤，撤不撤都一样
                         backdropLayer(song: old, w: w, h: h)
-                            .opacity(minimal ? 0.75 : 0.6)
+                            .opacity((minimal ? 0.75 : 0.6)
+                                     * (1 - backdropFade))
                     }
                     if let song = backdropSong, !song.cover.isEmpty {
                         backdropLayer(song: song, w: w, h: h)

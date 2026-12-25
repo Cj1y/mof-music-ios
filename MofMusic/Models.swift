@@ -10499,6 +10499,15 @@ final class Player: ObservableObject {
 // MARK: - 全局状态
 
 @MainActor
+/// 迷你封面藏/露单独一个小状态：以前挂在 AppState 上，
+/// 打开/退出播放页一改它，整棵视图树（歌单千首列表
+/// 在内）全重算，退出后列表停一下。现在只有迷你
+/// 控件自己听它，别的页面不陪跑。
+final class MiniCoverFlyState: ObservableObject {
+    static let shared = MiniCoverFlyState()
+    @Published var hidden = false
+}
+
 final class AppState: ObservableObject {
     static let shared = AppState()
     let player = Player()
@@ -10564,10 +10573,8 @@ final class AppState: ObservableObject {
     // 上面那个真位置，不然封面飞的目标一边飞一边变、还变形，
     // 整页落错位盖在主页上看着重叠。关页后才恢复量。
     var playerPresented = false
-    // 打开/收回封面飞的时候，迷你控件自己的封面藏起来，
-    // 控件上只留播放页封面缩小放过去的那一张，不叠两张。
-    // 落稳撤播放页的同一帧再露出来，位置一模一样换手。
-    @Published var miniCoverHiddenForFly = false
+    // 迷你封面藏/露在 MiniCoverFlyState，不挂这里
+    // （挂这里一改整树重算，见那个类注释）。
     // 五平台账号（凭证只存 Keychain）：当前账号的歌单/收藏跟随切换
     @Published var accounts: [MusicAccount] = AccountStore.all()
     @Published var activeAccountId: String = AccountStore.active()?.id ?? ""
@@ -10614,10 +10621,16 @@ final class AppState: ObservableObject {
             }
             return changed
         }
-        let a = fix(&accountPlaylists)
-        let b = fix(&syncedPlaylists)
-        if b { save() }
-        _ = a
+        // 没变不赋值：直接改 @Published 数组哪怕值一样
+        // 也发通知，整树陪着重算，刚进歌单就卡一下。
+        // 先改副本，真变了才写回。
+        var aList = accountPlaylists
+        if fix(&aList) { accountPlaylists = aList }
+        var bList = syncedPlaylists
+        if fix(&bList) {
+            syncedPlaylists = bList
+            save()
+        }
     }
     func refreshAccountData() {
         lastAccountRefreshAt = Date().timeIntervalSince1970
