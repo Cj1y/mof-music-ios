@@ -2547,6 +2547,12 @@ struct QueueWindowList: View {
                         }
                         .contextMenu {
                             Button("收藏到歌单") { favSong = song }
+                            Button {
+                                player.playNext(song)
+                            } label: {
+                                Label("下一首播放",
+                                      systemImage: "forward.end.fill")
+                            }
                         }
                     if i < count - 1 {
                         Rectangle().fill(G.line)
