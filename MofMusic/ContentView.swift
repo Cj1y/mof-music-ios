@@ -1968,49 +1968,17 @@ struct SwipeNextModifier: ViewModifier {
     let action: () -> Void
     @State private var offset: CGFloat = 0
     @State private var base: CGFloat = 0
+    /// 按钮出现进度：左滑过一小段才整颗淡入放大，
+    /// 回弹收起时整颗淡出缩小。按钮在歌曲行上面一层，
+    /// 不被行白底盖住，出现消失都不切字。
+    private var reveal: CGFloat {
+        min(1, max(0, (-offset - 14) / 52))
+    }
     func body(content: Content) -> some View {
         if !enabled {
             content
         } else {
             ZStack(alignment: .trailing) {
-                Button {
-                    action()
-                    withAnimation(.spring(response: 0.3,
-                                          dampingFraction: 0.85)) {
-                        offset = 0
-                        base = 0
-                    }
-                    if openRowID == rowID { openRowID = nil }
-                } label: {
-                    // 自设计胶囊按钮：左滑跟手露出，图标在圆里
-                    HStack(spacing: 6) {
-                        Image(systemName: "forward.end.fill")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(G.blue)
-                            .frame(width: 22, height: 22)
-                            .background(Circle().fill(.white))
-                        Text("下一首")
-                            .font(.system(size: 13, weight: .semibold))
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .frame(width: 92, height: 44)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(LinearGradient(
-                                colors: [G.blue,
-                                         Color(red: 0.35, green: 0.34,
-                                               blue: 0.95)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing))
-                            .shadow(color: G.blue.opacity(0.18),
-                                    radius: 4, y: 2))
-                    .scaleEffect(0.85 + 0.15 * min(1, -offset / 98))
-                    .opacity(min(1, -offset / 40))
-                    .padding(.trailing, 6)
-                    .frame(maxHeight: .infinity)
-                }
-                .buttonStyle(.plain)
                 content
                     .background(G.card)
                     .offset(x: offset)
@@ -2052,6 +2020,50 @@ struct SwipeNextModifier: ViewModifier {
                                 }
                                 openRowID = offset == 0 ? nil : rowID
                             })
+                Button {
+                    action()
+                    withAnimation(.spring(response: 0.3,
+                                          dampingFraction: 0.85)) {
+                        offset = 0
+                        base = 0
+                    }
+                    if openRowID == rowID { openRowID = nil }
+                } label: {
+                    // 自设计胶囊按钮：左滑跟手露出，图标在圆里
+                    HStack(spacing: 6) {
+                        Image(systemName: "forward.end.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(G.blue)
+                            .frame(width: 22, height: 22)
+                            .background(Circle().fill(.white))
+                        Text("下一首")
+                            .font(.system(size: 13, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true,
+                                       vertical: false)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .frame(width: 92, height: 44)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(LinearGradient(
+                                colors: [G.blue,
+                                         Color(red: 0.35, green: 0.34,
+                                               blue: 0.95)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing))
+                            .shadow(color: G.blue.opacity(0.18),
+                                    radius: 4, y: 2))
+                    .scaleEffect(0.82 + 0.18 * reveal,
+                                 anchor: .trailing)
+                    .opacity(reveal)
+                    .padding(.trailing, 6)
+                    .frame(maxHeight: .infinity)
+                }
+                .buttonStyle(.plain)
+                .allowsHitTesting(offset < -40)
+                .accessibilityHidden(offset >= -40)
             }
             .clipped()
             .onChange(of: openRowID) { newValue in
