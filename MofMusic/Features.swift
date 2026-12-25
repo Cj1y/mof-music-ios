@@ -68,7 +68,7 @@ struct StretchyHero<Content: View>: View {
             let h = height + stretch
             StretchyHeroContent(h: (h * 2).rounded() / 2,
                                 width: width, token: token,
-                                content: content(h))
+                                make: content)
                 .equatable()
                 .frame(width: width, height: h)
                 .offset(y: -stretch)
@@ -81,11 +81,13 @@ private struct StretchyHeroContent<Content: View>: View, Equatable {
     let h: CGFloat
     let width: CGFloat
     let token: String
-    let content: Content
+    // 闭包存着、body 里才调用：记号/高度没变时 Equatable
+    // 连头图子树构造都跳过，不只是跳过 body
+    let make: (CGFloat) -> Content
     static func == (a: Self, b: Self) -> Bool {
         a.h == b.h && a.width == b.width && a.token == b.token
     }
-    var body: some View { content }
+    var body: some View { make(h) }
 }
 
 struct ArtistPageView: View {
@@ -112,7 +114,7 @@ struct ArtistPageView: View {
             let landscape = geo.size.width > geo.size.height
             let heroH = landscape ? geo.size.height * 0.72 : geo.size.width * 1.02
             ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
+                LazyVStack(alignment: .leading, spacing: 0) {
                     // 头图：封面铺满宽、高约半屏，下半段渐变压暗，
                     // 名字和播放按钮压在下半段（照网页：名字下移）；
                     // 下拉时头图拉伸填充到屏顶，不露黑块
@@ -315,7 +317,7 @@ struct AlbumGridView: View {
             let gap: CGFloat = 16
             let cell = (geo.size.width - 32 - gap * CGFloat(cols - 1)) / CGFloat(cols)
             ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
+                LazyVStack(alignment: .leading, spacing: 0) {
                     Text("专辑")
                         .font(.system(size: 34, weight: .heavy))
                         .foregroundStyle(G.ink)
@@ -381,7 +383,7 @@ struct AlbumDetailView: View {
             let landscape = geo.size.width > geo.size.height
             let heroH = landscape ? geo.size.height * 0.72 : geo.size.width * 1.02
             ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
+                LazyVStack(alignment: .leading, spacing: 0) {
                     // 下拉时头图拉伸填充到屏顶，不露黑块（同艺人页）
                     StretchyHero(width: geo.size.width, height: heroH,
                                  token: "\(album.name)|\(album.cover)|\(artistName)|\(songs.count)") { h in
@@ -3480,7 +3482,7 @@ struct LocalPlaylistDetailView: View {
         let found = playlistFiltered(songs, query: query)
         ScrollViewReader { proxy in
         ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 // 歌单页顶部左对齐：封面、名字、首数、播放全部靠左
                 VStack(alignment: .leading, spacing: 10) {
                     // 大图在上、歌单名在下；自定义封面优先

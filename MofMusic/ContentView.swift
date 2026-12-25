@@ -1356,7 +1356,9 @@ struct SongCoverImage: View {
     var cornerRadius: CGFloat? = nil
     var onDark: Bool = false
     var maxPixelCap: CGFloat = 1200
-    var minPixel: CGFloat = 600
+    // 默认按显示尺寸×3 解码：小图不解 600 大图拖滚动，
+    // 播放页大图尺寸大自然解大图，缓存不够大时自动升级
+    var minPixel: CGFloat = 0
     @State private var resolved: String = ""
     @State private var resolvedKey: String = ""
     private var taskKey: String {
@@ -1401,9 +1403,9 @@ struct CoverImage: View {
     /// 解码上限：默认按显示尺寸×3（Retina）拿够大，
     /// 背景虚化那种不用大图的传小一点省内存
     var maxPixelCap: CGFloat = 1200
-    /// 解码下限：默认 600 大图；瀑布小格传显示尺寸×3，
-    /// 不然每格解 600px，内存顶掉、滑动解码拖帧率
-    var minPixel: CGFloat = 600
+    /// 解码下限：默认 0 即显示尺寸×3，小图不解 600 大图；
+    /// 需要更大图的处所显式传
+    var minPixel: CGFloat = 0
     @State private var image: UIImage?
     @State private var loadedURL: String = ""
     // 缓存只按封面地址记，不按尺寸：列表小图、播放页大图、横屏、
@@ -1961,6 +1963,13 @@ private func neteaseAlbum(songId: String,
 /// 歌单内歌曲左滑：露出「下一首播放」按钮（插队）。
 /// LazyVStack 没有系统 swipeActions，自己跟手拖，
 /// 横向拖动才动，竖滑列表不受影响。
+private struct ClipWhenActive: ViewModifier {
+    let active: Bool
+    @ViewBuilder func body(content: Content) -> some View {
+        if active { content.clipped() } else { content }
+    }
+}
+
 struct SwipeNextModifier: ViewModifier {
     let enabled: Bool
     let rowID: Int
@@ -1984,7 +1993,7 @@ struct SwipeNextModifier: ViewModifier {
         } else {
             ZStack(alignment: .trailing) {
                 content
-                    .background(G.card)
+                    .background(offset == 0 ? Color.clear : G.card)
                     .offset(x: offset)
                     .overlay {
                         if offset != 0 {
@@ -2003,6 +2012,7 @@ struct SwipeNextModifier: ViewModifier {
                                 }
                         }
                     }
+                if offset != 0 {
                 Button {
                     action()
                     withAnimation(.spring(response: 0.3,
@@ -2047,8 +2057,9 @@ struct SwipeNextModifier: ViewModifier {
                 .buttonStyle(.plain)
                 .allowsHitTesting(offset < -40)
                 .accessibilityHidden(offset >= -40)
+                }
             }
-            .clipped()
+            .modifier(ClipWhenActive(active: offset != 0))
             .simultaneousGesture(
                 DragGesture(minimumDistance: 14)
                     .onChanged { v in
@@ -2103,10 +2114,39 @@ struct SwipeNextModifier: ViewModifier {
     }
 }
 
-struct SwipeListScrollKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
+/// 滑动列表时左滑打开那首回弹收起。用系统滚动几何回调，
+/// 不再整列背景 GeometryReader 每帧上报位置（那是歌单
+/// 滑动一顿一顿的来源之一）。没打开行时回调直接返回、
+/// 不写任何状态；打开时滚过 24pt 才关一次。
+private final class SwipeScrollOffsetBox {
+    var last: CGFloat? = nil
+}
+
+private struct SwipeScrollCloseModifier: ViewModifier {
+    let enabled: Bool
+    @Binding var openRowID: Int?
+    @State private var box = SwipeScrollOffsetBox()
+    @ViewBuilder func body(content: Content) -> some View {
+        if enabled, #available(iOS 18.0, *) {
+            content.onScrollGeometryChange(
+                for: CGFloat.self,
+                of: { $0.contentOffset.y }) { _, newY in
+                guard openRowID != nil else {
+                    box.last = nil
+                    return
+                }
+                if let last = box.last {
+                    if abs(newY - last) > 24 {
+                        openRowID = nil
+                        box.last = nil
+                    }
+                } else {
+                    box.last = newY
+                }
+            }
+        } else {
+            content
+        }
     }
 }
 
@@ -2123,7 +2163,6 @@ struct SongCardList: View {
     @State private var downloadedKeys: Set<String> = []
     @State private var favSong: Song? = nil
     @State private var openSwipeRow: Int? = nil
-    @State private var lastListMinY: CGFloat? = nil
     var body: some View {
         let currentKey = player.current?.key ?? ""
         let signature = state.selectedSources.joined(separator: ",")
@@ -2138,7 +2177,6 @@ struct SongCardList: View {
                             sourceSignature: signature,
                             isLast: i == songs.count - 1)
                     .equatable()
-                    .id(i)
                     .onTapGesture {
                         if let onTapIndex { onTapIndex(i) }
                         else {
@@ -2187,26 +2225,9 @@ struct SongCardList: View {
         .background(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .fill(G.card))
-        .background {
-            if playlistMenu {
-                GeometryReader { geo in
-                    Color.clear.preference(
-                        key: SwipeListScrollKey.self,
-                        value: geo.frame(in: .global).minY)
-                }
-            }
-        }
-        .onPreferenceChange(SwipeListScrollKey.self) { minY in
-            // 滑动列表时左滑打开那首回弹收起；没打开时不写
-            // 状态，滑动每帧不刷新整列（免得一抽一抽）
-            guard openSwipeRow != nil else { return }
-            if let last = lastListMinY, abs(minY - last) > 2 {
-                openSwipeRow = nil
-                lastListMinY = nil
-            } else {
-                lastListMinY = minY
-            }
-        }
+        .modifier(SwipeScrollCloseModifier(
+            enabled: playlistMenu,
+            openRowID: $openSwipeRow))
         .sheet(item: $favSong) { song in
             FavoritePlaylistPicker(song: song)
                 .environmentObject(state)
@@ -2244,17 +2265,23 @@ private struct QueueCoverImage: View {
 
     private static let thumbs: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
-        c.countLimit = 600
-        c.totalCostLimit = 24 * 1024 * 1024
+        c.countLimit = 900
+        c.totalCostLimit = 48 * 1024 * 1024
         return c
     }()
 
     private var key: String { CoverMemory.normalize(url) }
 
+    /// 行封面下载/解码并发门：快滑一屏十几行不一起抢 CPU
+    private static let gate = SourceMatchGate(limit: 6)
+
     var body: some View {
         Group {
             if let shown = (loadedURL == url ? image : nil)
-                ?? Self.thumbs.object(forKey: key as NSString) {
+                ?? Self.thumbs.object(forKey: key as NSString)
+                ?? CoverMemory.pinnedImage(key)
+                ?? CoverMemory.cache.object(
+                    forKey: key as NSString) {
                 Image(uiImage: shown).resizable().scaledToFill()
             } else {
                 ZStack {
@@ -2281,6 +2308,22 @@ private struct QueueCoverImage: View {
             image = hit; loadedURL = wantURL; return
         }
         let diskKey = "cover:" + memKey
+        // 没缓存的图等行停稳再下：快滑划过的行任务被取消，
+        // 不进下载队列抢帧；本地有的直接解不等待
+        if DiskCache.cover.peekURL(for: diskKey) == nil,
+           !AppleDirect.isLibraryCover(wantURL) {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            if let hit = Self.thumbs.object(
+                forKey: memKey as NSString) {
+                image = hit; loadedURL = wantURL; return
+            }
+        }
+        await Self.gate.acquire()
+        if Task.isCancelled {
+            await Self.gate.release()
+            return
+        }
         let img = await CoverMemory.task(for: memKey + "|q156") {
             await Task.detached(priority: .userInitiated) { () -> UIImage? in
                 // 本地有就只解行要的 156px，不解 600 大图
@@ -2321,6 +2364,7 @@ private struct QueueCoverImage: View {
                 return thumb
             }.value
         }.value
+        await Self.gate.release()
         guard !Task.isCancelled, wantURL == url, let img else { return }
         image = img
         loadedURL = wantURL
@@ -2688,7 +2732,7 @@ struct HomeView: View {
             } else {
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
                         PageTitleRow(title: "主页") {
                             withAnimation { proxy.scrollTo("top", anchor: .top) }
                         } menu: {
@@ -4177,7 +4221,7 @@ struct SongListView: View {
             let found = playlistFiltered(sortedSongs, query: query)
         ScrollViewReader { proxy in
         ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 // 歌单内照艺人页：封面铺满宽、贴到屏顶，
                 // 下半段渐变化进底色，歌单名/首数/播放全部
                 // 压在头图下半段，不再小封面摆在下面留白
@@ -4596,15 +4640,17 @@ struct PlaylistsView: View {
             }))
         return groups
     }
-    private var visibleGroups: [PlaylistGroup] {
-        allGroups.compactMap { group in
+    private func visibleGroups(
+        from groups: [PlaylistGroup]) -> [PlaylistGroup] {
+        groups.compactMap { group in
             let items = group.items.filter { !foldedKeys.contains($0.key) }
             return items.isEmpty ? nil : PlaylistGroup(title: group.title, items: items)
         }
     }
-    private var foldedItems: [PlaylistEntryItem] {
+    private func foldedItems(
+        from groups: [PlaylistGroup]) -> [PlaylistEntryItem] {
         var seen: Set<String> = []
-        return allGroups.flatMap(\.items).filter {
+        return groups.flatMap(\.items).filter {
             foldedKeys.contains($0.key) && seen.insert($0.key).inserted
         }
     }
@@ -4621,13 +4667,15 @@ struct PlaylistsView: View {
             let gap: CGFloat = 16
             let cell = (geo.size.width - 32 - gap * CGFloat(cols - 1))
                 / CGFloat(cols)
+            let groups = allGroups
+            let visible = visibleGroups(from: groups)
+            let folded = foldedItems(from: groups)
             ScrollViewReader { proxy in
-                // 分组一次算好共用：以前 visibleGroups/foldedItems
-                // 每处都重建 allGroups，一次重画扫好几遍
+                // 分组一次算好共用
                 // 和主页/搜索/我的一样用 ScrollView，不用 List：
                 // List 自带顶部留白，会把大标题往下推，和其他页不在同一高度。
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
                         PageTitleRow(title: "歌单") {
                             withAnimation { proxy.scrollTo("top", anchor: .top) }
                         } menu: {
@@ -4671,7 +4719,7 @@ struct PlaylistsView: View {
                             }
                         }
                         .id("top")
-                        ForEach(visibleGroups) { group in
+                        ForEach(visible) { group in
                             groupHead(group.title)
                             if gridLayout {
                                 playlistGrid(group.items, cell: cell, cols: cols)
@@ -4684,7 +4732,7 @@ struct PlaylistsView: View {
                                 }
                             }
                         }
-                        if !foldedItems.isEmpty {
+                        if !folded.isEmpty {
                             // 最下面的折叠区：默认折叠，点这一行才展开
                             groupCard {
                                 Button {
@@ -4701,7 +4749,7 @@ struct PlaylistsView: View {
                                             Text("已折叠")
                                                 .font(.system(size: 15, weight: .medium))
                                                 .foregroundStyle(G.ink).lineLimit(1)
-                                            Text("\(foldedItems.count) 个歌单")
+                                            Text("\(folded.count) 个歌单")
                                                 .font(.system(size: 13)).foregroundStyle(G.inkSoft)
                                         }
                                         Spacer()
@@ -4718,16 +4766,16 @@ struct PlaylistsView: View {
                                 .accessibilityLabel(foldedExpanded ? "收起已折叠歌单" : "展开已折叠歌单")
                                 if foldedExpanded || selecting {
                                     if gridLayout {
-                                        playlistGrid(foldedItems,
+                                        playlistGrid(folded,
                                                      cell: cell - 24 / CGFloat(cols),
                                                      cols: cols)
                                             .padding(.horizontal, 12)
                                             .padding(.bottom, 12)
                                     } else {
                                         rowDivider
-                                        ForEach(Array(foldedItems.enumerated()), id: \.offset) { i, item in
+                                        ForEach(Array(folded.enumerated()), id: \.offset) { i, item in
                                             playlistEntry(item)
-                                            if i < foldedItems.count - 1 { rowDivider }
+                                            if i < folded.count - 1 { rowDivider }
                                         }
                                     }
                                 }
@@ -4919,7 +4967,7 @@ struct PlaylistsView: View {
             .padding(.top, 22).padding(.bottom, 8)
     }
     private func groupCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        VStack(spacing: 0) { content() }
+        LazyVStack(spacing: 0) { content() }
             .padding(.vertical, 6).padding(.horizontal, 4)
             .background(G.card)
             .overlay {
@@ -5138,7 +5186,7 @@ struct SearchView: View {
         NavigationStack {
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
                         PageTitleRow(title: "搜索") {
                             withAnimation { proxy.scrollTo("top", anchor: .top) }
                         } menu: { EmptyView() }
@@ -5508,7 +5556,7 @@ struct MineView: View {
         NavigationStack {
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
                         PageTitleRow(title: "我的") {
                             withAnimation { proxy.scrollTo("top", anchor: .top) }
                         } menu: {
@@ -6488,13 +6536,14 @@ private struct FlyingCoverModifier: AnimatableModifier {
         let radius = (bigRadius + (miniRadius - bigRadius) * pp)
             / max(sx, 0.01)
         // 动态模糊：飞得最快时最糊，起落两头清晰，
-        // 打开回落都一样；模糊量按屏幕像素算，不随缩放变
+        // 打开回落都一样。模糊放到缩放之后按屏幕像素算：
+        // 以前在大图上先模糊再缩，半径除以缩放涨到 70，
+        // 每帧对整张大图做高斯滤镜最卡；缩放后图小了，
+        // 同样 13 屏幕像素的糊度，滤镜面积小很多
         let blur = CGFloat(sin(Double(pp) * .pi) * 13
-                           * min(max(blurScale, 0), 1)
-                           / max(Double(sx), 0.08))
+                           * min(max(blurScale, 0), 1))
         return content
             .frame(width: big.width, height: big.height)
-            .blur(radius: min(blur, 70))
             .clipShape(RoundedRectangle(cornerRadius: radius,
                                         style: .continuous))
             .modifier(FlyingCoverMaskModifier(
@@ -6502,6 +6551,7 @@ private struct FlyingCoverModifier: AnimatableModifier {
             // 不带阴影：真封面、控件封面都没阴影，克隆层带了
             // 落稳换手就会闪一下
             .scaleEffect(sx, anchor: .topLeading)
+            .blur(radius: blur)
             .offset(x: x, y: y)
             // 极简歌词页下滑：克隆封面边缩边淡入（照网页）
             .opacity(showLyrics && minimal
@@ -6527,6 +6577,12 @@ struct PlayerView: View {
     @State private var queueFavSong: Song? = nil
     @State private var dragDown: CGFloat = 0
     @State private var coverDragX: CGFloat = 0
+    // 背景虚化双层交叉淡入：切歌时旧背景留着打底，
+    // 新背景慢慢盖上，不闪黑屏、不瞬间换
+    @State private var backdropSong: Song? = nil
+    @State private var backdropOldSong: Song? = nil
+    @State private var backdropFade: Double = 1
+    @State private var backdropTask: Task<Void, Never>? = nil
     @State private var immersive = false
     @State private var immersiveTask: Task<Void, Never>? = nil
     @State private var landscapeNow = false
@@ -6627,6 +6683,7 @@ struct PlayerView: View {
             && (shared.landStyle == "空间" || shared.landStyle == "蒙太奇"))
         let reduce = UIAccessibility.isReduceMotionEnabled
         let fly = !special && !reduce
+        _backdropSong = State(initialValue: shared.player.current)
         _landscapeNow = State(initialValue: landscape)
         _screenHeight = State(initialValue: bounds.height)
         _screenWidth = State(initialValue: bounds.width)
@@ -7965,8 +8022,8 @@ struct PlayerView: View {
             }
         }
         // 全屏后没有 sheet 的下滑关闭，封面页自己下滑关闭（跟手，松手过 90 关闭）。
-        // 封面左右滑切歌照网页：左滑下一首、右滑上一首，封面跟手打六折
-        // 最多 ±48 封面不出屏，松手过 46 切歌弹回；上滑过 56 呼出播放列表，页面不动。
+        // 封面左右滑切歌：左滑下一首、右滑上一首，无极跟手
+        // 一比一一直拉不封顶，松手过 46 切歌；上滑过 56 呼出播放列表。
         // 歌词页不挂这个手势，免得和歌词滚动打架；点空白回封面页再滑。
         // 沉浸时上下左右滑直接触发，不先唤醒控件再滑第二次。
         .ignoresSafeArea()
@@ -8078,8 +8135,9 @@ struct PlayerView: View {
                         let dx = v.translation.width
                         let dy = v.translation.height
                         if abs(dx) > abs(dy) * 1.15 {
-                            // 横向：只动封面，整页不动
-                            coverDragX = min(max(dx * 0.6, -48), 48)
+                            // 横向：封面无极跟手一比一，
+                            // 一直拉一直走，不打折不封顶
+                            coverDragX = dx
                             if flyVisible, !bottomSlide {
                                 morphSettleBack()
                             } else {
@@ -8444,6 +8502,40 @@ struct PlayerView: View {
     /// 单独一层钉死铺满，不跟内容缩放/下移，只变透明，
     /// 边角不进屏幕；关闭后不残留。经典/极简共用。
     @ViewBuilder
+    private func backdropLayer(song: Song, w: CGFloat,
+                               h: CGFloat) -> some View {
+        SongCoverImage(song: song,
+                       size: 360,
+                       cornerRadius: 0, onDark: true,
+                       maxPixelCap: 480, minPixel: 360)
+            .blur(radius: minimal ? 38 : 26)
+            .drawingGroup()
+            .id(song.key)
+            .scaleEffect(max(w, h) * 1.15 / 360)
+            .frame(width: w, height: h)
+            .clipped()
+    }
+
+    private func transitionBackdrop() {
+        let new = player.current
+        guard new?.key != backdropSong?.key else { return }
+        if backdropFade >= 0.99 {
+            backdropOldSong = backdropSong
+        }
+        backdropSong = new
+        backdropFade = 0
+        backdropTask?.cancel()
+        withAnimation(.easeInOut(duration: 2.4)) {
+            backdropFade = 1
+        }
+        backdropTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            guard !Task.isCancelled else { return }
+            backdropOldSong = nil
+        }
+    }
+
+    @ViewBuilder
     private var playerBackdrop: some View {
         GeometryReader { g in
             let w = screenWidth > 0 ? screenWidth : g.size.width
@@ -8452,27 +8544,26 @@ struct PlayerView: View {
                 (vinyl ? Color.black
                        : minimal ? Color(red: 0.08, green: 0.09, blue: 0.11)
                          : Color(red: 0.17, green: 0.18, blue: 0.21))
-                if !vinyl, let song = player.current, !song.cover.isEmpty {
+                if !vinyl {
                     // 背景只用小图虚化，不拿原图大图虚化（爆内存闪退）
-                    // 固定小尺寸虚化：以前按屏宽高算，转屏每帧
-                    // 换尺寸重解码+整屏 blur55 重画，整页卡死黑屏
-                    SongCoverImage(song: song,
-                                   size: 360,
-                               cornerRadius: 0, onDark: true,
-                               maxPixelCap: 480, minPixel: 360)
-                        .blur(radius: minimal ? 38 : 26)
-                        .drawingGroup()
-                        // 切歌先换封面，背景渐变填充慢慢
-                        // 从当前颜色自然过渡到目标色
-                        .id(song.key)
-                        .transition(.opacity)
-                        .animation(.easeInOut(duration: 0.9),
-                                   value: song.key)
-                        // 小图放大铺满屏，虚化后看不出
-                        .scaleEffect(max(w, h) * 1.15 / 360)
-                        .opacity(minimal ? 0.75 : 0.6)
-                        .frame(width: w, height: h)
-                        .clipped()
+                    // 固定小尺寸虚化。切歌双层交叉淡入：旧背景
+                    // 留着打底，新背景 2.4 秒慢慢盖上，新图没
+                    // 下好时旧虚化透出来，不闪黑屏
+                    if let old = backdropOldSong, !old.cover.isEmpty {
+                        backdropLayer(song: old, w: w, h: h)
+                            .opacity(minimal ? 0.75 : 0.6)
+                    }
+                    if let song = backdropSong, !song.cover.isEmpty {
+                        backdropLayer(song: song, w: w, h: h)
+                            .opacity((minimal ? 0.75 : 0.6)
+                                     * backdropFade)
+                    }
+                    if backdropSong == nil,
+                       let song = player.current,
+                       !song.cover.isEmpty {
+                        backdropLayer(song: song, w: w, h: h)
+                            .opacity(minimal ? 0.75 : 0.6)
+                    }
                     // 极简过渡拉长多段缓曲线，封面边融进背景
                     // 不出一道线；经典照旧三段
                     LinearGradient(stops: minimal
@@ -8498,6 +8589,9 @@ struct PlayerView: View {
             .offset(x: landscapeNow ? -32 : 0,
                     y: landscapeNow ? -32 : 0)
             .allowsHitTesting(false)
+        }
+        .onChange(of: player.current?.key) { _ in
+            transitionBackdrop()
         }
         // 不 ignoresSafeArea 往屏外扩：扩出去的那截下拉时
         // 还盖在顶上，就是之前背后黑屏的来源。正好一屏，
@@ -15087,7 +15181,7 @@ struct AppleCardDetailView: View {
             let heroH = landscape ? geo.size.height * 0.72
                 : geo.size.width * 1.02
             ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
+                LazyVStack(alignment: .leading, spacing: 0) {
                     StretchyHero(width: geo.size.width,
                                  height: heroH,
                                  token: "\(card.title)|\(card.subtitle)|\(card.songs.count)|\(card.kind)") { h in

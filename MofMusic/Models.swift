@@ -8004,6 +8004,7 @@ final class DiskCache {
     /// 歌曲照旧存完手动 prune。
     var limitBytesProvider: (() -> Int64)?
     private let lock = NSLock()
+    private var saveWork: DispatchWorkItem?
     private func locked<T>(_ body: () -> T) -> T {
         lock.lock(); defer { lock.unlock() }; return body()
     }
@@ -8164,7 +8165,7 @@ final class DiskCache {
                 totalCached -= Self.safeBytes(old.first ?? 0)
             }
             knownKeys.remove(key); knownFiles.remove(fileName(for: key))
-            saveLocked()
+            saveLocked(immediate: true)
         }
     }
 
@@ -8243,7 +8244,7 @@ final class DiskCache {
                 knownKeys.remove(key); knownFiles.remove(fileName(for: key))
             }
             totalCached = total
-            saveLocked()
+            saveLocked(immediate: true)
         }
     }
 
@@ -8258,13 +8259,33 @@ final class DiskCache {
             index = [:]
             knownKeys = []; knownFiles = []
             totalCached = 0
-            saveLocked()
+            saveLocked(immediate: true)
         }
     }
 
-    private func saveLocked() {
-        // 立刻写、原子写。账不大（几百条），写一次很快；
-        // 攒着写正是丢账的源头，不攒了。
+    private func saveLocked(immediate: Bool = false) {
+        // 存封面/记使用时间这类高频改账合并写：滚动中一排
+        // 新封面以前每张全量编码+原子写一遍还持锁，串行
+        // 堵帧。现在 1.5 秒内攒成一次；删/清/超限删立刻写。
+        // 文件本身已落盘，启动对账会把没记上的文件补回账，
+        // 合并写不丢缓存，只晚记账。
+        if immediate {
+            saveWork?.cancel()
+            saveWork = nil
+            writeIndexLocked()
+            return
+        }
+        saveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.locked { self.writeIndexLocked() }
+        }
+        saveWork = work
+        DispatchQueue.global(qos: .utility)
+            .asyncAfter(deadline: .now() + 1.5, execute: work)
+    }
+
+    private func writeIndexLocked() {
         if let data = try? JSONEncoder().encode(index) {
             try? data.write(to: indexFile, options: .atomic)
         }
