@@ -1995,23 +1995,6 @@ struct SwipeNextModifier: ViewModifier {
                 content
                     .background(offset == 0 ? Color.clear : G.card)
                     .offset(x: offset)
-                    .overlay {
-                        if offset != 0 {
-                            Color.clear
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    withAnimation(.spring(
-                                        response: 0.3,
-                                        dampingFraction: 0.85)) {
-                                        offset = 0
-                                        base = 0
-                                    }
-                                    if openRowID == rowID {
-                                        openRowID = nil
-                                    }
-                                }
-                        }
-                    }
                 if offset != 0 {
                 Button {
                     action()
@@ -2052,7 +2035,6 @@ struct SwipeNextModifier: ViewModifier {
                                  anchor: .trailing)
                     .opacity(reveal)
                     .padding(.trailing, 6)
-                    .frame(maxHeight: .infinity)
                 }
                 .buttonStyle(.plain)
                 .allowsHitTesting(offset < -40)
@@ -2063,6 +2045,11 @@ struct SwipeNextModifier: ViewModifier {
             .simultaneousGesture(
                 DragGesture(minimumDistance: 14)
                     .onChanged { v in
+                        // 其他输入立即响应：别行一有拖动，
+                        // 打开那行马上回弹隐藏，不等滚动判定
+                        if let open = openRowID, open != rowID {
+                            openRowID = nil
+                        }
                         if dragAxis == 2 { return }
                         if dragAxis == 0 {
                             if abs(v.translation.height)
@@ -2070,7 +2057,7 @@ struct SwipeNextModifier: ViewModifier {
                                 dragAxis = 2
                                 if offset != 0 {
                                     withAnimation(.spring(
-                                        response: 0.55,
+                                        response: 0.4,
                                         dampingFraction: 0.82)) {
                                         offset = 0
                                         base = 0
@@ -2117,7 +2104,7 @@ struct SwipeNextModifier: ViewModifier {
 /// 滑动列表时左滑打开那首回弹收起。用系统滚动几何回调，
 /// 不再整列背景 GeometryReader 每帧上报位置（那是歌单
 /// 滑动一顿一顿的来源之一）。没打开行时回调直接返回、
-/// 不写任何状态；打开时滚过 24pt 才关一次。
+/// 不写任何状态；打开时一滚就关。
 private final class SwipeScrollOffsetBox {
     var last: CGFloat? = nil
 }
@@ -2131,17 +2118,13 @@ private struct SwipeScrollCloseModifier: ViewModifier {
             content.onScrollGeometryChange(
                 for: CGFloat.self,
                 of: { $0.contentOffset.y }) { _, newY in
-                guard openRowID != nil else {
-                    box.last = nil
-                    return
-                }
-                if let last = box.last {
-                    if abs(newY - last) > 24 {
-                        openRowID = nil
-                        box.last = nil
-                    }
-                } else {
-                    box.last = newY
+                let last = box.last
+                box.last = newY
+                guard openRowID != nil, let last else { return }
+                // 一开始上下滚就关，不等滚过一段：
+                // 打开行跟随滚动同时回弹隐藏
+                if abs(newY - last) > 2 {
+                    openRowID = nil
                 }
             }
         } else {
@@ -2178,6 +2161,12 @@ struct SongCardList: View {
                             isLast: i == songs.count - 1)
                     .equatable()
                     .onTapGesture {
+                        // 左滑开着时点任何一首：先回弹隐藏，
+                        // 这一下不点歌，免得误触
+                        if openSwipeRow != nil {
+                            openSwipeRow = nil
+                            return
+                        }
                         if let onTapIndex { onTapIndex(i) }
                         else {
                             player.play(songs: songs, startAt: i)
@@ -2545,6 +2534,7 @@ struct QueueWindowList: View {
                         .onAppear {
                             expandForScroll(visible: i)
                         }
+                        // 播放列表长按：收藏到歌单、下一首播放（插队）
                         .contextMenu {
                             Button("收藏到歌单") { favSong = song }
                             Button {
@@ -7597,7 +7587,7 @@ struct PlayerView: View {
                                 // 镜头回到正常视角
                                 .scaleEffect(vinylAlbum == nil ? 1 : 1.22)
                                 .blur(radius: 0)
-                                .animation(.spring(response: 0.55,
+                                .animation(.spring(response: 0.4,
                                                    dampingFraction: 0.86),
                                            value: vinylAlbum?.id)
                                 .contentShape(Rectangle())
@@ -8198,7 +8188,7 @@ struct PlayerView: View {
                         coverDragX = 0
                         dragDown = 0
                         if vinyl, vinylAlbum == nil {
-                            withAnimation(.spring(response: 0.55,
+                            withAnimation(.spring(response: 0.4,
                                                   dampingFraction: 0.88)) {
                                 showVinylShelf = true
                             }
@@ -8436,7 +8426,7 @@ struct PlayerView: View {
             if let album = await resolveSongAlbum(song) {
                 showQueue = false
                 if vinyl {
-                    withAnimation(.spring(response: 0.55,
+                    withAnimation(.spring(response: 0.4,
                                           dampingFraction: 0.86)) {
                         vinylAlbum = album
                     }
