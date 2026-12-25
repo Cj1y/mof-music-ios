@@ -1973,7 +1973,6 @@ struct SwipeNextModifier: ViewModifier {
             content
         } else {
             ZStack(alignment: .trailing) {
-                if offset < 0 {
                 Button {
                     action()
                     withAnimation(.spring(response: 0.3,
@@ -2012,7 +2011,6 @@ struct SwipeNextModifier: ViewModifier {
                     .frame(maxHeight: .infinity)
                 }
                 .buttonStyle(.plain)
-                }
                 content
                     .background(G.card)
                     .offset(x: offset)
@@ -2070,16 +2068,6 @@ struct SwipeNextModifier: ViewModifier {
     }
 }
 
-/// 滚动位置盒子：只记数不触发重画，滑动每帧不刷新整列。
-private final class SwipeScrollBox { var lastMinY: CGFloat? = nil }
-
-struct SwipeListScrollKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
-    }
-}
-
 struct SongCardList: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
@@ -2093,7 +2081,6 @@ struct SongCardList: View {
     @State private var downloadedKeys: Set<String> = []
     @State private var favSong: Song? = nil
     @State private var openSwipeRow: Int? = nil
-    @State private var scrollBox = SwipeScrollBox()
     var body: some View {
         let currentKey = player.current?.key ?? ""
         let signature = state.selectedSources.joined(separator: ",")
@@ -2157,23 +2144,16 @@ struct SongCardList: View {
         .background(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .fill(G.card))
-        .background {
-            if playlistMenu {
-                GeometryReader { geo in
-                    Color.clear.preference(
-                        key: SwipeListScrollKey.self,
-                        value: geo.frame(in: .global).minY)
-                }
-            }
-        }
-        .onPreferenceChange(SwipeListScrollKey.self) { minY in
-            // 滑动列表时，左滑打开那首也慢慢回弹收起
-            if let last = scrollBox.lastMinY,
-               abs(minY - last) > 2, openSwipeRow != nil {
-                openSwipeRow = nil
-            }
-            scrollBox.lastMinY = minY
-        }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 12)
+                .onChanged { v in
+                    // 滑动列表时，左滑打开那首也慢慢回弹收起
+                    if playlistMenu, openSwipeRow != nil,
+                       abs(v.translation.height)
+                           > abs(v.translation.width) {
+                        openSwipeRow = nil
+                    }
+                })
         .sheet(item: $favSong) { song in
             FavoritePlaylistPicker(song: song)
                 .environmentObject(state)
