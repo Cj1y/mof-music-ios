@@ -4597,7 +4597,7 @@ struct PlaylistsView: View {
                 // 和主页/搜索/我的一样用 ScrollView，不用 List：
                 // List 自带顶部留白，会把大标题往下推，和其他页不在同一高度。
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 0) {
                         PageTitleRow(title: "歌单") {
                             withAnimation { proxy.scrollTo("top", anchor: .top) }
                         } menu: {
