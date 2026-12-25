@@ -1973,6 +1973,7 @@ struct SwipeNextModifier: ViewModifier {
             content
         } else {
             ZStack(alignment: .trailing) {
+                if offset < 0 {
                 Button {
                     action()
                     withAnimation(.spring(response: 0.3,
@@ -2011,6 +2012,7 @@ struct SwipeNextModifier: ViewModifier {
                     .frame(maxHeight: .infinity)
                 }
                 .buttonStyle(.plain)
+                }
                 content
                     .background(G.card)
                     .offset(x: offset)
@@ -2068,6 +2070,9 @@ struct SwipeNextModifier: ViewModifier {
     }
 }
 
+/// 滚动位置盒子：只记数不触发重画，滑动每帧不刷新整列
+private final class SwipeScrollBox { var lastMinY: CGFloat? = nil }
+
 struct SwipeListScrollKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
@@ -2088,7 +2093,7 @@ struct SongCardList: View {
     @State private var downloadedKeys: Set<String> = []
     @State private var favSong: Song? = nil
     @State private var openSwipeRow: Int? = nil
-    @State private var lastListMinY: CGFloat? = nil
+    @State private var scrollBox = SwipeScrollBox()
     var body: some View {
         let currentKey = player.current?.key ?? ""
         let signature = state.selectedSources.joined(separator: ",")
@@ -2163,11 +2168,11 @@ struct SongCardList: View {
         }
         .onPreferenceChange(SwipeListScrollKey.self) { minY in
             // 滑动列表时，左滑打开那首也慢慢回弹收起
-            if let last = lastListMinY, abs(minY - last) > 2,
-               openSwipeRow != nil {
+            if let last = scrollBox.lastMinY,
+               abs(minY - last) > 2, openSwipeRow != nil {
                 openSwipeRow = nil
             }
-            lastListMinY = minY
+            scrollBox.lastMinY = minY
         }
         .sheet(item: $favSong) { song in
             FavoritePlaylistPicker(song: song)
@@ -4136,7 +4141,8 @@ struct SongListView: View {
             // 过滤结果一次算好，列表和定位钮共用：以前 body 里
             // 算一遍、定位钮显不显再扫一遍、点定位又算一遍，
             // 1000 首的单每次重画都白扫三遍
-            let found = playlistFiltered(sortedSongs, query: query)
+            let sorted = sortedSongs
+            let found = playlistFiltered(sorted, query: query)
         ScrollViewReader { proxy in
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
@@ -4185,7 +4191,7 @@ struct SongListView: View {
                                         radius: 4, y: 1)
                             Button {
                                 player.play(
-                                    songs: sortedSongs,
+                                    songs: sorted,
                                     startAt: 0)
                                 showPlayer = true
                             } label: {
@@ -4237,7 +4243,7 @@ struct SongListView: View {
                             showPlayer: $showPlayer,
                             onTapIndex: { i in
                                 // 队列还是整张歌单，从点中那首播
-                                player.play(songs: sortedSongs,
+                                player.play(songs: sorted,
                                             startAt: found[i].0)
                                 showPlayer = true
                             })
@@ -4312,12 +4318,12 @@ struct SongListView: View {
         .background(G.bg)
         .iosGlassBack {
             Menu {
-                Button { player.play(songs: sortedSongs, startAt: 0); showPlayer = true } label: {
+                Button { player.play(songs: sorted, startAt: 0); showPlayer = true } label: {
                     Label("播放全部", systemImage: "play.fill")
                 }
                 Button {
                     if player.mode != .shuffle { player.setMode(.shuffle) }
-                    player.play(songs: sortedSongs, startAt: 0); showPlayer = true
+                    player.play(songs: sorted, startAt: 0); showPlayer = true
                 } label: { Label("随机播放", systemImage: "shuffle") }
             } label: {
                 Image(systemName: "ellipsis")
@@ -4584,10 +4590,14 @@ struct PlaylistsView: View {
             let cell = (geo.size.width - 32 - gap * CGFloat(cols - 1))
                 / CGFloat(cols)
             ScrollViewReader { proxy in
+                // 分组一次算好共用：以前 visibleGroups/foldedItems
+                // 每处都重建 allGroups，一次重画扫好几遍
+                let groups = visibleGroups
+                let folded = foldedItems
                 // 和主页/搜索/我的一样用 ScrollView，不用 List：
                 // List 自带顶部留白，会把大标题往下推，和其他页不在同一高度。
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
                         PageTitleRow(title: "歌单") {
                             withAnimation { proxy.scrollTo("top", anchor: .top) }
                         } menu: {
@@ -4631,7 +4641,7 @@ struct PlaylistsView: View {
                             }
                         }
                         .id("top")
-                        ForEach(visibleGroups) { group in
+                        ForEach(groups) { group in
                             groupHead(group.title)
                             if gridLayout {
                                 playlistGrid(group.items, cell: cell, cols: cols)
@@ -4644,7 +4654,7 @@ struct PlaylistsView: View {
                                 }
                             }
                         }
-                        if !foldedItems.isEmpty {
+                        if !folded.isEmpty {
                             // 最下面的折叠区：默认折叠，点这一行才展开
                             groupCard {
                                 Button {
@@ -4661,7 +4671,7 @@ struct PlaylistsView: View {
                                             Text("已折叠")
                                                 .font(.system(size: 15, weight: .medium))
                                                 .foregroundStyle(G.ink).lineLimit(1)
-                                            Text("\(foldedItems.count) 个歌单")
+                                            Text("\(folded.count) 个歌单")
                                                 .font(.system(size: 13)).foregroundStyle(G.inkSoft)
                                         }
                                         Spacer()
@@ -4678,16 +4688,16 @@ struct PlaylistsView: View {
                                 .accessibilityLabel(foldedExpanded ? "收起已折叠歌单" : "展开已折叠歌单")
                                 if foldedExpanded || selecting {
                                     if gridLayout {
-                                        playlistGrid(foldedItems,
+                                        playlistGrid(folded,
                                                      cell: cell - 24 / CGFloat(cols),
                                                      cols: cols)
                                             .padding(.horizontal, 12)
                                             .padding(.bottom, 12)
                                     } else {
                                         rowDivider
-                                        ForEach(Array(foldedItems.enumerated()), id: \.offset) { i, item in
+                                        ForEach(Array(folded.enumerated()), id: \.offset) { i, item in
                                             playlistEntry(item)
-                                            if i < foldedItems.count - 1 { rowDivider }
+                                            if i < folded.count - 1 { rowDivider }
                                         }
                                     }
                                 }
@@ -4879,7 +4889,7 @@ struct PlaylistsView: View {
             .padding(.top, 22).padding(.bottom, 8)
     }
     private func groupCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        VStack(spacing: 0) { content() }
+        LazyVStack(spacing: 0) { content() }
             .padding(.vertical, 6).padding(.horizontal, 4)
             .background(G.card)
             .overlay {
