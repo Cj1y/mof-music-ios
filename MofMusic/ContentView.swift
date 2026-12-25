@@ -1963,6 +1963,8 @@ private func neteaseAlbum(songId: String,
 /// 横向拖动才动，竖滑列表不受影响。
 struct SwipeNextModifier: ViewModifier {
     let enabled: Bool
+    let rowID: Int
+    @Binding var openRowID: Int?
     let action: () -> Void
     @State private var offset: CGFloat = 0
     @State private var base: CGFloat = 0
@@ -1978,6 +1980,7 @@ struct SwipeNextModifier: ViewModifier {
                         offset = 0
                         base = 0
                     }
+                    if openRowID == rowID { openRowID = nil }
                 } label: {
                     // 自设计胶囊按钮：左滑跟手露出，图标在圆里
                     HStack(spacing: 6) {
@@ -2022,6 +2025,9 @@ struct SwipeNextModifier: ViewModifier {
                                         offset = 0
                                         base = 0
                                     }
+                                    if openRowID == rowID {
+                                        openRowID = nil
+                                    }
                                 }
                         }
                     }
@@ -2033,6 +2039,7 @@ struct SwipeNextModifier: ViewModifier {
                                 else { return }
                                 offset = min(0, max(-98,
                                     base + v.translation.width))
+                                if offset < 0 { openRowID = rowID }
                             }
                             .onEnded { v in
                                 withAnimation(.spring(
@@ -2043,9 +2050,20 @@ struct SwipeNextModifier: ViewModifier {
                                         ? -98 : 0
                                     base = offset
                                 }
+                                openRowID = offset == 0 ? nil : rowID
                             })
             }
             .clipped()
+            .onChange(of: openRowID) { newValue in
+                // 同一时间只开一首：别的行左滑，这行慢慢往右回弹收起
+                if newValue != rowID && offset != 0 {
+                    withAnimation(.spring(response: 0.6,
+                                          dampingFraction: 0.82)) {
+                        offset = 0
+                        base = 0
+                    }
+                }
+            }
         }
     }
 }
@@ -2062,6 +2080,7 @@ struct SongCardList: View {
     var onLastAppear: (() -> Void)? = nil
     @State private var downloadedKeys: Set<String> = []
     @State private var favSong: Song? = nil
+    @State private var openSwipeRow: Int? = nil
     var body: some View {
         let currentKey = player.current?.key ?? ""
         let signature = state.selectedSources.joined(separator: ",")
@@ -2115,7 +2134,8 @@ struct SongCardList: View {
                         }
                     }
                     .modifier(SwipeNextModifier(
-                        enabled: playlistMenu) {
+                        enabled: playlistMenu, rowID: i,
+                        openRowID: $openSwipeRow) {
                         player.playNext(song)
                     })
             }
