@@ -1968,6 +1968,10 @@ struct SwipeNextModifier: ViewModifier {
     let action: () -> Void
     @State private var offset: CGFloat = 0
     @State private var base: CGFloat = 0
+    /// 拖动方向锁：0 未定、1 横滑、2 上下滑。
+    /// 上下滑优先：一旦判定上下，整单照常滚动，
+    /// 这行跟着滚同时回弹隐藏按钮，不抢滚动。
+    @State private var dragAxis = 0
     /// 按钮出现进度：左滑过一小段才整颗淡入放大，
     /// 回弹收起时整颗淡出缩小。按钮在歌曲行上面一层，
     /// 不被行白底盖住，出现消失都不切字。
@@ -1999,27 +2003,6 @@ struct SwipeNextModifier: ViewModifier {
                                 }
                         }
                     }
-                    .gesture(
-                        DragGesture(minimumDistance: 14)
-                            .onChanged { v in
-                                guard abs(v.translation.width)
-                                        > abs(v.translation.height)
-                                else { return }
-                                offset = min(0, max(-98,
-                                    base + v.translation.width))
-                                if offset < 0 { openRowID = rowID }
-                            }
-                            .onEnded { v in
-                                withAnimation(.spring(
-                                    response: 0.3,
-                                    dampingFraction: 0.85)) {
-                                    offset = (base
-                                        + v.translation.width) < -40
-                                        ? -98 : 0
-                                    base = offset
-                                }
-                                openRowID = offset == 0 ? nil : rowID
-                            })
                 Button {
                     action()
                     withAnimation(.spring(response: 0.3,
@@ -2066,6 +2049,46 @@ struct SwipeNextModifier: ViewModifier {
                 .accessibilityHidden(offset >= -40)
             }
             .clipped()
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 14)
+                    .onChanged { v in
+                        if dragAxis == 2 { return }
+                        if dragAxis == 0 {
+                            if abs(v.translation.height)
+                                >= abs(v.translation.width) {
+                                dragAxis = 2
+                                if offset != 0 {
+                                    withAnimation(.spring(
+                                        response: 0.55,
+                                        dampingFraction: 0.82)) {
+                                        offset = 0
+                                        base = 0
+                                    }
+                                    if openRowID == rowID {
+                                        openRowID = nil
+                                    }
+                                }
+                                return
+                            }
+                            dragAxis = 1
+                        }
+                        offset = min(0, max(-98,
+                            base + v.translation.width))
+                        if offset < 0 { openRowID = rowID }
+                    }
+                    .onEnded { v in
+                        defer { dragAxis = 0 }
+                        guard dragAxis == 1 else { return }
+                        withAnimation(.spring(
+                            response: 0.3,
+                            dampingFraction: 0.85)) {
+                            offset = (base
+                                + v.translation.width) < -40
+                                ? -98 : 0
+                            base = offset
+                        }
+                        openRowID = offset == 0 ? nil : rowID
+                    })
             .onChange(of: openRowID) { newValue in
                 // 同一时间只开一首：别的行左滑，这行慢慢往右回弹收起
                 if newValue != rowID && offset != 0 {
