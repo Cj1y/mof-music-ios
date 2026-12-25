@@ -3593,6 +3593,8 @@ struct LocalPlaylistDetailView: View {
         }
         // 歌单内搜索：滑动列表就收起输入法
         .scrollDismissesKeyboard(.immediately)
+        // 滑动等其他输入：左滑打开的下一首自动回弹折叠
+        .modifier(SwipeNextScrollCloseModifier())
         // 定位钮位置固定：按屏底算位置，不跟播放控件展开/折叠跳
         .overlay {
             GeometryReader { geo in

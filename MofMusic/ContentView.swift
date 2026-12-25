@@ -2101,32 +2101,49 @@ struct SwipeNextModifier: ViewModifier {
     }
 }
 
-/// 滑动列表时左滑打开那首回弹收起。用系统滚动几何回调，
-/// 不再整列背景 GeometryReader 每帧上报位置（那是歌单
-/// 滑动一顿一顿的来源之一）。没打开行时回调直接返回、
-/// 不写任何状态；打开时一滚就关。
-private final class SwipeScrollOffsetBox {
-    var last: CGFloat? = nil
+/// 其他输入自动折叠：照左滑另一首同一机制——
+/// 把 openRowID 清掉，打开那行自己慢慢往右回弹。
+/// 触发挂在真正的 ScrollView 上（以前挂在列表内容上
+/// 收不到滚动，所以滑起来不折叠）。不加遮罩，
+/// 遮罩会抢手势害滑动失灵。
+extension Notification.Name {
+    static let mofCloseSwipeNext =
+        Notification.Name("MofCloseSwipeNext")
 }
 
-private struct SwipeScrollCloseModifier: ViewModifier {
-    let enabled: Bool
-    @Binding var openRowID: Int?
-    @State private var box = SwipeScrollOffsetBox()
+private final class SwipeScrollCloseBox {
+    var lastY: CGFloat? = nil
+    var posted = false
+}
+
+struct SwipeNextScrollCloseModifier: ViewModifier {
+    @State private var box = SwipeScrollCloseBox()
     @ViewBuilder func body(content: Content) -> some View {
-        if enabled, #available(iOS 18.0, *) {
-            content.onScrollGeometryChange(
-                for: CGFloat.self,
-                of: { $0.contentOffset.y }) { _, newY in
-                let last = box.last
-                box.last = newY
-                guard openRowID != nil, let last else { return }
-                // 一开始上下滚就关，不等滚过一段：
-                // 打开行跟随滚动同时回弹隐藏
-                if abs(newY - last) > 2 {
-                    openRowID = nil
+        if #available(iOS 18.0, *) {
+            content
+                .onScrollPhaseChange { _, phase in
+                    if phase == .idle {
+                        box.posted = false
+                    } else if !box.posted {
+                        // 一开始滑就触发，不等滚过一段
+                        box.posted = true
+                        NotificationCenter.default.post(
+                            name: .mofCloseSwipeNext,
+                            object: nil)
+                    }
                 }
-            }
+                .onScrollGeometryChange(
+                    for: CGFloat.self,
+                    of: { $0.contentOffset.y }) { _, newY in
+                    let last = box.lastY
+                    box.lastY = newY
+                    guard let last, !box.posted,
+                          abs(newY - last) > 0.5 else { return }
+                    box.posted = true
+                    NotificationCenter.default.post(
+                        name: .mofCloseSwipeNext,
+                        object: nil)
+                }
         } else {
             content
         }
@@ -2214,9 +2231,14 @@ struct SongCardList: View {
         .background(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .fill(G.card))
-        .modifier(SwipeScrollCloseModifier(
-            enabled: playlistMenu,
-            openRowID: $openSwipeRow))
+        .onReceive(NotificationCenter.default.publisher(
+            for: .mofCloseSwipeNext)) { _ in
+            // 其他输入（滑动等）：照左滑另一首同一机制，
+            // 清掉打开行，它自己慢慢往右回弹收起
+            if playlistMenu, openSwipeRow != nil {
+                openSwipeRow = nil
+            }
+        }
         .sheet(item: $favSong) { song in
             FavoritePlaylistPicker(song: song)
                 .environmentObject(state)
@@ -4359,6 +4381,8 @@ struct SongListView: View {
         .ignoresSafeArea(edges: .top)
         // 歌单内搜索：滑动列表就收起输入法
         .scrollDismissesKeyboard(.immediately)
+        // 滑动等其他输入：左滑打开的下一首自动回弹折叠
+        .modifier(SwipeNextScrollCloseModifier())
         // 定位钮位置固定：按屏底算位置，播放控件展开/折叠
         // 安全区变高变低都不跟着上下跳
         .overlay {
