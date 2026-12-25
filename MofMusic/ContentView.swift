@@ -4121,8 +4121,7 @@ struct SongListView: View {
             // 过滤结果一次算好，列表和定位钮共用：以前 body 里
             // 算一遍、定位钮显不显再扫一遍、点定位又算一遍，
             // 1000 首的单每次重画都白扫三遍
-            let sorted = sortedSongs
-            let found = playlistFiltered(sorted, query: query)
+            let found = playlistFiltered(sortedSongs, query: query)
         ScrollViewReader { proxy in
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
@@ -4171,7 +4170,7 @@ struct SongListView: View {
                                         radius: 4, y: 1)
                             Button {
                                 player.play(
-                                    songs: sorted,
+                                    songs: sortedSongs,
                                     startAt: 0)
                                 showPlayer = true
                             } label: {
@@ -4223,7 +4222,7 @@ struct SongListView: View {
                             showPlayer: $showPlayer,
                             onTapIndex: { i in
                                 // 队列还是整张歌单，从点中那首播
-                                player.play(songs: sorted,
+                                player.play(songs: sortedSongs,
                                             startAt: found[i].0)
                                 showPlayer = true
                             })
@@ -4298,12 +4297,12 @@ struct SongListView: View {
         .background(G.bg)
         .iosGlassBack {
             Menu {
-                Button { player.play(songs: sorted, startAt: 0); showPlayer = true } label: {
+                Button { player.play(songs: sortedSongs, startAt: 0); showPlayer = true } label: {
                     Label("播放全部", systemImage: "play.fill")
                 }
                 Button {
                     if player.mode != .shuffle { player.setMode(.shuffle) }
-                    player.play(songs: sorted, startAt: 0); showPlayer = true
+                    player.play(songs: sortedSongs, startAt: 0); showPlayer = true
                 } label: { Label("随机播放", systemImage: "shuffle") }
             } label: {
                 Image(systemName: "ellipsis")
@@ -4562,9 +4561,7 @@ struct PlaylistsView: View {
     private var foldActionTitle: String { selectedAllFolded ? "展开" : "折叠" }
 
     var body: some View {
-        let groups = visibleGroups
-        let folded = foldedItems
-        return NavigationStack {
+        NavigationStack {
           GeometryReader { geo in
             let landscape = geo.size.width > geo.size.height
             let cols = landscape ? 4 : 2
@@ -4621,7 +4618,7 @@ struct PlaylistsView: View {
                             }
                         }
                         .id("top")
-                        ForEach(groups) { group in
+                        ForEach(visibleGroups) { group in
                             groupHead(group.title)
                             if gridLayout {
                                 playlistGrid(group.items, cell: cell, cols: cols)
@@ -4634,7 +4631,7 @@ struct PlaylistsView: View {
                                 }
                             }
                         }
-                        if !folded.isEmpty {
+                        if !foldedItems.isEmpty {
                             // 最下面的折叠区：默认折叠，点这一行才展开
                             groupCard {
                                 Button {
@@ -4651,7 +4648,7 @@ struct PlaylistsView: View {
                                             Text("已折叠")
                                                 .font(.system(size: 15, weight: .medium))
                                                 .foregroundStyle(G.ink).lineLimit(1)
-                                            Text("\(folded.count) 个歌单")
+                                            Text("\(foldedItems.count) 个歌单")
                                                 .font(.system(size: 13)).foregroundStyle(G.inkSoft)
                                         }
                                         Spacer()
@@ -4668,16 +4665,16 @@ struct PlaylistsView: View {
                                 .accessibilityLabel(foldedExpanded ? "收起已折叠歌单" : "展开已折叠歌单")
                                 if foldedExpanded || selecting {
                                     if gridLayout {
-                                        playlistGrid(folded,
+                                        playlistGrid(foldedItems,
                                                      cell: cell - 24 / CGFloat(cols),
                                                      cols: cols)
                                             .padding(.horizontal, 12)
                                             .padding(.bottom, 12)
                                     } else {
                                         rowDivider
-                                        ForEach(Array(folded.enumerated()), id: \.offset) { i, item in
+                                        ForEach(Array(foldedItems.enumerated()), id: \.offset) { i, item in
                                             playlistEntry(item)
-                                            if i < folded.count - 1 { rowDivider }
+                                            if i < foldedItems.count - 1 { rowDivider }
                                         }
                                     }
                                 }
