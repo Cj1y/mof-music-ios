@@ -2105,7 +2105,7 @@ struct SwipeNextModifier: ViewModifier {
 /// 把 openRowID 清掉，打开那行自己慢慢往右回弹。
 /// 触发挂在真正的 ScrollView 上（以前挂在列表内容上
 /// 收不到滚动，所以滑起来不折叠）。不加遮罩，
-/// 遮罩会抢手势害滑动失灵。
+/// 遮罩会抢手势害滑动失灵。回弹跟着列表滚动一起跑。
 extension Notification.Name {
     static let mofCloseSwipeNext =
         Notification.Name("MofCloseSwipeNext")
