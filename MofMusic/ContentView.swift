@@ -6573,6 +6573,10 @@ struct PlayerView: View {
     @State private var queueFavSong: Song? = nil
     @State private var dragDown: CGFloat = 0
     @State private var coverDragX: CGFloat = 0
+    // 左右滑切歌时提前备好目标封面：拖动途中就把大图
+    // 解好，切过去新封面进来不用现解码、不会卡一下
+    @State private var coverPrewarmSong: Song? = nil
+    @State private var coverSwitchSeq = 0
     // 背景虚化双层交叉淡入：切歌时旧背景留着打底，
     // 新背景慢慢盖上，不闪黑屏、不瞬间换
     @State private var backdropSong: Song? = nil
@@ -7438,6 +7442,23 @@ struct PlayerView: View {
                           bottom: safeBottom, trailing: safeRight)
     }
 
+    /// 左右滑将要切到的那首（照播放顺序，随机也按打乱顺序）。
+    /// 拖动途中先把它的封面备好，进来那一下不现解码。
+    private func prewarmAdjacentCover(dir: CGFloat) {
+        guard !player.queue.isEmpty else { return }
+        let order = player.queueOrder
+        guard let pos = order.firstIndex(of: player.index) else { return }
+        let targetPos = dir < 0
+            ? (pos + 1 < order.count ? pos + 1 : 0)
+            : max(0, pos - 1)
+        let idx = order[targetPos]
+        guard player.queue.indices.contains(idx) else { return }
+        let song = player.queue[idx]
+        guard song.key != player.current?.key,
+              coverPrewarmSong?.key != song.key else { return }
+        coverPrewarmSong = song
+    }
+
     var body: some View {
         // 克隆封面和整页同层并排，不挂整页 overlay：overlay 挂在
         // 整页位移/缩放后面，克隆坐标会被整页 offset/scale 再带
@@ -7463,6 +7484,22 @@ struct PlayerView: View {
             playerBackdrop
                 .frame(width: layoutW, height: layoutH)
                 .modifier(morphModifier(.backdrop))
+            // 目标封面预备层：藏在屏外只把大图解好，
+            // 切过去直接摆现成的，进来不卡解码那一下
+            if let prewarm = coverPrewarmSong {
+                SongCoverImage(
+                    song: prewarm,
+                    size: landscape ? layoutH
+                        : minimal ? layoutW
+                        : min(272, layoutW * 0.72),
+                    cornerRadius: 0, onDark: true)
+                    .frame(width: 1, height: 1)
+                    .clipped()
+                    .opacity(0)
+                    .offset(x: -2000, y: -2000)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
             ZStack {
                 if minimal, !landscape, !showLyrics, let song = player.current, !song.cover.isEmpty {
                     // 极简清晰封面：贴边铺满宽，上下渐隐融进虚化背景，无硬边
@@ -8132,7 +8169,10 @@ struct PlayerView: View {
                         let dy = v.translation.height
                         if abs(dx) > abs(dy) * 1.15 {
                             // 横向：封面无极跟手一比一，
-                            // 一直拉一直走，不打折不封顶
+                            // 一直拉一直走，不打折不封顶。
+                            // 拖动途中就备好目标封面大图，
+                            // 切过去进来不现解码卡一下
+                            prewarmAdjacentCover(dir: dx < 0 ? -1 : 1)
                             coverDragX = dx
                             if flyVisible, !bottomSlide {
                                 morphSettleBack()
@@ -8166,20 +8206,45 @@ struct PlayerView: View {
                         // 目标位置，背景颜色慢慢过渡（见背景层）
                         let dir: CGFloat = dx < 0 ? -1 : 1
                         let off = max(screenWidth, 320)
+                        prewarmAdjacentCover(dir: dir)
+                        coverSwitchSeq += 1
+                        let switchSeq = coverSwitchSeq
                         dragDown = 0
+                        // 滑出照旧不动；进来单独优化：
+                        // 先让新封面在屏外落稳一帧再开弹簧，
+                        // 不然切歌、换图、背景淡化全挤在
+                        // 弹簧第一帧，进来就卡一下
+                        MorphFrameRateDriver.shared.run(seconds: 0.85)
                         withAnimation(.easeIn(duration: 0.16)) {
                             coverDragX = dir * off
                         }
                         Task { @MainActor in
                             try? await Task.sleep(
                                 nanoseconds: 160_000_000)
+                            guard switchSeq == coverSwitchSeq,
+                                  !closing else { return }
                             if dir < 0 { player.next() }
                             else { player.previous(force: true) }
-                            coverDragX = -dir * off
+                            var transaction = Transaction()
+                            transaction.animation = nil
+                            withTransaction(transaction) {
+                                coverDragX = -dir * off
+                            }
+                            // 等一帧让新封面/背景/歌名在屏外
+                            // 先画好，弹簧再从屏外起步进来
+                            try? await Task.sleep(
+                                nanoseconds: 17_000_000)
+                            guard switchSeq == coverSwitchSeq,
+                                  !closing else { return }
                             withAnimation(.spring(response: 0.34,
                                                   dampingFraction: 0.88)) {
                                 coverDragX = 0
                             }
+                            try? await Task.sleep(
+                                nanoseconds: 650_000_000)
+                            guard switchSeq == coverSwitchSeq
+                            else { return }
+                            coverPrewarmSong = nil
                         }
                     } else if dy <= -56, abs(dy) > abs(dx) {
                         // 上滑直接开列表，沉浸时不先唤醒；
@@ -8515,17 +8580,19 @@ struct PlayerView: View {
     private func transitionBackdrop() {
         let new = player.current
         guard new?.key != backdropSong?.key else { return }
-        if backdropFade >= 0.99 {
+        // 上一层已经淡过一半就拿它打底，连切时
+        // 不从旧色跳回去；没过一半保留原底色
+        if backdropFade > 0.5 {
             backdropOldSong = backdropSong
         }
         backdropSong = new
         backdropFade = 0
         backdropTask?.cancel()
-        withAnimation(.easeInOut(duration: 2.4)) {
+        withAnimation(.easeInOut(duration: 4.2)) {
             backdropFade = 1
         }
         backdropTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            try? await Task.sleep(nanoseconds: 4_400_000_000)
             guard !Task.isCancelled else { return }
             backdropOldSong = nil
         }
@@ -8543,7 +8610,7 @@ struct PlayerView: View {
                 if !vinyl {
                     // 背景只用小图虚化，不拿原图大图虚化（爆内存闪退）
                     // 固定小尺寸虚化。切歌双层交叉淡入：旧背景
-                    // 留着打底，新背景 2.4 秒慢慢盖上，新图没
+                    // 留着打底，新背景 4.2 秒慢慢盖上，新图没
                     // 下好时旧虚化透出来，不闪黑屏
                     if let old = backdropOldSong, !old.cover.isEmpty {
                         backdropLayer(song: old, w: w, h: h)
