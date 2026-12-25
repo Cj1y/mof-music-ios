@@ -2068,6 +2068,13 @@ struct SwipeNextModifier: ViewModifier {
     }
 }
 
+struct SwipeListScrollKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
 struct SongCardList: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
@@ -2081,6 +2088,7 @@ struct SongCardList: View {
     @State private var downloadedKeys: Set<String> = []
     @State private var favSong: Song? = nil
     @State private var openSwipeRow: Int? = nil
+    @State private var lastListMinY: CGFloat? = nil
     var body: some View {
         let currentKey = player.current?.key ?? ""
         let signature = state.selectedSources.joined(separator: ",")
@@ -2144,16 +2152,26 @@ struct SongCardList: View {
         .background(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .fill(G.card))
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 12)
-                .onChanged { v in
-                    // 滑动列表时，左滑打开那首也慢慢回弹收起
-                    if playlistMenu, openSwipeRow != nil,
-                       abs(v.translation.height)
-                           > abs(v.translation.width) {
-                        openSwipeRow = nil
-                    }
-                })
+        .background {
+            if playlistMenu {
+                GeometryReader { geo in
+                    Color.clear.preference(
+                        key: SwipeListScrollKey.self,
+                        value: geo.frame(in: .global).minY)
+                }
+            }
+        }
+        .onPreferenceChange(SwipeListScrollKey.self) { minY in
+            // 滑动列表时左滑打开那首回弹收起；没打开时不写
+            // 状态，滑动每帧不刷新整列（免得一抽一抽）
+            guard openSwipeRow != nil else { return }
+            if let last = lastListMinY, abs(minY - last) > 2 {
+                openSwipeRow = nil
+                lastListMinY = nil
+            } else {
+                lastListMinY = minY
+            }
+        }
         .sheet(item: $favSong) { song in
             FavoritePlaylistPicker(song: song)
                 .environmentObject(state)
