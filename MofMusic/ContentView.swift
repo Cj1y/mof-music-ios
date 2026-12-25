@@ -4582,7 +4582,9 @@ struct PlaylistsView: View {
     private var foldActionTitle: String { selectedAllFolded ? "展开" : "折叠" }
 
     var body: some View {
-        NavigationStack {
+        let groups = visibleGroups
+        let folded = foldedItems
+        return NavigationStack {
           GeometryReader { geo in
             let landscape = geo.size.width > geo.size.height
             let cols = landscape ? 4 : 2
@@ -4592,8 +4594,6 @@ struct PlaylistsView: View {
             ScrollViewReader { proxy in
                 // 分组一次算好共用：以前 visibleGroups/foldedItems
                 // 每处都重建 allGroups，一次重画扫好几遍
-                let groups = visibleGroups
-                let folded = foldedItems
                 // 和主页/搜索/我的一样用 ScrollView，不用 List：
                 // List 自带顶部留白，会把大标题往下推，和其他页不在同一高度。
                 ScrollView {
@@ -4889,7 +4889,7 @@ struct PlaylistsView: View {
             .padding(.top, 22).padding(.bottom, 8)
     }
     private func groupCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        LazyVStack(spacing: 0) { content() }
+        VStack(spacing: 0) { content() }
             .padding(.vertical, 6).padding(.horizontal, 4)
             .background(G.card)
             .overlay {
