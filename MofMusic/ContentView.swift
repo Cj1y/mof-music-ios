@@ -2000,8 +2000,8 @@ struct SwipeNextModifier: ViewModifier {
                                                blue: 0.95)],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing))
-                            .shadow(color: G.blue.opacity(0.45),
-                                    radius: 8, y: 3))
+                            .shadow(color: G.blue.opacity(0.18),
+                                    radius: 4, y: 2))
                     .scaleEffect(0.85 + 0.15 * min(1, -offset / 98))
                     .opacity(min(1, -offset / 40))
                     .padding(.trailing, 6)
