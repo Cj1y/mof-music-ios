@@ -10508,6 +10508,7 @@ final class MiniCoverFlyState: ObservableObject {
     @Published var hidden = false
 }
 
+@MainActor
 final class AppState: ObservableObject {
     static let shared = AppState()
     let player = Player()
