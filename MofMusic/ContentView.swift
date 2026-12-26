@@ -11531,6 +11531,66 @@ struct VinylPlayerScene: View {
     }
 }
 
+/// 前奏/间奏三点：照 MelismaKit 的间奏呼吸细节自己写。
+/// 三颗按这段空白的进度一颗一颗亮，亮的那颗轻轻呼吸
+/// （缩放），唱到下一句正好全亮；暂停就停住不呼吸。
+/// 进度靠锚点逐帧推算，不等 0.5 秒一次的真时间跳格。
+struct LyricBreathingDots: View {
+    @EnvironmentObject var player: Player
+    @EnvironmentObject var clock: PlaybackClock
+    let start: Double
+    let end: Double
+    var dotSize: CGFloat = 9
+    @State private var anchorTime: Double = 0
+    @State private var anchorDate = Date()
+    var body: some View {
+        TimelineView(.animation(
+            minimumInterval: nil,
+            paused: !player.isPlaying
+                || clock.time < start || clock.time > end)) { ctx in
+            let now = player.isPlaying
+                ? anchorTime + ctx.date.timeIntervalSince(anchorDate)
+                : clock.time
+            let span = max(end - start, 0.001)
+            let progress = min(max((now - start) / span, 0), 1)
+            let phase = ctx.date.timeIntervalSinceReferenceDate
+            HStack(spacing: 10) {
+                ForEach(0..<3, id: \.self) { i in
+                    let fill = min(max(progress * 3 - Double(i), 0), 1)
+                    let breath = player.isPlaying
+                        ? sin(phase * 3.9 - Double(i) * 1.05) : 0
+                    Circle()
+                        .fill(.white.opacity(0.28 + 0.72 * fill))
+                        .frame(width: dotSize, height: dotSize)
+                        .scaleEffect(CGFloat(
+                            1 + 0.16 * breath * (0.35 + 0.65 * fill)))
+                }
+            }
+            // 还没到这段空白/已经唱过去时整体压暗，
+            // 不抢当前句；正在间奏里才全亮呼吸
+            .opacity(progress <= 0 ? 0.45 : progress >= 1 ? 0.35 : 1)
+        }
+        .onAppear {
+            anchorTime = clock.time
+            anchorDate = Date()
+        }
+        .onChange(of: clock.time) { newTime in
+            let predicted = anchorTime
+                + Date().timeIntervalSince(anchorDate)
+            if player.isPlaying, abs(newTime - predicted) < 0.35 {
+                anchorTime = predicted + (newTime - predicted) / 3
+            } else {
+                anchorTime = newTime
+            }
+            anchorDate = Date()
+        }
+        .onChange(of: player.isPlaying) { _ in
+            anchorTime = clock.time
+            anchorDate = Date()
+        }
+    }
+}
+
 /// 极简封面页歌词：平时就显示当前句 + 下一句（经典封面页平时
 /// 没有歌词，沉浸后才出，见 ImmersiveLyrics）。
 /// 字号 clamp(22, 屏高3.2%, 28)，长句小一号、再长再小一号；
@@ -11573,13 +11633,6 @@ struct CoverLyrics: View {
             attributes: [.font: font], context: nil)
         return max(Int(ceil(rect.height / font.lineHeight - 0.01)), 1)
     }
-    /// 前奏三点第 i 颗亮不亮：按播到第一句的进度三等分
-    private func introDotLit(_ i: Int) -> Bool {
-        guard let first = player.lyrics.first, first.time > 0 else {
-            return true
-        }
-        return clock.time >= first.time * Double(i + 1) / 3
-    }
     var body: some View {
         let idx = player.lyrics.lastIndex { $0.time <= clock.time }
         VStack(alignment: state.lyricLeft ? .leading : .center,
@@ -11587,15 +11640,10 @@ struct CoverLyrics: View {
             if idx == nil {
                 // 前奏：第一行三点，第一句放第二行等着，
                 // 不留一片空白看着像卡住。三点按前奏进度
-                // 一颗一颗亮，唱到第一句正好全亮。
-                HStack(spacing: 10) {
-                    ForEach(0..<3, id: \.self) { i in
-                        Circle()
-                            .fill(.white.opacity(
-                                introDotLit(i) ? 1 : 0.32))
-                            .frame(width: 9, height: 9)
-                    }
-                }
+                // 一颗一颗亮并呼吸，唱到第一句正好全亮。
+                LyricBreathingDots(
+                    start: 0,
+                    end: max(player.lyrics.first?.time ?? 0, 0.001))
                 .frame(height: fontSize(for: player.lyrics.first?.text ?? "",
                                         translation: ""))
                 if let first = player.lyrics.first {
@@ -11625,11 +11673,24 @@ struct CoverLyrics: View {
         let size = fontSize(for: line.text, translation: line.translation)
         WrapWidthLayout {
             VStack(alignment: state.lyricLeft ? .leading : .center, spacing: 6) {
-                Text(line.text)
-                    .font(.system(size: size, weight: .heavy))
-                    .foregroundStyle(.white.opacity(active ? 1 : 0.48))
-                    .multilineTextAlignment(state.lyricLeft ? .leading : .center)
-                    .fixedSize(horizontal: false, vertical: true)
+                if line.words.count > 1 {
+                    // 封面页当前句也逐字跟唱（有逐字才扫，
+                    // 没唱到的 .48 和下一句一个淡度）；当前/
+                    // 下一句同一种视图，换句不切换类型闪字
+                    WordLyricText(line: line, size: size,
+                                  weight: .heavy,
+                                  alignment: state.lyricLeft
+                                      ? .leading : .center,
+                                  active: active,
+                                  dimOpacity: 0.48,
+                                  inactiveOpacity: 0.48)
+                } else {
+                    Text(line.text)
+                        .font(.system(size: size, weight: .heavy))
+                        .foregroundStyle(.white.opacity(active ? 1 : 0.48))
+                        .multilineTextAlignment(state.lyricLeft ? .leading : .center)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if player.showTranslation && !line.translation.isEmpty {
                     Text(line.translation)
                         .font(.system(size: size * 0.48, weight: .bold))
@@ -11692,18 +11753,9 @@ struct ImmersiveLyrics: View {
                 // 三点按前奏进度一颗一颗亮
                 if player.lyrics.lastIndex(where: { $0.time <= clock.time }) == nil,
                    let first = player.lyrics.first {
-                    HStack(spacing: 10) {
-                        ForEach(0..<3, id: \.self) { i in
-                            Circle()
-                                .fill(.white.opacity(
-                                    first.time <= 0
-                                        || clock.time >= first.time
-                                            * Double(i + 1) / 3
-                                        ? 1 : 0.32))
-                                .frame(width: 9, height: 9)
-                        }
-                    }
-                    .frame(height: rowH)
+                    LyricBreathingDots(start: 0,
+                                       end: max(first.time, 0.001))
+                        .frame(height: rowH)
                 }
                 ForEach(Array((idx - 2)...(idx + 8)), id: \.self) { k in
                     if k >= 0, k < player.lyrics.count {
@@ -11713,10 +11765,13 @@ struct ImmersiveLyrics: View {
                     }
                 }
             }
+            // 换句上滚用先快后慢的曲线，结尾慢慢落位，
+            // 不在最后一帧突然停住闪一下
             .animation(lastIdx != nil
                        && abs(idx - (lastIdx ?? idx)) <= 1
                        && lastSeekSerial == clock.seekSerial
-                       ? .easeInOut(duration: 0.45) : nil,
+                       ? .timingCurve(0.22, 1, 0.36, 1,
+                                      duration: 0.55) : nil,
                        value: idx)
             .onChange(of: idx) { newIdx in
                 lastIdx = newIdx
@@ -11798,15 +11853,27 @@ struct ImmersiveLyrics: View {
             : dist == 6 ? 0.04 : 0.025
         WrapWidthLayout {
             VStack(alignment: .center, spacing: 1) {
-                Text(line.text)
-                    .font(.system(size: 27 * scale,
-                                  weight: offset == 0 ? .bold : .semibold))
-                    .foregroundStyle(.white)
-                    .multilineTextAlignment(.center)
-                    // 长句完整换行：不限行数、高度按折行长，
-                    // 不许压成一行出省略号
-                    .lineLimit(nil)
-                    .fixedSize(horizontal: false, vertical: true)
+                if line.words.count > 1 {
+                    // 沉浸当前句也逐字跟唱，没唱到的压到 .42；
+                    // 各行同一种视图换句不闪，非当前行整行
+                    // 纯白、靠外层淡度分远近
+                    WordLyricText(line: line, size: 27 * scale,
+                                  weight: offset == 0 ? .bold : .semibold,
+                                  alignment: .center,
+                                  active: offset == 0,
+                                  dimOpacity: 0.42,
+                                  inactiveOpacity: 1)
+                } else {
+                    Text(line.text)
+                        .font(.system(size: 27 * scale,
+                                      weight: offset == 0 ? .bold : .semibold))
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                        // 长句完整换行：不限行数、高度按折行长，
+                        // 不许压成一行出省略号
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if player.showTranslation && !line.translation.isEmpty {
                     Text(line.translation)
                         .font(.system(size: 27 * scale * 0.62, weight: .semibold))
@@ -11855,6 +11922,11 @@ struct LyricsView: View {
     /// 切歌 5 秒内不显示「暂无歌词」：只是还没加载
     /// 出来，不是真没歌词。5 秒后还空才显示。
     @State private var showNoLyrics = false
+    /// 手动滑歌词：手指还在滑/停手 4 秒内不自动滚走，
+    /// 停手满 4 秒平滑归位当前句（照规矩）
+    @State private var manualDragging = false
+    @State private var lastManualEnd: Date?
+    @State private var manualReturnSerial = 0
     var body: some View {
         if player.lyrics.isEmpty {
             VStack {
@@ -11923,6 +11995,16 @@ struct LyricsView: View {
                                             .lineLimit(nil)
                                             .fixedSize(horizontal: false, vertical: true)
                                     }
+                                    if let gap = interlude(after: i) {
+                                        // 间奏三点：这句唱完到下一句
+                                        // 空 8 秒以上才有，位置固定
+                                        // 不随出现/消失顶动整列；
+                                        // 没到/唱过去时压暗，间奏里呼吸
+                                        LyricBreathingDots(
+                                            start: gap.start, end: gap.end)
+                                            .frame(height: 26)
+                                            .padding(.top, 4)
+                                    }
                                 }
                                 // 已播/未播照网页：经典 .38，极简 .48；当前句纯白
                                 .foregroundStyle(active ? .white : .white.opacity(minimal ? 0.48 : 0.38))
@@ -11936,7 +12018,9 @@ struct LyricsView: View {
                                     anchorOffset: anchorOffset,
                                     screenHeight: screenHeight,
                                     viewportHeight: viewportHeight,
-                                    fallbackOpacity: fade(index: i)))
+                                    fallbackOpacity: fade(index: i),
+                                    scaleAnchor: state.lyricLeft
+                                        ? .leading : .center))
                                 .contentShape(Rectangle())
                                 .onTapGesture {
                                     if !immersive { onInteract() }
@@ -11964,14 +12048,18 @@ struct LyricsView: View {
                 // 上下慢慢消失，不被边切断：整块歌词上下各留约两成
                 // 渐隐带，字滚到边上一点点淡没，没有硬线（照她说的）
                 .mask {
+                    // 羽化分档更细：上下边缘慢慢化开，
+                    // 没有一档跳一档的色阶
                     LinearGradient(stops: [
                         .init(color: .clear, location: 0),
-                        .init(color: .black.opacity(0.35), location: 0.06),
-                        .init(color: .black.opacity(0.75), location: 0.12),
-                        .init(color: .black, location: 0.20),
-                        .init(color: .black, location: 0.80),
-                        .init(color: .black.opacity(0.75), location: 0.88),
-                        .init(color: .black.opacity(0.35), location: 0.94),
+                        .init(color: .black.opacity(0.18), location: 0.04),
+                        .init(color: .black.opacity(0.45), location: 0.09),
+                        .init(color: .black.opacity(0.75), location: 0.15),
+                        .init(color: .black, location: 0.22),
+                        .init(color: .black, location: 0.78),
+                        .init(color: .black.opacity(0.75), location: 0.85),
+                        .init(color: .black.opacity(0.45), location: 0.91),
+                        .init(color: .black.opacity(0.18), location: 0.96),
                         .init(color: .clear, location: 1),
                     ], startPoint: .top, endPoint: .bottom)
                 }
@@ -11986,13 +12074,37 @@ struct LyricsView: View {
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 10)
                         .onChanged { _ in
+                            if !manualDragging { manualDragging = true }
                             // 滑动歌词算操作：没沉浸重新计时，
                             // 沉浸时滑动直接唤醒（照网页）
                             guard Date().timeIntervalSince(lastInteract) > 1 else { return }
                             lastInteract = Date()
                             onInteract()
                         }
+                        .onEnded { _ in
+                            // 停手开始计 4 秒，满了归位当前句；
+                            // 这 4 秒里唱到下一句也不把人拽走
+                            manualDragging = false
+                            lastManualEnd = Date()
+                            manualReturnSerial += 1
+                        }
                 )
+                .task(id: manualReturnSerial) {
+                    guard manualReturnSerial > 0 else { return }
+                    try? await Task.sleep(
+                        nanoseconds: 4_000_000_000)
+                    guard !Task.isCancelled, !manualDragging,
+                          let id = currentLineId
+                              ?? player.lyrics.first?.id
+                    else { return }
+                    lastManualEnd = nil
+                    withAnimation(.timingCurve(0.22, 1, 0.36, 1,
+                                               duration: 0.55)) {
+                        proxy.scrollTo(id,
+                                       anchor: UnitPoint(x: 0.5,
+                                                         y: anchorY))
+                    }
+                }
                 .onAppear {
                     lastSeekSerial = clock.seekSerial
                     // 前奏还没唱到第一句也先滚到第一句，
@@ -12008,6 +12120,7 @@ struct LyricsView: View {
                         // 也不让字号变大那帧和滚动叠在一起闪。
                         // 懒加载行落稳后再补定位一次，锚点不漂
                         lastSeekSerial = clock.seekSerial
+                        lastManualEnd = nil
                         var tx = Transaction()
                         tx.disablesAnimations = true
                         withTransaction(tx) {
@@ -12021,8 +12134,16 @@ struct LyricsView: View {
                                 proxy.scrollTo(id, anchor: UnitPoint(x: 0.5, y: anchorY))
                             }
                         }
+                    } else if manualDragging
+                        || (lastManualEnd.map {
+                            Date().timeIntervalSince($0) < 4
+                        } ?? false) {
+                        // 正在手动看歌词/停手还没满 4 秒：
+                        // 不自动滚走，满 4 秒由归位任务带回
                     } else {
-                        withAnimation(.easeInOut(duration: 0.4)) {
+                        // 先快后慢落位，结尾不突然停住闪一下
+                        withAnimation(.timingCurve(0.22, 1, 0.36, 1,
+                                                   duration: 0.55)) {
                             proxy.scrollTo(id, anchor: UnitPoint(x: 0.5, y: anchorY))
                         }
                     }
@@ -12033,6 +12154,17 @@ struct LyricsView: View {
                 // 横/竖分支重建，onAppear 会重新落锚点。
             }
         }
+    }
+    /// 这句唱完到下一句的间奏：有逐字才知道这句何时
+    /// 唱完，空 8 秒以上才算间奏；没逐字不编结束时间
+    private func interlude(after i: Int) -> (start: Double, end: Double)? {
+        guard i + 1 < player.lyrics.count,
+              let end = player.lyrics[i].words
+                  .map({ $0.start + $0.duration }).max()
+        else { return nil }
+        let next = player.lyrics[i + 1].time
+        guard next - end >= 8 else { return nil }
+        return (end, next)
     }
     private var currentIndex: Int? {
         player.lyrics.lastIndex { $0.time <= clock.time }
@@ -12067,6 +12199,7 @@ struct LyricFadeModifier: ViewModifier {
     let screenHeight: CGFloat
     let viewportHeight: CGFloat
     let fallbackOpacity: Double
+    var scaleAnchor: UnitPoint = .center
     func body(content: Content) -> some View {
         if #available(iOS 17.0, *), viewportHeight > 0 {
             content.visualEffect { effect, proxy in
@@ -12075,7 +12208,12 @@ struct LyricFadeModifier: ViewModifier {
                 let half = max(screenHeight * 0.35, 1)
                 let d = min(1.0, Double(abs(center - anchor) / half))
                 let p = center > anchor ? pow(d, 1.7) * 0.97 : pow(d, 1.2)
+                // 景深：离当前句越远越淡、也略缩小一点，
+                // 只做变换不重新排版、不逐行模糊（模糊拖帧，
+                // 以前卡过），跟滚动位置连续变不跳档
+                let scale = 1 - 0.055 * pow(d, 1.5)
                 return effect.opacity(max(0, 1 - p))
+                    .scaleEffect(CGFloat(scale), anchor: scaleAnchor)
             }
         } else {
             content.opacity(fallbackOpacity)

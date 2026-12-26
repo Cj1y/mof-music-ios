@@ -3837,7 +3837,17 @@ struct WordLyricText: View {
             anchorDate = Date()
         }
         .onChange(of: clock.time) { newTime in
-            anchorTime = newTime
+            // 真时间每 0.5 秒校准一次：直接换锚，推算时间
+            // 比真时间快一点时扫亮会往回跳一小格。偏差小
+            // 就只朝真时间靠拢三分之一，几轮收敛，扫亮
+            // 只往前走；拉进度大跳偏差大，直接落位。
+            let predicted = anchorTime
+                + Date().timeIntervalSince(anchorDate)
+            if player.isPlaying, abs(newTime - predicted) < 0.35 {
+                anchorTime = predicted + (newTime - predicted) / 3
+            } else {
+                anchorTime = newTime
+            }
             anchorDate = Date()
         }
         .onChange(of: player.isPlaying) { _ in
@@ -3845,25 +3855,53 @@ struct WordLyricText: View {
             anchorDate = Date()
         }
     }
+    /// 平滑阶梯：起止两头慢、中间快，扫亮边缘不硬切
+    private func smooth(_ x: Double) -> Double {
+        let t = min(max(x, 0), 1)
+        return t * t * (3 - 2 * t)
+    }
     private func attributed(now: Double) -> AttributedString {
         var out = AttributedString()
         for word in line.words {
-            var part = AttributedString(word.text)
-            if active {
+            if !active {
+                // 非当前句整行一个颜色；逐字自带颜色会盖住外层，
+                // 这里直接给网页色，不然已播/未播会近纯白
+                var part = AttributedString(word.text)
+                part.foregroundColor = .white.opacity(inactiveOpacity)
+                out += part
+                continue
+            }
+            // 照 MelismaKit 的逐字扫亮细节自己写：亮度在
+            // 字内从左到右扫过去，边缘羽化跨约一个半字，
+            // 不是整词一起变亮。英文长词逐字母扫，中文
+            // 一字一词时相邻字交叉淡入，不跳字。
+            let chars = Array(word.text)
+            let count = max(chars.count, 1)
+            let wordProgress: Double = word.duration > 0
+                ? min(max((now - word.start) / word.duration, 0), 1)
+                : (now >= word.start ? 1 : 0)
+            // 长音（一个字/词拖 0.9 秒以上）慢慢上浮，
+            // 唱完落回原位；只挪基线不改字号，不重新折行。
+            // 没有长音数据就不编，时长就是现成逐字数据。
+            let lift: CGFloat = word.duration >= 0.9
+                ? CGFloat(sin(Double.pi * wordProgress)) * size * 0.07
+                : 0
+            for (i, ch) in chars.enumerated() {
+                var part = AttributedString(String(ch))
                 let p: Double
                 if word.duration > 0 {
-                    p = min(max((now - word.start) / word.duration, 0), 1)
+                    let local = (now - word.start)
+                        / word.duration * Double(count)
+                    p = smooth((local - Double(i) + 0.2) / 1.4)
                 } else {
                     p = now >= word.start ? 1 : 0
                 }
                 // 没唱到的照网页：经典 .34，极简 .48
-                part.foregroundColor = .white.opacity(dimOpacity + (1 - dimOpacity) * p)
-            } else {
-                // 非当前句整行一个颜色；逐字自带颜色会盖住外层，
-                // 这里直接给网页色，不然已播/未播会近纯白
-                part.foregroundColor = .white.opacity(inactiveOpacity)
+                part.foregroundColor = .white.opacity(
+                    dimOpacity + (1 - dimOpacity) * p)
+                if lift > 0.01 { part.baselineOffset = lift }
+                out += part
             }
-            out += part
         }
         return out
     }
