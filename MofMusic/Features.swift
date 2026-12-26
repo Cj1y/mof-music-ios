@@ -1002,10 +1002,12 @@ private struct WaterfallScrollProxy: UIViewRepresentable {
     /// 一拍，写回旧位置等于每帧刹车，惯性滑行被掐断急停。
     let syncToken: Int
     var onOffset: (CGFloat) -> Void
+    var onSettled: (CGFloat) -> Void = { _ in }
     static let center: CGFloat = 200_000
 
     final class Coordinator: NSObject, UIScrollViewDelegate {
         var onOffset: (CGFloat) -> Void = { _ in }
+        var onSettled: (CGFloat) -> Void = { _ in }
         var lastToken = 0
         var pending: (offset: CGFloat, token: Int)?
         weak var scrollView: UIScrollView?
@@ -1019,10 +1021,16 @@ private struct WaterfallScrollProxy: UIViewRepresentable {
         }
         func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
             applyPending()
+            onSettled(scrollView.contentOffset.y
+                      - WaterfallScrollProxy.center)
         }
         func scrollViewDidEndDragging(_ scrollView: UIScrollView,
                                       willDecelerate decelerate: Bool) {
-            if !decelerate { applyPending() }
+            if !decelerate {
+                applyPending()
+                onSettled(scrollView.contentOffset.y
+                          - WaterfallScrollProxy.center)
+            }
         }
         /// 转屏换算若赶上滑行，先记下，滑停了再同步，
         /// 不中途拽住滚动层。
@@ -1051,6 +1059,7 @@ private struct WaterfallScrollProxy: UIViewRepresentable {
                                      y: Self.center + offset)
         view.accessibilityElementsHidden = true
         context.coordinator.onOffset = onOffset
+        context.coordinator.onSettled = onSettled
         context.coordinator.lastToken = syncToken
         context.coordinator.scrollView = view
         view.delegate = context.coordinator
@@ -1059,6 +1068,7 @@ private struct WaterfallScrollProxy: UIViewRepresentable {
     func updateUIView(_ view: WaterfallProxyScrollView,
                       context: Context) {
         context.coordinator.onOffset = onOffset
+        context.coordinator.onSettled = onSettled
         context.coordinator.scrollView = view
         // 只在转屏换算（syncToken 变了）时才把位置写回滚动层，
         // 不然下一次拖动从旧位置跳回去。拖动/滑行中先记下，
@@ -1096,7 +1106,9 @@ private final class WaterfallMotion: ObservableObject {
     /// 直接等于手指位置，滚动事件一跳一跳、只有左列卡，
     /// 其他列有弹簧抹平。给第 1 列最硬的弹簧（70），
     /// 照样先动、跟手不拖，跳动被抹平，四列一起顺
-    private let omega: [CGFloat] = [70, 32, 24, 18]
+    // 第 1 列再硬一点：手指一滑第一列立刻跟上，
+    // 后三列硬度不变，依次跟随的样子不动
+    private let omega: [CGFloat] = [110, 32, 24, 18]
 
     func setTarget(_ value: CGFloat) {
         target = value
@@ -1165,6 +1177,19 @@ private final class WaterfallMotion: ObservableObject {
     }
 }
 
+/// 瀑布滚动位置放普通盒子，不走 @State：系统滚动每帧
+/// 报位置，以前每帧写 offset+dragStart 两个状态、再经
+/// onChange 喂弹簧，整面墙陪着多重排一遍，第一下就慢。
+/// 现在滚动回调直接喂弹簧，位置只记盒子里，停稳才同步
+/// 一次状态（转屏换算读盒子）。回弹等其他功能不沾边。
+private final class WaterfallScrollBox {
+    var offset: CGFloat
+    var lastPrefetchRow = 0
+    var prefetchBusy = false
+    var prefetchTask: Task<Void, Never>?
+    init(offset: CGFloat) { self.offset = offset }
+}
+
 struct WaterfallView: View {
     @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject var state: AppState
@@ -1182,7 +1207,8 @@ struct WaterfallView: View {
     @State private var history: [(Date, CGFloat)] = []
     @State private var velocity: CGFloat = 0
     @State private var inertiaTask: Task<Void, Never>?
-    @State private var lastPrefetchRow = 0
+    @State private var box = WaterfallScrollBox(
+        offset: WaterfallView.savedOffset)
     @State private var lastSize: CGSize = WaterfallView.savedSize
     // 转屏换算后短时间内不收滚动层回声：转屏时滚动层还停在
     // 旧位置，它报回来的旧 offset 会把刚换算好的新位置盖掉，
@@ -1215,16 +1241,40 @@ struct WaterfallView: View {
                 if usesSystemScroll {
                     // 看不见的真滚动层垫在墙下，拖墙即滚它，
                     // 系统底栏照图二折叠/展开
-                    WaterfallScrollProxy(offset: offset,
-                                         syncToken: scrollSyncToken) { new in
-                        if Date() < resizeSyncUntil,
-                           abs(new - offset) > 1 {
-                            // 转屏旧位置回声，不收
-                        } else if abs(new - offset) > 0.01 {
+                    WaterfallScrollProxy(
+                        offset: box.offset,
+                        syncToken: scrollSyncToken,
+                        onOffset: { new in
+                            if Date() < resizeSyncUntil,
+                               abs(new - box.offset) > 1 {
+                                // 转屏旧位置回声，不收
+                                return
+                            }
+                            guard abs(new - box.offset) > 0.01
+                            else { return }
+                            // 第一时间响应：滚动一报位置就
+                            // 直接喂各列弹簧，不等状态重排
+                            box.offset = new
+                            Self.savedOffset = new
+                            motion.setTarget(new)
+                            let row = Int(new / cell)
+                            if abs(row - box.lastPrefetchRow) >= 8 {
+                                let forward =
+                                    row >= box.lastPrefetchRow
+                                box.lastPrefetchRow = row
+                                prefetchCovers(
+                                    start: (forward
+                                            ? row : row - 60) * 4,
+                                    count: 240, cell: cell)
+                            }
+                        },
+                        onSettled: { new in
+                            // 停稳才同步一次状态，
+                            // 转屏/重建认这个位置
+                            box.offset = new
                             offset = new
                             dragStart = new
-                        }
-                    }
+                        })
                     .frame(width: w, height: h)
                 }
                 if songs.isEmpty {
@@ -1236,8 +1286,11 @@ struct WaterfallView: View {
                     // 各列位置由 WaterfallMotion 按屏幕刷新步进
                     // （120Hz 屏 120 帧），依次跟随、依次缓停
                     HStack(alignment: .top, spacing: 0) {
+                        let signature = state.selectedSources
+                            .joined(separator: ",")
                         ForEach(0..<4, id: \.self) { col in
-                            column(col, cell: cell, rows: rows, height: h)
+                            column(col, cell: cell, rows: rows,
+                                   height: h, signature: signature)
                                 .frame(width: cell)
                         }
                     }
@@ -1283,15 +1336,27 @@ struct WaterfallView: View {
                 }
                 lastSize = geo.size
                 Self.savedSize = geo.size
-                motion.snap(to: offset)
+                motion.snap(to: usesSystemScroll
+                            ? box.offset : offset)
                 record(offset)
                 // 墙上封面提前进缓存，滑到哪图都在：
                 // 先备前 240 首（60 行），滑着再往前备。
                 Task { await API.prefetchPlayURLs(Array(songs.prefix(12))) }
-                prefetchCovers(start: 0, count: 240, cell: cell)
+                // 封面预备晚半秒、从当前行往后备：
+                // 进墙第一下滑动先跑，预备不抢帧；
+                // 以前一进来就 8 路下 240 张，第一滑就卡
+                let startRow = Int((usesSystemScroll
+                                    ? box.offset : offset) / cell)
+                box.lastPrefetchRow = startRow
+                prefetchCovers(start: startRow * 4, count: 240,
+                               cell: cell, delay: 0.45)
             }
             // 单参数 onChange：两参数版是 iOS 17 API，部署目标 16 编不过
-            .onDisappear { motion.stop() }
+            .onDisappear {
+                motion.stop()
+                box.prefetchTask?.cancel()
+                box.prefetchBusy = false
+            }
             .onChange(of: offset) { newValue in
                 Self.savedOffset = newValue
                 if Date() < resizeSyncUntil {
@@ -1306,9 +1371,9 @@ struct WaterfallView: View {
                 // 快滑时图赶在格子进屏之前解好，又不每 2 行
                 // 就起一批任务抢帧、把滑行拖顿
                 let row = Int(newValue / cell)
-                if abs(row - lastPrefetchRow) >= 8 {
-                    let forward = row >= lastPrefetchRow
-                    lastPrefetchRow = row
+                if abs(row - box.lastPrefetchRow) >= 8 {
+                    let forward = row >= box.lastPrefetchRow
+                    box.lastPrefetchRow = row
                     prefetchCovers(start: (forward ? row : row - 60) * 4,
                                    count: 240, cell: cell)
                 }
@@ -1342,14 +1407,16 @@ struct WaterfallView: View {
             ? new.height * 0.5 : newCell * 4.2
         // 锚点处右列的行号（带小数），转屏前后保持同一个：
         // 行号 = (锚点 + 0.22 屏高 + offset) / 格子，照网页公式
-        let q = (anchorOld + old.height * 0.22 + offset) / oldCell
+        let current = usesSystemScroll ? box.offset : offset
+        let q = (anchorOld + old.height * 0.22 + current) / oldCell
         let newOffset = q * newCell - anchorNew - new.height * 0.22
         let ratio = newCell / oldCell
-        let shift = newOffset - offset * ratio
+        let shift = newOffset - current * ratio
         history = history.map { ($0.0, $0.1 * ratio + shift) }
         dragStart = dragStart * ratio + shift
         velocity *= ratio
         offset = newOffset
+        box.offset = newOffset
         Self.savedOffset = newOffset
         Self.savedSize = new
         resizeSyncUntil = Date().addingTimeInterval(0.8)
@@ -1370,8 +1437,13 @@ struct WaterfallView: View {
     /// 解码到格子显示尺寸（×3）就够清，不解 600 大图：
     /// 内存装得下几百张不互相顶掉，滑动时也不现解码。
     /// 和格子共用同一份在途任务，同一张图不下两遍、解两遍。
-    private func prefetchCovers(start: Int, count: Int, cell: CGFloat) {
-        guard !songs.isEmpty else { return }
+    private func prefetchCovers(start: Int, count: Int, cell: CGFloat,
+                                delay: Double = 0) {
+        // 同一时间只备一批：以前每滑 8 行起一批 240 张，
+        // 几批叠在一起下图解码，滑动被拖住。忙时跳过，
+        // 下个 8 行还会再触发，不漏备。
+        guard !songs.isEmpty, !box.prefetchBusy else { return }
+        box.prefetchBusy = true
         let n = songs.count
         var seen = Set<String>()
         let list = (0..<count).compactMap { i -> Song? in
@@ -1380,13 +1452,26 @@ struct WaterfallView: View {
             guard MusicSource.isEnabled(song.source) else { return nil }
             return seen.insert(song.cover).inserted ? song : nil
         }
-        let maxPixel = min(max((cell - 8) * 3, 320), 900)
+        // 和格子自己的解码尺寸一模一样，下面共用同一份
+        // 在途任务：以前两边记号不同，同一张封面预备和
+        // 格子各下一遍、各解一遍，白抢一倍
+        let maxPixel = min(max((cell - 8) * 3, 1), 1200)
         let disk = AppState.shared.coverCache
-        Task.detached(priority: .medium) {
+        box.prefetchTask = Task { @MainActor in
+            if delay > 0 {
+                try? await Task.sleep(
+                    nanoseconds: UInt64(delay * 1_000_000_000))
+                if Task.isCancelled {
+                    box.prefetchBusy = false
+                    return
+                }
+            }
             await withTaskGroup(of: Void.self) { group in
                 var running = 0
                 for song in list {
-                    if running >= 8 {
+                    if Task.isCancelled { break }
+                    // 4 路就够赶在格子进屏前，留一半力气给滑动
+                    if running >= 4 {
                         await group.next()
                         running -= 1
                     }
@@ -1404,7 +1489,8 @@ struct WaterfallView: View {
                            hit.size.width * hit.scale >= maxPixel * 0.9 {
                             return
                         }
-                        _ = await CoverMemory.task(for: key) {
+                        _ = await CoverMemory.task(
+                            for: key + "|\(Int(maxPixel))") {
                             await Task.detached(priority: .medium)
                             { () -> UIImage? in
                                 let diskKey = "cover:" + key
@@ -1436,6 +1522,7 @@ struct WaterfallView: View {
                     }
                 }
             }
+            box.prefetchBusy = false
         }
     }
 
@@ -1457,7 +1544,8 @@ struct WaterfallView: View {
     }
 
     @ViewBuilder
-    private func column(_ col: Int, cell: CGFloat, rows: Int, height: CGFloat) -> some View {
+    private func column(_ col: Int, cell: CGFloat, rows: Int,
+                        height: CGFloat, signature: String) -> some View {
         // 四列都读弹簧位置，同一帧一起动；第 1 列弹簧
         // 最硬先动，不再直读手指位置一跳一跳地卡
         let colOff = motion.columns[col]
@@ -1471,8 +1559,7 @@ struct WaterfallView: View {
             ForEach(firstRow..<(firstRow + rows), id: \.self) { row in
                 let idx = songIndex(col: col, row: row)
                 WaterfallCell(song: songs[idx], cell: cell, idx: idx,
-                              sourceSignature: state.selectedSources
-                                  .joined(separator: ",")) {
+                              sourceSignature: signature) {
                     // 点封面立刻播放，队列换成墙上这份，停在封面页
                     player.play(songs: songs, startAt: idx)
                     showPlayer = true
