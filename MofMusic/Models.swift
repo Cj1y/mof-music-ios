@@ -10498,7 +10498,6 @@ final class Player: ObservableObject {
 
 // MARK: - 全局状态
 
-@MainActor
 /// 迷你封面藏/露单独一个小状态：以前挂在 AppState 上，
 /// 打开/退出播放页一改它，整棵视图树（歌单千首列表
 /// 在内）全重算，退出后列表停一下。现在只有迷你

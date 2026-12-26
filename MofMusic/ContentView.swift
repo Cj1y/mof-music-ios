@@ -796,7 +796,7 @@ struct ContentView: View {
     private var playerLayer: some View {
         // 认代号：退出途中重开换了新页，旧页落稳后的
         // 撤页/放行回调不能把新页关掉
-        let pid = playerPresentationID
+        let pid: Int = playerPresentationID
         PlayerView(onDismiss: {
                 if pid == playerPresentationID {
                     setPlayerVisible(false)
@@ -2029,7 +2029,7 @@ struct SwipeNextModifier: ViewModifier {
                     // 那一帧从卡片色硬切透明，结尾闪一下；
                     // 现在快归位时底色已经淡没，撤不撤都一样
                     .background(G.card.opacity(
-                        min(1, max(0, -offset / 28))))
+                        Double(min(1, max(0, -offset / 28)))))
                     .offset(x: offset)
                 if offset != 0 {
                 Button {
@@ -4281,8 +4281,8 @@ struct SongListView: View {
             // 算一遍、定位钮显不显再扫一遍、点定位又算一遍，
             // 1000 首的单每次重画都白扫三遍
             let found = playlistFiltered(sortedSongs, query: query)
-            let foundSongs = found.map(\.1)
-            let currentFoundIndex = player.current.flatMap { cur in
+            let foundSongs: [Song] = found.map(\.1)
+            let currentFoundIndex: Int? = player.current.flatMap { cur in
                 found.firstIndex(where: { $0.1.key == cur.key })
             }
         ScrollViewReader { proxy in
