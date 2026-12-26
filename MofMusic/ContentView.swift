@@ -2111,23 +2111,39 @@ struct SwipeNextModifier: ViewModifier {
                         // 拉过按钮位有橡皮筋阻力，不硬顶在
                         // -98 停住；机制不变，还是跟手左滑
                         let raw = base + v.translation.width
-                        offset = raw < -98
-                            ? -98 + (raw + 98) * 0.22
-                            : min(0, raw)
+                        if raw < -98 {
+                            // 橡皮筋越拉阻力越大，不线性打折
+                            let over = -(raw + 98)
+                            offset = -98 - (over * 98 * 0.55)
+                                / (98 + 0.55 * over)
+                        } else {
+                            offset = min(0, raw)
+                        }
                         if offset < 0 { openRowID = rowID }
                     }
                     .onEnded { v in
                         defer { dragAxis = 0 }
                         guard dragAxis == 1 else { return }
                         // 松手看速度：轻甩一下也打开，
-                        // 往右甩就收起，不只看拖了多远。
-                        // 临界阻尼收尾，不过冲结尾不闪
-                        withAnimation(.spring(
-                            response: 0.34,
-                            dampingFraction: 1)) {
-                            offset = (base
-                                + v.predictedEndTranslation.width)
-                                < -40 ? -98 : 0
+                        // 往右甩就收起，不只看拖了多远；
+                        // 弹簧继承手指速度，拖和动画之间
+                        // 没有接缝。临界阻尼不过冲不闪
+                        let target: CGFloat = (base
+                            + v.predictedEndTranslation.width)
+                            < -40 ? -98 : 0
+                        let releaseVelocity: CGFloat
+                        if #available(iOS 17.0, *) {
+                            releaseVelocity = v.velocity.width
+                        } else {
+                            releaseVelocity = v.predictedEndTranslation.width
+                                - v.translation.width
+                        }
+                        let distance = max(abs(target - offset), 1)
+                        withAnimation(.interpolatingSpring(
+                            stiffness: 340, damping: 37,
+                            initialVelocity: Double(
+                                releaseVelocity / distance))) {
+                            offset = target
                             base = offset
                         }
                         openRowID = offset == 0 ? nil : rowID
@@ -6207,8 +6223,8 @@ struct PlayPauseIcon: View {
         .frame(width: size, height: size)
         .onAppear { morph = isPlaying ? 1 : 0 }
         .onChange(of: isPlaying) { playing in
-            withAnimation(.spring(response: 0.32,
-                                  dampingFraction: 0.9)) {
+            withAnimation(.spring(response: 0.34,
+                                  dampingFraction: 1)) {
                 morph = playing ? 1 : 0
             }
         }
@@ -6327,7 +6343,7 @@ struct PressScaleStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(configuration.isPressed ? 0.9 : 1)
-            .animation(.spring(response: 0.3, dampingFraction: 0.78),
+            .animation(.spring(response: 0.3, dampingFraction: 0.9),
                        value: configuration.isPressed)
     }
 }
@@ -6341,7 +6357,7 @@ struct RelayPressStyle: ButtonStyle {
         configuration.label
             .scaleEffect(configuration.isPressed ? 0.88 : 1)
             .offset(x: configuration.isPressed ? direction * 3.5 : 0)
-            .animation(.spring(response: 0.3, dampingFraction: 0.72),
+            .animation(.spring(response: 0.3, dampingFraction: 0.85),
                        value: configuration.isPressed)
     }
 }
@@ -7476,7 +7492,7 @@ struct PlayerView: View {
             if near, sameSong {
                 doubleTapFavorite(song)
             } else {
-                withAnimation(.timingCurve(0.32, 0.72, 0.24, 1, duration: 0.34)) { showLyrics = true }
+                withAnimation(.spring(response: 0.38, dampingFraction: 1)) { showLyrics = true }
             }
             return
         }
@@ -7494,7 +7510,7 @@ struct PlayerView: View {
             guard !closing, !showLyrics, !immersive, !landscapeNow,
                   dragDown == 0, coverDragX == 0,
                   player.current?.key == key else { return }
-            withAnimation(.timingCurve(0.32, 0.72, 0.24, 1, duration: 0.34)) { showLyrics = true }
+            withAnimation(.spring(response: 0.38, dampingFraction: 1)) { showLyrics = true }
         }
     }
 
@@ -7759,7 +7775,7 @@ struct PlayerView: View {
                                    onInteract: { pokeImmersive() },
                                    onBlankTap: {
                                        if immersive { wakeImmersive() }
-                                       else { pokeImmersive(); withAnimation(.timingCurve(0.32, 0.72, 0.24, 1, duration: 0.34)) { showLyrics = false } }
+                                       else { pokeImmersive(); withAnimation(.spring(response: 0.38, dampingFraction: 1)) { showLyrics = false } }
                                    })
                             .frame(maxHeight: .infinity)
                             .transition(.opacity.combined(
@@ -7922,7 +7938,7 @@ struct PlayerView: View {
                                 .onTapGesture {
                                     guard showLyrics else { return }
                                     if immersive { wakeImmersive() }
-                                    else { pokeImmersive(); withAnimation(.timingCurve(0.32, 0.72, 0.24, 1, duration: 0.34)) { showLyrics = false } }
+                                    else { pokeImmersive(); withAnimation(.spring(response: 0.38, dampingFraction: 1)) { showLyrics = false } }
                                 }
                             progressBar(height: 40, line: 4, bottomPad: 2)
                                 .padding(.horizontal, 20)
@@ -7962,7 +7978,7 @@ struct PlayerView: View {
                                     if immersive { wakeImmersive() }
                                     else {
                                         pokeImmersive()
-                                        withAnimation(.timingCurve(0.32, 0.72, 0.24, 1, duration: 0.34)) { showLyrics.toggle() }
+                                        withAnimation(.spring(response: 0.38, dampingFraction: 1)) { showLyrics.toggle() }
                                     }
                                 } label: {
                                     Color.clear
@@ -8088,7 +8104,7 @@ struct PlayerView: View {
                                 Color.clear
                                     .contentShape(Rectangle())
                                     .onTapGesture {
-                                        pokeImmersive(); withAnimation(.timingCurve(0.32, 0.72, 0.24, 1, duration: 0.34)) { showLyrics = false }
+                                        pokeImmersive(); withAnimation(.spring(response: 0.38, dampingFraction: 1)) { showLyrics = false }
                                     }
                             }
                         }
@@ -8151,7 +8167,7 @@ struct PlayerView: View {
             }
             .onChange(of: landscape) { isLand in
                 landscapeNow = isLand
-                if isLand { withAnimation(.timingCurve(0.32, 0.72, 0.24, 1, duration: 0.34)) { showLyrics = false } }
+                if isLand { withAnimation(.spring(response: 0.38, dampingFraction: 1)) { showLyrics = false } }
                 // 排版尺寸按新方向窗口最终尺寸一次定好，不拿
                 // 转屏半路的 geo 尺寸，不然控件转完还要跳一下
                 let winBounds = UIApplication.shared.connectedScenes
@@ -8266,7 +8282,7 @@ struct PlayerView: View {
                     // 点顶部算空白区切封面页，不让系统把歌词滚回顶部
                     .onTapGesture {
                         if immersive { wakeImmersive() }
-                        else { pokeImmersive(); withAnimation(.timingCurve(0.32, 0.72, 0.24, 1, duration: 0.34)) { showLyrics = false } }
+                        else { pokeImmersive(); withAnimation(.spring(response: 0.38, dampingFraction: 1)) { showLyrics = false } }
                     }
                     .gesture(
                         DragGesture(minimumDistance: 12)
@@ -8391,8 +8407,11 @@ struct PlayerView: View {
                 .onEnded { v in
                     let dx = v.translation.width
                     let dy = v.translation.height
-                    if abs(dx) >= 46, abs(dx) > abs(dy) {
-                        // 左滑下一首、右滑上一首（上一首不看播了几秒）
+                    if (abs(dx) >= 46
+                        || abs(v.predictedEndTranslation.width) >= 140),
+                       abs(dx) > abs(dy) {
+                        // 左滑下一首、右滑上一首（上一首不看播了几秒）；
+                        // 快速轻甩按动量投影也切，不用拖满 46
                         // 沉浸时直接切，不唤醒控件
                         if !immersive { pokeImmersive() }
                         switchCover(dir: dx < 0 ? -1 : 1,
