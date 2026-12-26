@@ -7542,6 +7542,43 @@ struct PlayerView: View {
         coverPrewarmSong = song
     }
 
+    /// 滑动封面切歌动画，滑封面和按控件切歌按钮共用：
+    /// 旧封面顺方向移出，新封面从另一边进来，
+    /// 背景慢慢过渡。dir -1 下一首、1 上一首。
+    private func switchCover(dir: CGFloat, forcePrevious: Bool) {
+        let off = max(screenWidth, 320)
+        prewarmAdjacentCover(dir: dir)
+        coverSwitchSeq += 1
+        let switchSeq = coverSwitchSeq
+        dragDown = 0
+        MorphFrameRateDriver.shared.run(seconds: 1.15)
+        withAnimation(.easeIn(duration: 0.16)) {
+            coverDragX = dir * off
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 160_000_000)
+            guard switchSeq == coverSwitchSeq, !closing else { return }
+            if dir < 0 { player.next() }
+            else { player.previous(force: forcePrevious) }
+            var transaction = Transaction()
+            transaction.animation = nil
+            withTransaction(transaction) {
+                coverDragX = -dir * off
+            }
+            // 等一帧让新封面在屏外先画好再弹簧进来，
+            // 进来不卡一下；临界阻尼结尾不闪
+            try? await Task.sleep(nanoseconds: 17_000_000)
+            guard switchSeq == coverSwitchSeq, !closing else { return }
+            withAnimation(.spring(response: 0.38,
+                                  dampingFraction: 1)) {
+                coverDragX = 0
+            }
+            try? await Task.sleep(nanoseconds: 1_100_000_000)
+            guard switchSeq == coverSwitchSeq else { return }
+            coverPrewarmSong = nil
+        }
+    }
+
     var body: some View {
         // 克隆封面和整页同层并排，不挂整页 overlay：overlay 挂在
         // 整页位移/缩放后面，克隆坐标会被整页 offset/scale 再带
@@ -7932,7 +7969,20 @@ struct PlayerView: View {
                                         .buttonStyle(PressScaleStyle())
                                         .accessibilityLabel(state.isFavorite(song) ? "取消收藏" : "收藏这首歌")
                                     }
-                                    Button { pokeImmersive(); player.previous() } label: {
+                                    Button {
+                                        pokeImmersive()
+                                        // 控件切歌也走滑动封面动画；
+                                        // 播过 3 秒回开头不切歌，不滑
+                                        if player.currentTime > 3
+                                            || showLyrics || closing
+                                            || (landscapeNow
+                                                && state.landStyle != "跟随") {
+                                            player.previous()
+                                        } else {
+                                            switchCover(dir: 1,
+                                                        forcePrevious: false)
+                                        }
+                                    } label: {
                                         PrevNextIcon(next: false, size: 35).foregroundStyle(.white)
                                             .frame(width: 58, height: 58).contentShape(Rectangle())
                                     }
@@ -7941,7 +7991,17 @@ struct PlayerView: View {
                                             .foregroundStyle(.white)
                                             .frame(width: 78, height: 78).contentShape(Rectangle())
                                     }
-                                    Button { pokeImmersive(); player.next() } label: {
+                                    Button {
+                                        pokeImmersive()
+                                        if showLyrics || closing
+                                            || (landscapeNow
+                                                && state.landStyle != "跟随") {
+                                            player.next()
+                                        } else {
+                                            switchCover(dir: -1,
+                                                        forcePrevious: false)
+                                        }
+                                    } label: {
                                         PrevNextIcon(next: true, size: 35).foregroundStyle(.white)
                                             .frame(width: 58, height: 58).contentShape(Rectangle())
                                     }
@@ -8288,57 +8348,8 @@ struct PlayerView: View {
                         // 左滑下一首、右滑上一首（上一首不看播了几秒）
                         // 沉浸时直接切，不唤醒控件
                         if !immersive { pokeImmersive() }
-                        // 切歌动画自然：旧封面顺滑动方向移出
-                        // 画面外，新封面从另一边画面外进入
-                        // 目标位置，背景颜色慢慢过渡（见背景层）
-                        let dir: CGFloat = dx < 0 ? -1 : 1
-                        let off = max(screenWidth, 320)
-                        prewarmAdjacentCover(dir: dir)
-                        coverSwitchSeq += 1
-                        let switchSeq = coverSwitchSeq
-                        dragDown = 0
-                        // 滑出照旧不动；进来单独优化：
-                        // 先让新封面在屏外落稳一帧再开弹簧，
-                        // 不然切歌、换图、背景淡化全挤在
-                        // 弹簧第一帧，进来就卡一下
-                        // 驱动挂到弹簧长尾落稳之后再撤，
-                        // 中途撤掉刷新率结尾会顿/闪一下
-                        MorphFrameRateDriver.shared.run(seconds: 1.15)
-                        withAnimation(.easeIn(duration: 0.16)) {
-                            coverDragX = dir * off
-                        }
-                        Task { @MainActor in
-                            try? await Task.sleep(
-                                nanoseconds: 160_000_000)
-                            guard switchSeq == coverSwitchSeq,
-                                  !closing else { return }
-                            if dir < 0 { player.next() }
-                            else { player.previous(force: true) }
-                            var transaction = Transaction()
-                            transaction.animation = nil
-                            withTransaction(transaction) {
-                                coverDragX = -dir * off
-                            }
-                            // 等一帧让新封面/背景/歌名在屏外
-                            // 先画好，弹簧再从屏外起步进来
-                            try? await Task.sleep(
-                                nanoseconds: 17_000_000)
-                            guard switchSeq == coverSwitchSeq,
-                                  !closing else { return }
-                            // 临界阻尼进来：到中心就稳住，
-                            // 不过冲再弹回、结尾不闪
-                            withAnimation(.spring(response: 0.38,
-                                                  dampingFraction: 1)) {
-                                coverDragX = 0
-                            }
-                            // 预备层等落稳透了再撤，撤层重画
-                            // 不挤在动画结尾那一帧
-                            try? await Task.sleep(
-                                nanoseconds: 1_100_000_000)
-                            guard switchSeq == coverSwitchSeq
-                            else { return }
-                            coverPrewarmSong = nil
-                        }
+                        switchCover(dir: dx < 0 ? -1 : 1,
+                                    forcePrevious: true)
                     } else if dy <= -56, abs(dy) > abs(dx) {
                         // 上滑直接开列表，沉浸时不先唤醒；
                         // 唱片样式上滑视角上移进专辑架选歌
@@ -11841,12 +11852,34 @@ struct LyricsView: View {
     /// 上次见过的跳转号：变了说明刚拉进度/点歌词，
     /// 歌词直接定位不滚过去，免得整列飞过重叠闪烁
     @State private var lastSeekSerial: Int?
+    /// 切歌 5 秒内不显示「暂无歌词」：只是还没加载
+    /// 出来，不是真没歌词。5 秒后还空才显示。
+    @State private var showNoLyrics = false
     var body: some View {
         if player.lyrics.isEmpty {
-            VStack { Spacer(); Text("暂无歌词").foregroundStyle(.white.opacity(0.62)); Spacer() }
+            VStack {
+                Spacer()
+                if showNoLyrics {
+                    Text("暂无歌词")
+                        .foregroundStyle(.white.opacity(0.62))
+                }
+                Spacer()
+            }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
                 .onTapGesture { onBlankTap() }
+                .task(id: player.current?.key ?? "") {
+                    showNoLyrics = false
+                    let since = player.lyricsEmptySince ?? Date()
+                    let remain = 5 - Date().timeIntervalSince(since)
+                    if remain > 0 {
+                        try? await Task.sleep(
+                            nanoseconds: UInt64(remain * 1_000_000_000))
+                    }
+                    guard !Task.isCancelled,
+                          player.lyrics.isEmpty else { return }
+                    showNoLyrics = true
+                }
         } else {
             ScrollViewReader { proxy in
                 ScrollView {

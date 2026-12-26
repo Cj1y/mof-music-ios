@@ -8410,6 +8410,10 @@ final class Player: ObservableObject {
     /// 播放列表靠它只重摆当前歌附近，不整单一次全画。
     @Published var queueOrderVersion = 0
     @Published var lyrics: [LyricLine] = []
+    /// 这首歌词还没加载出来的起始时间：切歌 5 秒内
+    /// 歌词页不显示「暂无歌词」，只是还没加载出来，
+    /// 不是真没歌词；5 秒后还空才显示
+    @Published var lyricsEmptySince: Date? = nil
     /// 当前歌的动态封面视频地址，空就是没有，播放页用静态封面
     @Published var dynamicCoverURL: String = ""
     @Published var dynamicCoverKey: String = ""
@@ -8912,6 +8916,7 @@ final class Player: ObservableObject {
         isPlaying = true
         // 本地歌词同步摆上，不先空着等网络
         lyrics = API.cachedLyrics(song: song) ?? []
+        lyricsEmptySince = lyrics.isEmpty ? Date() : nil
         lockLyricLine = ""
         // 音频优先：动态封面/封面匹配/蒙太奇色/最近播放存盘
         // 全等挂上音频再跑（startCompanions）。以前点歌同一拍
@@ -9076,6 +9081,7 @@ final class Player: ObservableObject {
         if let local = API.cachedLyrics(song: song) {
             if token == playToken {
                 lyrics = local
+                if !local.isEmpty { lyricsEmptySince = nil }
                 updateLockLyric()
             }
             return
@@ -9084,6 +9090,7 @@ final class Player: ObservableObject {
             let lines = await API.lyrics(song: song)
             if token == playToken {
                 lyrics = lines
+                if !lines.isEmpty { lyricsEmptySince = nil }
                 updateLockLyric()
             }
         }
@@ -9430,6 +9437,7 @@ final class Player: ObservableObject {
         }
         queue[index] = adopted
         lyrics = API.cachedLyrics(song: adopted) ?? []
+        lyricsEmptySince = lyrics.isEmpty ? Date() : nil
         dynamicCoverKey = adopted.key
         dynamicCoverURL = ""
         clearLockArtwork()
