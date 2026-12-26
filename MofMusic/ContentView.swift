@@ -1145,13 +1145,13 @@ struct MiniPlayer: View {
                         .foregroundStyle(G.ink)
                         .frame(width: 40, height: 40).contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(RelayPressStyle())
                 Button { player.next() } label: {
                     PrevNextIcon(next: true, size: 21)
                         .foregroundStyle(G.ink)
                         .frame(width: 40, height: 40).contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(RelayPressStyle(direction: 1))
             }
             .padding(.leading, 12).padding(.trailing, 8)
             .frame(height: 48)
@@ -1186,7 +1186,7 @@ struct MiniPlayer: View {
                             player.previous(force: true)
                         } else {
                             withAnimation(.spring(
-                                response: 0.32, dampingFraction: 0.86)) {
+                                response: 0.38, dampingFraction: 1)) {
                                 infoDragX = 0
                             }
                         }
@@ -2108,19 +2108,26 @@ struct SwipeNextModifier: ViewModifier {
                             }
                             dragAxis = 1
                         }
-                        offset = min(0, max(-98,
-                            base + v.translation.width))
+                        // 拉过按钮位有橡皮筋阻力，不硬顶在
+                        // -98 停住；机制不变，还是跟手左滑
+                        let raw = base + v.translation.width
+                        offset = raw < -98
+                            ? -98 + (raw + 98) * 0.22
+                            : min(0, raw)
                         if offset < 0 { openRowID = rowID }
                     }
                     .onEnded { v in
                         defer { dragAxis = 0 }
                         guard dragAxis == 1 else { return }
+                        // 松手看速度：轻甩一下也打开，
+                        // 往右甩就收起，不只看拖了多远。
+                        // 临界阻尼收尾，不过冲结尾不闪
                         withAnimation(.spring(
-                            response: 0.3,
-                            dampingFraction: 0.95)) {
+                            response: 0.34,
+                            dampingFraction: 1)) {
                             offset = (base
-                                + v.translation.width) < -40
-                                ? -98 : 0
+                                + v.predictedEndTranslation.width)
+                                < -40 ? -98 : 0
                             base = offset
                         }
                         openRowID = offset == 0 ? nil : rowID
@@ -6160,30 +6167,51 @@ struct SyncView: View {
 struct PlayPauseIcon: View {
     let isPlaying: Bool
     var size: CGFloat
+    /// 形变进度：0 是播放三角，1 是暂停两竖条。
+    /// 照 MelismaKit 播放/暂停形变细节自己写：三角
+    /// 左右两半分别长成两根竖条，弹簧走完落稳，
+    /// 不是两个图标硬切/交叉淡入。静止时尺寸位置
+    /// 和原来 SVG 一样（24 坐标系、圆角靠圆头描边）。
+    @State private var morph: Double = 0
     var body: some View {
         Canvas { ctx, sz in
             let s = sz.width / 24
-            if isPlaying {
-                for x in [6.0, 13.8] {
-                    let r = CGRect(x: x * s, y: 4.5 * s, width: 4.2 * s, height: 15 * s)
-                    ctx.fill(Path(roundedRect: r, cornerRadius: 1.6 * s), with: .foreground)
-                }
-            } else {
+            let t = CGFloat(min(max(morph, 0), 1))
+            func mix(_ a: CGFloat, _ b: CGFloat) -> CGFloat {
+                (a + (b - a) * t) * s
+            }
+            // 左半：三角左半 -> 左竖条
+            // 右半：三角尖 -> 右竖条
+            let quads: [[CGPoint]] = [
+                [CGPoint(x: mix(7.9, 6.9), y: mix(6.0, 5.4)),
+                 CGPoint(x: mix(13.0, 9.3), y: mix(9.3, 5.4)),
+                 CGPoint(x: mix(13.0, 9.3), y: mix(14.7, 18.6)),
+                 CGPoint(x: mix(7.9, 6.9), y: mix(18.0, 18.6))],
+                [CGPoint(x: mix(13.0, 14.7), y: mix(9.3, 5.4)),
+                 CGPoint(x: mix(18.5, 17.1), y: mix(12.0, 5.4)),
+                 CGPoint(x: mix(18.5, 17.1), y: mix(12.0, 18.6)),
+                 CGPoint(x: mix(13.0, 14.7), y: mix(14.7, 18.6))],
+            ]
+            for quad in quads {
                 var p = Path()
-                p.move(to: CGPoint(x: 7 * s, y: 6.4 * s))
-                p.addQuadCurve(to: CGPoint(x: 9.2 * s, y: 5.1 * s),
-                               control: CGPoint(x: 7 * s, y: 3.9 * s))
-                p.addLine(to: CGPoint(x: 18.5 * s, y: 10.3 * s))
-                p.addQuadCurve(to: CGPoint(x: 18.5 * s, y: 13.7 * s),
-                               control: CGPoint(x: 20.5 * s, y: 12 * s))
-                p.addLine(to: CGPoint(x: 9.2 * s, y: 18.9 * s))
-                p.addQuadCurve(to: CGPoint(x: 7 * s, y: 17.6 * s),
-                               control: CGPoint(x: 7 * s, y: 20.1 * s))
+                p.move(to: quad[0])
+                for point in quad.dropFirst() { p.addLine(to: point) }
                 p.closeSubpath()
                 ctx.fill(p, with: .foreground)
+                ctx.stroke(p, with: .foreground,
+                           style: StrokeStyle(lineWidth: 1.8 * s,
+                                              lineCap: .round,
+                                              lineJoin: .round))
             }
         }
         .frame(width: size, height: size)
+        .onAppear { morph = isPlaying ? 1 : 0 }
+        .onChange(of: isPlaying) { playing in
+            withAnimation(.spring(response: 0.32,
+                                  dampingFraction: 0.9)) {
+                morph = playing ? 1 : 0
+            }
+        }
     }
 }
 
@@ -6293,12 +6321,28 @@ struct WebQueueIcon: View {
     }
 }
 
-/// 按下缩到 .9，照网页 fav-heart:active
+/// 按下缩到 .9，照网页 fav-heart:active；松手弹簧弹回，
+/// 不用 easeOut 硬停，结尾慢慢落稳不闪
 struct PressScaleStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(configuration.isPressed ? 0.9 : 1)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+            .animation(.spring(response: 0.3, dampingFraction: 0.78),
+                       value: configuration.isPressed)
+    }
+}
+
+/// 播放控件接力按压：照 MelismaKit 切歌接力细节自己写。
+/// 按下时图标往切歌方向送一截并缩小，松手弹簧弹回原位，
+/// 像箭头把歌送出去又接回来；播放键方向 0，只缩弹。
+struct RelayPressStyle: ButtonStyle {
+    var direction: CGFloat = 0
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.88 : 1)
+            .offset(x: configuration.isPressed ? direction * 3.5 : 0)
+            .animation(.spring(response: 0.3, dampingFraction: 0.72),
+                       value: configuration.isPressed)
     }
 }
 
@@ -7432,7 +7476,7 @@ struct PlayerView: View {
             if near, sameSong {
                 doubleTapFavorite(song)
             } else {
-                withAnimation(.easeInOut(duration: 0.28)) { showLyrics = true }
+                withAnimation(.timingCurve(0.32, 0.72, 0.24, 1, duration: 0.34)) { showLyrics = true }
             }
             return
         }
@@ -7450,7 +7494,7 @@ struct PlayerView: View {
             guard !closing, !showLyrics, !immersive, !landscapeNow,
                   dragDown == 0, coverDragX == 0,
                   player.current?.key == key else { return }
-            withAnimation(.easeInOut(duration: 0.28)) { showLyrics = true }
+            withAnimation(.timingCurve(0.32, 0.72, 0.24, 1, duration: 0.34)) { showLyrics = true }
         }
     }
 
@@ -7715,7 +7759,7 @@ struct PlayerView: View {
                                    onInteract: { pokeImmersive() },
                                    onBlankTap: {
                                        if immersive { wakeImmersive() }
-                                       else { pokeImmersive(); withAnimation(.easeInOut(duration: 0.28)) { showLyrics = false } }
+                                       else { pokeImmersive(); withAnimation(.timingCurve(0.32, 0.72, 0.24, 1, duration: 0.34)) { showLyrics = false } }
                                    })
                             .frame(maxHeight: .infinity)
                             .transition(.opacity.combined(
@@ -7878,7 +7922,7 @@ struct PlayerView: View {
                                 .onTapGesture {
                                     guard showLyrics else { return }
                                     if immersive { wakeImmersive() }
-                                    else { pokeImmersive(); withAnimation(.easeInOut(duration: 0.28)) { showLyrics = false } }
+                                    else { pokeImmersive(); withAnimation(.timingCurve(0.32, 0.72, 0.24, 1, duration: 0.34)) { showLyrics = false } }
                                 }
                             progressBar(height: 40, line: 4, bottomPad: 2)
                                 .padding(.horizontal, 20)
@@ -7900,7 +7944,7 @@ struct PlayerView: View {
                                         .frame(width: 64, height: 64)
                                         .contentShape(Rectangle())
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(RelayPressStyle())
                             }
                             .padding(.leading, 22).padding(.trailing, 12)
                             .padding(.bottom, 20)
@@ -7918,7 +7962,7 @@ struct PlayerView: View {
                                     if immersive { wakeImmersive() }
                                     else {
                                         pokeImmersive()
-                                        withAnimation(.easeInOut(duration: 0.28)) { showLyrics.toggle() }
+                                        withAnimation(.timingCurve(0.32, 0.72, 0.24, 1, duration: 0.34)) { showLyrics.toggle() }
                                     }
                                 } label: {
                                     Color.clear
@@ -7986,11 +8030,13 @@ struct PlayerView: View {
                                         PrevNextIcon(next: false, size: 35).foregroundStyle(.white)
                                             .frame(width: 58, height: 58).contentShape(Rectangle())
                                     }
+                                    .buttonStyle(RelayPressStyle(direction: -1))
                                     Button { pokeImmersive(); player.toggle() } label: {
                                         PlayPauseIcon(isPlaying: player.isPlaying, size: 43)
                                             .foregroundStyle(.white)
                                             .frame(width: 78, height: 78).contentShape(Rectangle())
                                     }
+                                    .buttonStyle(RelayPressStyle())
                                     Button {
                                         pokeImmersive()
                                         if showLyrics || closing
@@ -8005,6 +8051,7 @@ struct PlayerView: View {
                                         PrevNextIcon(next: true, size: 35).foregroundStyle(.white)
                                             .frame(width: 58, height: 58).contentShape(Rectangle())
                                     }
+                                    .buttonStyle(RelayPressStyle(direction: 1))
                                     Button { pokeImmersive(); showQueue = true } label: {
                                         WebQueueIcon(size: 26)
                                             .foregroundStyle(.white)
@@ -8041,7 +8088,7 @@ struct PlayerView: View {
                                 Color.clear
                                     .contentShape(Rectangle())
                                     .onTapGesture {
-                                        pokeImmersive(); withAnimation(.easeInOut(duration: 0.28)) { showLyrics = false }
+                                        pokeImmersive(); withAnimation(.timingCurve(0.32, 0.72, 0.24, 1, duration: 0.34)) { showLyrics = false }
                                     }
                             }
                         }
@@ -8104,7 +8151,7 @@ struct PlayerView: View {
             }
             .onChange(of: landscape) { isLand in
                 landscapeNow = isLand
-                if isLand { withAnimation(.easeInOut(duration: 0.28)) { showLyrics = false } }
+                if isLand { withAnimation(.timingCurve(0.32, 0.72, 0.24, 1, duration: 0.34)) { showLyrics = false } }
                 // 排版尺寸按新方向窗口最终尺寸一次定好，不拿
                 // 转屏半路的 geo 尺寸，不然控件转完还要跳一下
                 let winBounds = UIApplication.shared.connectedScenes
@@ -8219,7 +8266,7 @@ struct PlayerView: View {
                     // 点顶部算空白区切封面页，不让系统把歌词滚回顶部
                     .onTapGesture {
                         if immersive { wakeImmersive() }
-                        else { pokeImmersive(); withAnimation(.easeInOut(duration: 0.28)) { showLyrics = false } }
+                        else { pokeImmersive(); withAnimation(.timingCurve(0.32, 0.72, 0.24, 1, duration: 0.34)) { showLyrics = false } }
                     }
                     .gesture(
                         DragGesture(minimumDistance: 12)
@@ -8698,7 +8745,7 @@ struct PlayerView: View {
             backdropSong = new
             backdropFade = 0
         }
-        withAnimation(.easeInOut(duration: 4.2)) {
+        withAnimation(.timingCurve(0.3, 0, 0.2, 1, duration: 4.2)) {
             backdropFade = 1
         }
         backdropTask = Task { @MainActor in
@@ -8934,7 +8981,7 @@ struct PlayerView: View {
                     .frame(width: 56, height: 56)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(RelayPressStyle())
             .offset(x: w - 16 - 56, y: h - 34 - 56)
         }
         // 必须钉左上：子视图全是 offset，ZStack 本身只有最宽
@@ -9066,6 +9113,7 @@ struct PlayerView: View {
                                         .frame(width: 46, height: 38)
                                         .contentShape(Rectangle())
                                 }
+                                .buttonStyle(RelayPressStyle())
                             }
                         }
                         .buttonStyle(.plain)
@@ -9147,7 +9195,7 @@ struct PlayerView: View {
                                 .frame(width: 56, height: 56)
                                 .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(RelayPressStyle())
                     }
                     .padding(.trailing, 16)
                     .padding(.bottom, 34)
