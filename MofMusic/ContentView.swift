@@ -6724,8 +6724,10 @@ struct PlayerView: View {
     // 第一帧已在 init 里一步定位好（克隆封面正好缩在控件
     // 位置、真封面藏起），onAppear 只开飞，不再调位置。
     @State private var openPrepared = false
-    init(onDismiss: @escaping () -> Void = {}) {
+    init(onDismiss: @escaping () -> Void = {},
+         onCloseStart: @escaping () -> Void = {}) {
         self.onDismiss = onDismiss
+        self.onCloseStart = onCloseStart
         let shared = AppState.shared
         // 打开前量窗口尺寸/安全区并冻住排版：呈现后第一帧
         // geo 尺寸/安全区会变一截，照它排版控件就位移一下。

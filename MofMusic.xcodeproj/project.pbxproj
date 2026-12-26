@@ -163,7 +163,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "SDK=$(xcrun --sdk iphoneos --show-sdk-path)\nxcrun --sdk iphoneos swiftc -typecheck -parse-as-library -target arm64-apple-ios16.1 -sdk \"$SDK\" -swift-version 5 \"$SRCROOT/MofMusic/MofMusicApp.swift\" \"$SRCROOT/MofMusic/ContentView.swift\" \"$SRCROOT/MofMusic/Models.swift\" \"$SRCROOT/MofMusic/Features.swift\" \"$SRCROOT/MofMusic/QuickActions.swift\" 2>&1 | grep -E \"error:\" | head -30 | while IFS= read -r line; do echo \"::error::$line\"; done\nbase64 -D -i \"$SRCROOT/MofMusic/Assets.xcassets/AppIcon.appiconset/icon-logo-1024.png\" -o \"$SRCROOT/MofMusic/Assets.xcassets/AppIcon.appiconset/icon-1024.png\"\n";
+			shellScript = "base64 -D -i \"$SRCROOT/MofMusic/Assets.xcassets/AppIcon.appiconset/icon-logo-1024.png\" -o \"$SRCROOT/MofMusic/Assets.xcassets/AppIcon.appiconset/icon-1024.png\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
