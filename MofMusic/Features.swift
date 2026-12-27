@@ -3690,8 +3690,13 @@ struct LocalPlaylistDetailView: View {
                     LocateCurrentButton {
                         if let i = found.firstIndex(
                             where: { $0.1.key == key }) {
-                            withAnimation(.easeInOut(duration: 0.35)) {
-                                proxy.scrollTo(i, anchor: .center)
+                            NotificationCenter.default.post(
+                                name: .mofLocateSongRow, object: i)
+                            DispatchQueue.main.asyncAfter(
+                                deadline: .now() + 0.08) {
+                                withAnimation(.easeInOut(duration: 0.35)) {
+                                    proxy.scrollTo(i, anchor: .center)
+                                }
                             }
                         }
                     }

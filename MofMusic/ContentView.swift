@@ -2090,8 +2090,11 @@ struct SwipeNextModifier: ViewModifier {
                         }
                         if dragAxis == 2 { return }
                         if dragAxis == 0 {
-                            if abs(v.translation.height)
-                                >= abs(v.translation.width) {
+                            // 横向明显占优才锁横滑，不然一律
+                            // 让给上下滚动：斜着起手时旧判定
+                            // 容易误锁横滑，列表就滑不动
+                            if abs(v.translation.width)
+                                < abs(v.translation.height) * 1.2 {
                                 dragAxis = 2
                                 if offset != 0 {
                                     withAnimation(.spring(
@@ -2119,7 +2122,9 @@ struct SwipeNextModifier: ViewModifier {
                         } else {
                             offset = min(0, raw)
                         }
-                        if offset < 0 { openRowID = rowID }
+                        if offset < 0, openRowID != rowID {
+                            openRowID = rowID
+                        }
                     }
                     .onEnded { v in
                         defer { dragAxis = 0 }
@@ -2140,9 +2145,12 @@ struct SwipeNextModifier: ViewModifier {
                             initialVelocity: Double(
                                 releaseVelocity / distance))) {
                             offset = target
-                            base = offset
+                            base = target
                         }
-                        openRowID = offset == 0 ? nil : rowID
+                        let newOpen: Int? = target == 0 ? nil : rowID
+                        if openRowID != newOpen {
+                            openRowID = newOpen
+                        }
                     })
             .onChange(of: openRowID) { newValue in
                 // 同一时间只开一首：别的行左滑，这行慢慢往右回弹收起
@@ -2166,6 +2174,10 @@ struct SwipeNextModifier: ViewModifier {
 extension Notification.Name {
     static let mofCloseSwipeNext =
         Notification.Name("MofCloseSwipeNext")
+    /// 定位当前歌：先把列表窗口挪到那首附近再滚动，
+    /// 窗口外没有真行，scrollTo 找不到目标
+    static let mofLocateSongRow =
+        Notification.Name("MofLocateSongRow")
 }
 
 private final class SwipeScrollCloseBox {
@@ -2256,18 +2268,29 @@ struct SongCardList: View {
     var onTapIndex: ((Int) -> Void)? = nil
     var onLastAppear: (() -> Void)? = nil
     @State private var downloadedKeys: Set<String> = []
-    @State private var favIndex: Int? = nil
+    @State private var favSong: Song? = nil
     @State private var openSwipeRow: Int? = nil
+    /// 真行窗口：只建当前附近约两百行，其余用等高空位顶。
+    /// 病根在这里：SongCardList 是外层 LazyVStack 里的一个
+    /// 子视图，懒加载只对直接子视图生效，整单 1000 首行
+    /// （每行手势+长按菜单+通知订阅+弹窗+两个任务）全建
+    /// 出来；左滑打开状态是整单共享的 @State，一变就整单
+    /// 重算，打开按钮后一滑列表就冻住。窗口化后真行最多
+    /// 两百多，打开/回弹/滚动触发的重算只涉及窗口内行。
+    @State private var winLow = 0
+    @State private var winHigh = 90
+    private var rowH: CGFloat { numbered ? 54 : 68 }
     var body: some View {
+        let count = songs.count
+        let lo = min(max(0, winLow), count)
+        let hi = min(max(lo, winHigh), count)
         let currentKey = player.current?.key ?? ""
         let signature = state.selectedSources.joined(separator: ",")
-        // 行直接进外层 ScrollView 的 LazyVStack，不再自己
-        // 套一层 LazyVStack：懒加载套懒加载（中间还隔着
-        // VStack）时系统按一整块算，1000 首全建出来，
-        // 每行手势/长按菜单/封面任务一起压着，滑动卡顿。
-        // 现在滑到哪建到哪，屏幕外不建。
         Group {
-            ForEach(0..<songs.count, id: \.self) { i in
+            if lo > 0 {
+                Color.clear.frame(height: CGFloat(lo) * rowH + 6)
+            }
+            ForEach(lo..<hi, id: \.self) { i in
                 let song = songs[i]
                 ListSongRow(song: song,
                             number: numbered ? i + 1 : nil,
@@ -2275,12 +2298,12 @@ struct SongCardList: View {
                             coverOn: state.songCoverOn,
                             downloaded: downloadedKeys.contains(song.key),
                             sourceSignature: signature,
-                            isLast: i == songs.count - 1)
+                            isLast: i == count - 1)
                     .equatable()
                     .padding(.horizontal, 4)
                     .padding(.top, i == 0 ? 6 : 0)
                     .padding(.bottom,
-                             i == songs.count - 1 ? 6 : 0)
+                             i == count - 1 ? 6 : 0)
                     .onTapGesture {
                         // 左滑开着时点任何一首：先回弹隐藏，
                         // 这一下不点歌，免得误触
@@ -2295,13 +2318,14 @@ struct SongCardList: View {
                         }
                     }
                     .onAppear {
-                        if i >= max(0, songs.count - 10) {
+                        expandWindow(visible: i)
+                        if i >= max(0, count - 10) {
                             onLastAppear?()
                         }
                     }
                     .contextMenu {
                         Button {
-                            favIndex = i
+                            favSong = song
                         } label: {
                             Label("收藏到歌单", systemImage: "heart")
                         }
@@ -2332,62 +2356,82 @@ struct SongCardList: View {
                     .background(
                         CardSegmentShape(
                             top: i == 0,
-                            bottom: i == songs.count - 1)
+                            bottom: i == count - 1)
                             .fill(G.card))
-                    .onReceive(NotificationCenter.default.publisher(
-                        for: .mofCloseSwipeNext)) { _ in
-                        // 其他输入（滑动等）：照左滑另一首同一机制，
-                        // 清掉打开行，它自己慢慢往右回弹收起
-                        if playlistMenu, openSwipeRow != nil {
-                            openSwipeRow = nil
-                        }
-                    }
-                    // 收藏弹窗挂在长按那一行上：行拍平进外层
-                    // 懒加载后没有整单容器可挂，挂首行的话
-                    // 滑到深处首行已销毁、弹窗弹不出来
-                    .sheet(item: Binding(
-                        get: { favIndex == i ? song : nil },
-                        set: { if $0 == nil { favIndex = nil } }
-                    )) { picked in
-                        FavoritePlaylistPicker(song: picked)
-                            .environmentObject(state)
-                    }
-                    // 预备/下载标记只挂首行跑一次，其余行
-                    // 直接返回，不每行起一份
-                    .task(id: i == 0
-                          ? "warm|\(songs.count)|\(songs.first?.key ?? "")"
-                          : "warm-off") {
-                        guard i == 0 else { return }
-                        // 刚进歌单先让转场和第一下滑动跑完，
-                        // 预备地址延后半秒，不和出现那一下抢帧
-                        try? await Task.sleep(
-                            nanoseconds: 500_000_000)
-                        guard !Task.isCancelled else { return }
-                        await API.prefetchPlayURLs(
-                            Array(songs.prefix(12)))
-                    }
-                    .task(id: i == 0
-                          ? "dl|\(songs.count)|\(songs.first?.key ?? "")|\(songs.last?.key ?? "")"
-                          : "dl-off") {
-                        guard i == 0 else { return }
-                        try? await Task.sleep(
-                            nanoseconds: 500_000_000)
-                        guard !Task.isCancelled else { return }
-                        let keys = Set(songs.map(\.key))
-                        let found = await Task.detached(
-                            priority: .utility) {
-                            DiskCache.song.cachedKeysSnapshot()
-                                .intersection(keys)
-                                .filter {
-                                    DiskCache.song.peekURL(
-                                        for: $0) != nil
-                                }
-                        }.value
-                        if !Task.isCancelled,
-                           found != downloadedKeys {
-                            downloadedKeys = found
-                        }
-                    }
+                    .id(i)
+            }
+            if hi < count {
+                Color.clear.frame(
+                    height: CGFloat(count - hi) * rowH + 6)
+            }
+        }
+        // 其他输入（滑动整个列表等）自动折叠：整单只订阅
+        // 一份。以前每行一份 onReceive，1000 行一起收到、
+        // 一起改共享状态，滚动第一下就冻住。照左滑另一首
+        // 同一机制：清掉打开行，它自己慢慢往右回弹归位，
+        // 跟着列表滚动跑；右滑归位、左滑其他歌曲归位不变
+        .onReceive(NotificationCenter.default.publisher(
+            for: .mofCloseSwipeNext)) { _ in
+            if playlistMenu, openSwipeRow != nil {
+                openSwipeRow = nil
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .mofLocateSongRow)) { note in
+            if let i = note.object as? Int,
+               songs.indices.contains(i) {
+                winLow = max(0, i - 60)
+                winHigh = min(count, i + 61)
+            }
+        }
+        // 收藏弹窗整单只挂一份，不再每行一份 sheet
+        .sheet(item: $favSong) { picked in
+            FavoritePlaylistPicker(song: picked)
+                .environmentObject(state)
+        }
+        // 预备地址整单只跑一份，不再每行起任务
+        .task(id: "warm|\(count)|\(songs.first?.key ?? "")") {
+            // 刚进歌单先让转场和第一下滑动跑完，
+            // 预备地址延后半秒，不和出现那一下抢帧
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
+            await API.prefetchPlayURLs(Array(songs.prefix(12)))
+        }
+        .task(id: "dl|\(count)|\(songs.first?.key ?? "")|\(songs.last?.key ?? "")") {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
+            let keys = Set(songs.map(\.key))
+            let found = await Task.detached(priority: .utility) {
+                DiskCache.song.cachedKeysSnapshot()
+                    .intersection(keys)
+                    .filter { DiskCache.song.peekURL(for: $0) != nil }
+            }.value
+            if !Task.isCancelled, found != downloadedKeys {
+                downloadedKeys = found
+            }
+        }
+        // 换了一单/搜索过滤换了开头：窗口回顶部、关左滑
+        .onChange(of: songs.first?.key) { _ in
+            winLow = 0
+            winHigh = 90
+            if openSwipeRow != nil { openSwipeRow = nil }
+        }
+    }
+
+    /// 滑到离窗口边缘还 20 行就往那个方向补一大段，
+    /// 远端超出两百多行就收掉，窗口跟着滚动走；
+    /// 空位高度同步增减，整单总高不变、不跳位
+    private func expandWindow(visible i: Int) {
+        let count = songs.count
+        if i >= winHigh - 20, winHigh < count {
+            winHigh = min(count, winHigh + 72)
+            if winHigh - winLow > 216 {
+                winLow = max(0, i - 144)
+            }
+        } else if i < winLow + 20, winLow > 0 {
+            winLow = max(0, winLow - 72)
+            if winHigh - winLow > 216 {
+                winHigh = min(count, i + 145)
             }
         }
     }
@@ -4533,8 +4577,13 @@ struct SongListView: View {
             GeometryReader { geo in
                 if let i = currentFoundIndex {
                     LocateCurrentButton {
-                        withAnimation(.easeInOut(duration: 0.35)) {
-                            proxy.scrollTo(i, anchor: .center)
+                        NotificationCenter.default.post(
+                            name: .mofLocateSongRow, object: i)
+                        DispatchQueue.main.asyncAfter(
+                            deadline: .now() + 0.08) {
+                            withAnimation(.easeInOut(duration: 0.35)) {
+                                proxy.scrollTo(i, anchor: .center)
+                            }
                         }
                     }
                     // 右边和右下搜索圆钮对齐：右边缘离屏边 28，
