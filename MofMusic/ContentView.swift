@@ -4551,7 +4551,12 @@ struct PlaylistsView: View {
                 title: "\(MusicSource.name(account.platform)) · \(account.nickname)",
                 items: state.accountPlaylists.map { pl in
                     PlaylistEntryItem(
-                        key: remoteKey(pl), cover: pl.cover,
+                        key: remoteKey(pl),
+                        // 我喜欢的歌单封面自带大白爱心还糊，
+                        // 用第一首歌的高清封面，没爱心
+                        cover: pl.liked
+                            ? (state.accountLikedSongs.first?.cover
+                               ?? pl.cover) : pl.cover,
                         name: pl.liked ? "我喜欢的音乐" : pl.name,
                         sub: "\(pl.subtitle ?? MusicSource.name(account.platform)) · \(pl.count) 首",
                         destination: .remote(pl))
@@ -4564,7 +4569,10 @@ struct PlaylistsView: View {
                     title: "网易云同步",
                     items: pls.map { pl in
                         PlaylistEntryItem(
-                            key: remoteKey(pl), cover: pl.cover,
+                            key: remoteKey(pl),
+                            cover: pl.liked
+                                ? (state.accountLikedSongs.first?.cover
+                                   ?? pl.cover) : pl.cover,
                             name: pl.liked ? "我喜欢的音乐" : pl.name,
                             sub: "网易云导入 · \(pl.count) 首",
                             destination: .remote(pl))
