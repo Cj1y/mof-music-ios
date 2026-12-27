@@ -11619,14 +11619,7 @@ struct LyricBreathingDots: View {
             let phase = ctx.date.timeIntervalSinceReferenceDate
             HStack(spacing: 10) {
                 ForEach(0..<3, id: \.self) { i in
-                    let fill = min(max(progress * 3 - Double(i), 0), 1)
-                    let breath = player.isPlaying
-                        ? sin(phase * 3.9 - Double(i) * 1.05) : 0
-                    Circle()
-                        .fill(.white.opacity(0.28 + 0.72 * fill))
-                        .frame(width: dotSize, height: dotSize)
-                        .scaleEffect(CGFloat(
-                            1 + 0.16 * breath * (0.35 + 0.65 * fill)))
+                    dot(index: i, progress: progress, phase: phase)
                 }
             }
             // 还没到这段空白/已经唱过去时整体压暗，
@@ -11651,6 +11644,19 @@ struct LyricBreathingDots: View {
             anchorTime = clock.time
             anchorDate = Date()
         }
+    }
+    private func dot(index i: Int, progress: Double,
+                     phase: Double) -> some View {
+        let fill: Double = min(max(progress * 3 - Double(i), 0), 1)
+        let breath: Double = player.isPlaying
+            ? sin(phase * 3.9 - Double(i) * 1.05) : 0
+        let alpha: Double = 0.28 + 0.72 * fill
+        let scale: CGFloat = CGFloat(
+            1 + 0.16 * breath * (0.35 + 0.65 * fill))
+        return Circle()
+            .fill(Color.white.opacity(alpha))
+            .frame(width: dotSize, height: dotSize)
+            .scaleEffect(scale)
     }
 }
 
