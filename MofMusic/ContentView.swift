@@ -4449,9 +4449,42 @@ struct PlaylistsView: View {
     @State private var selectedKeys: Set<String> = []
     @State private var foldedExpanded = false
     @AppStorage("foldedPlaylistKeys") private var foldedRaw = ""
-    // 排列：歌单列表页切两列大图（横屏四列），歌单名在图下，
-    // 照专辑展示页样子；选择记本机，下次打开还是这个排列
+    // 排列三种模式：列表（原行列表）/ 网格（两列大图，横屏
+    // 四列）/ 焦点（顶上封面大图贴顶横滑 + 下面歌单横排）。
+    // 选择记本机；老版本只记了网格开关，没记模式时按它迁移
     @AppStorage("playlistGridLayout") private var gridLayout = false
+    @AppStorage("playlistLayoutMode") private var layoutModeRaw = ""
+    @State private var focusPage = 0
+    private enum PlaylistLayoutMode: String, CaseIterable {
+        case list, grid, focus
+        var title: String {
+            switch self {
+            case .list: return "列表"
+            case .grid: return "网格"
+            case .focus: return "焦点"
+            }
+        }
+        var icon: String {
+            switch self {
+            case .list: return "list.bullet"
+            case .grid: return "square.grid.2x2"
+            case .focus: return "photo.on.rectangle.angled"
+            }
+        }
+    }
+    private var layoutMode: PlaylistLayoutMode {
+        if let mode = PlaylistLayoutMode(rawValue: layoutModeRaw) {
+            return mode
+        }
+        return gridLayout ? .grid : .list
+    }
+    private func setLayoutMode(_ mode: PlaylistLayoutMode) {
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
+            layoutModeRaw = mode.rawValue
+            gridLayout = mode == .grid
+            if mode == .focus { focusPage = 0 }
+        }
+    }
 
     private enum PlaylistDestination {
         case remote(PlaylistInfo)
@@ -4553,6 +4586,14 @@ struct PlaylistsView: View {
                 // List 自带顶部留白，会把大标题往下推，和其他页不在同一高度。
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
+                        if layoutMode == .focus {
+                            focusHero(visible: visible,
+                                      width: geo.size.width,
+                                      height: landscape
+                                          ? geo.size.height * 0.72
+                                          : geo.size.width * 1.02)
+                                .id("top")
+                        } else {
                         PageTitleRow(title: "歌单") {
                             withAnimation { proxy.scrollTo("top", anchor: .top) }
                         } menu: {
@@ -4566,46 +4607,37 @@ struct PlaylistsView: View {
                                     Color.clear.frame(
                                         width: 1, height: 40)
                                 } else {
-                                    GlassCircleMenu {
-                                        Button {
-                                            selecting = true
-                                            selectedKeys = []
-                                        } label: {
-                                            Label("选择", systemImage: "checkmark.circle")
-                                        }
-                                        Button {
-                                            withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
-                                                gridLayout.toggle()
-                                            }
-                                        } label: {
-                                            Label("排列", systemImage: gridLayout
-                                                  ? "checkmark"
-                                                  : "square.grid.2x2")
-                                        }
-                                        Button { showNew = true } label: {
-                                            Label("新建歌单", systemImage: "plus")
-                                        }
-                                        Button { showImport = true } label: {
-                                            Label("导入歌单", systemImage: "square.and.arrow.down")
-                                        }
-                                        Button { showExportAll = true } label: {
-                                            Label("导出全部歌单", systemImage: "square.and.arrow.up")
-                                        }
-                                    }
+                                    playlistMenu()
                                 }
                             }
                         }
+                        .padding(.horizontal, 16)
                         .id("top")
+                        }
                         ForEach(visible) { group in
-                            groupHead(group.title)
-                            if gridLayout {
-                                playlistGrid(group.items, cell: cell, cols: cols)
+                            if layoutMode == .focus {
+                                Text(group.title)
+                                    .font(.system(size: 24, weight: .heavy))
+                                    .foregroundStyle(G.ink)
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 16)
+                                    .padding(.top, 22).padding(.bottom, 12)
+                                focusRow(group.items,
+                                         cardW: min(168, geo.size.width * 0.44))
                             } else {
-                                groupCard {
-                                    ForEach(Array(group.items.enumerated()), id: \.offset) { i, item in
-                                        playlistEntry(item)
-                                        if i < group.items.count - 1 { rowDivider }
+                                groupHead(group.title)
+                                    .padding(.horizontal, 16)
+                                if layoutMode == .grid {
+                                    playlistGrid(group.items, cell: cell, cols: cols)
+                                        .padding(.horizontal, 16)
+                                } else {
+                                    groupCard {
+                                        ForEach(Array(group.items.enumerated()), id: \.offset) { i, item in
+                                            playlistEntry(item)
+                                            if i < group.items.count - 1 { rowDivider }
+                                        }
                                     }
+                                    .padding(.horizontal, 16)
                                 }
                             }
                         }
@@ -4642,7 +4674,12 @@ struct PlaylistsView: View {
                                 .buttonStyle(.plain)
                                 .accessibilityLabel(foldedExpanded ? "收起已折叠歌单" : "展开已折叠歌单")
                                 if foldedExpanded || selecting {
-                                    if gridLayout {
+                                    if layoutMode == .focus {
+                                        focusRow(folded,
+                                                 cardW: min(168, geo.size.width * 0.44),
+                                                 inset: 12)
+                                            .padding(.bottom, 12)
+                                    } else if layoutMode == .grid {
                                         playlistGrid(folded,
                                                      cell: cell - 24 / CGFloat(cols),
                                                      cols: cols)
@@ -4657,13 +4694,35 @@ struct PlaylistsView: View {
                                     }
                                 }
                             }
+                            .padding(.horizontal, 16)
                             .padding(.top, 22)
                         }
                         Color.clear.frame(height: 56)
                     }
-                    .padding(.horizontal, 16)
                 }
                 .background(G.bg)
+                // 焦点：顶上大图贴顶，滚到屏顶不留白边
+                .ignoresSafeArea(edges: layoutMode == .focus ? .top : [])
+                .overlay(alignment: .top) {
+                    if layoutMode == .focus && !selecting {
+                        HStack(alignment: .center) {
+                            Text("歌单")
+                                .font(.system(size: 34, weight: .heavy))
+                                .foregroundStyle(.white)
+                                .shadow(color: .black.opacity(0.45),
+                                        radius: 6, y: 2)
+                                .onTapGesture(count: 2) {
+                                    withAnimation {
+                                        proxy.scrollTo("top", anchor: .top)
+                                    }
+                                }
+                            Spacer()
+                            playlistMenu()
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.top, geo.safeAreaInsets.top + 6)
+                    }
+                }
                 .overlay(alignment: .topTrailing) {
                     if selecting {
                         HStack(spacing: 8) {
@@ -4695,7 +4754,9 @@ struct PlaylistsView: View {
                             .disabled(selectedKeys.isEmpty)
                             .accessibilityLabel(foldActionTitle)
                         }
-                        .padding(.top, 14).padding(.trailing, 16)
+                        .padding(.top, layoutMode == .focus
+                                 ? geo.safeAreaInsets.top + 6 : 14)
+                        .padding(.trailing, 16)
                     }
                 }
                 .toolbar(.hidden, for: .navigationBar)
@@ -4713,9 +4774,219 @@ struct PlaylistsView: View {
           }
         }
     }
+    /// 右上角菜单（标题行和焦点大图上共用一份）：
+    /// 排列展开三种模式，当前模式打勾
+    private func playlistMenu() -> some View {
+        GlassCircleMenu {
+            Button {
+                selecting = true
+                selectedKeys = []
+            } label: {
+                Label("选择", systemImage: "checkmark.circle")
+            }
+            Menu {
+                ForEach(PlaylistLayoutMode.allCases, id: \.rawValue) { mode in
+                    Button {
+                        setLayoutMode(mode)
+                    } label: {
+                        Label(mode.title,
+                              systemImage: layoutMode == mode
+                                  ? "checkmark" : mode.icon)
+                    }
+                }
+            } label: {
+                Label("排列", systemImage: layoutMode.icon)
+            }
+            Button { showNew = true } label: {
+                Label("新建歌单", systemImage: "plus")
+            }
+            Button { showImport = true } label: {
+                Label("导入歌单", systemImage: "square.and.arrow.down")
+            }
+            Button { showExportAll = true } label: {
+                Label("导出全部歌单", systemImage: "square.and.arrow.up")
+            }
+        }
+    }
+
+    // MARK: 焦点排列
+    // 顶上照艺人页：封面大图贴顶铺满宽、下沿渐变化进底色，
+    // 名字压在下半段。第一个默认「我喜欢的音乐」在最左，
+    // 向右滑（手指左滑翻页）是最近收藏进歌单的歌曲，
+    // 点歌曲直接播；下面依旧是歌单，按组横排大封面。
+    private struct FocusPage: Identifiable {
+        let id: String
+        let cover: String
+        var localCoverId: String? = nil
+        let title: String
+        let sub: String
+        var item: PlaylistEntryItem? = nil
+        var song: Song? = nil
+        var queue: [Song] = []
+        var queueIndex: Int = 0
+    }
+    /// 最近收藏进歌单的歌曲：收藏和各本地歌单都是新加的
+    /// 插在最前，账号我喜欢也是最近在前；合并去重取前面
+    private var recentCollectedSongs: [Song] {
+        var seen: Set<String> = []
+        var out: [Song] = []
+        let pools = [state.accountLikedSongs, state.favorites]
+            + state.localPlaylists.map { $0.songs }
+        for pool in pools {
+            for song in pool where seen.insert(song.key).inserted {
+                out.append(song)
+                if out.count >= 9 { return out }
+            }
+        }
+        return out
+    }
+    private func focusPages(visible: [PlaylistGroup]) -> [FocusPage] {
+        let items = visible.flatMap { $0.items }
+        // 第一个默认我喜欢的音乐；没有就拿第一个歌单顶上
+        let first = items.first { $0.name == "我喜欢的音乐" }
+            ?? items.first
+        var pages: [FocusPage] = []
+        if let first {
+            pages.append(FocusPage(
+                id: "pl|" + first.key, cover: first.cover,
+                localCoverId: first.localCoverId,
+                title: first.name, sub: first.sub, item: first))
+        }
+        let recent = recentCollectedSongs
+        for (i, song) in recent.enumerated() {
+            pages.append(FocusPage(
+                id: "song|" + song.key, cover: song.cover,
+                title: song.title, sub: song.artist,
+                song: song, queue: recent, queueIndex: i))
+        }
+        return pages
+    }
     @ViewBuilder
-    private func playlistEntry(_ item: PlaylistEntryItem,
-                               gridCell: CGFloat? = nil) -> some View {
+    private func focusHero(visible: [PlaylistGroup],
+                           width: CGFloat, height: CGFloat) -> some View {
+        let pages = focusPages(visible: visible)
+        if !pages.isEmpty {
+            VStack(spacing: 0) {
+                TabView(selection: $focusPage) {
+                    ForEach(Array(pages.enumerated()), id: \.element.id) { i, page in
+                        focusHeroPage(page, width: width, height: height)
+                            .tag(i)
+                    }
+                }
+                .tabViewStyle(.page(indexDisplayMode: .never))
+                .frame(width: width, height: height)
+                if pages.count > 1 {
+                    HStack(spacing: 7) {
+                        ForEach(pages.indices, id: \.self) { i in
+                            Capsule()
+                                .fill(i == focusPage
+                                      ? G.inkSoft : G.line)
+                                .frame(width: i == focusPage ? 18 : 6,
+                                       height: 6)
+                        }
+                    }
+                    .padding(.top, 14)
+                    .animation(.spring(response: 0.35,
+                                       dampingFraction: 0.9),
+                               value: focusPage)
+                }
+            }
+            .onChange(of: pages.count) { count in
+                if focusPage >= count { focusPage = max(0, count - 1) }
+            }
+        }
+    }
+    @ViewBuilder
+    private func focusHeroPage(_ page: FocusPage,
+                               width: CGFloat,
+                               height: CGFloat) -> some View {
+        let label = ZStack(alignment: .bottomLeading) {
+            LinearGradient(colors: [G.cardSoft, G.bg],
+                           startPoint: .top, endPoint: .bottom)
+                .frame(width: width, height: height)
+            Group {
+                if let localCoverId = page.localCoverId {
+                    LocalCoverImage(playlistId: localCoverId,
+                                    fallbackURL: page.cover,
+                                    size: max(width, height),
+                                    cornerRadius: 0)
+                } else {
+                    CoverImage(url: page.cover,
+                               size: max(width, height),
+                               cornerRadius: 0, onDark: true)
+                }
+            }
+            .frame(width: width, height: height)
+            .clipped()
+            HeroFade().frame(width: width, height: height)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(page.title)
+                    .font(.system(size: 34, weight: .heavy))
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.45),
+                            radius: 6, y: 2)
+                    .lineLimit(2)
+                Text(page.sub)
+                    .font(.system(size: 16))
+                    .foregroundStyle(.white.opacity(0.9))
+                    .shadow(color: .black.opacity(0.45),
+                            radius: 6, y: 2)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 22)
+            if selecting, let item = page.item {
+                Image(systemName: selectedKeys.contains(item.key)
+                      ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 28))
+                    .foregroundStyle(selectedKeys.contains(item.key)
+                                     ? G.blue : .white)
+                    .background(Circle().fill(G.bg.opacity(0.85)))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity,
+                           alignment: .bottomTrailing)
+                    .padding(16)
+            }
+        }
+        .frame(width: width, height: height)
+        .clipped()
+        .contentShape(Rectangle())
+        if let item = page.item {
+            playlistEntry(item) { label }
+        } else if let song = page.song {
+            Button {
+                if !selecting {
+                    state.player.play(songs: page.queue,
+                                      startAt: page.queueIndex)
+                    showPlayer = true
+                }
+            } label: { label }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(song.title)，\(song.artist)")
+        } else {
+            label
+        }
+    }
+    /// 焦点下面歌单横排：大封面、名字在图下，右边露下一张
+    private func focusRow(_ items: [PlaylistEntryItem],
+                          cardW: CGFloat,
+                          inset: CGFloat = 16) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(alignment: .top, spacing: 16) {
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    playlistEntry(item) {
+                        playlistGridCell(item, cell: cardW,
+                                         selecting: selecting)
+                    }
+                }
+            }
+            .padding(.horizontal, inset)
+        }
+    }
+
+    @ViewBuilder
+    private func playlistEntry<Label: View>(
+        _ item: PlaylistEntryItem,
+        @ViewBuilder label: () -> Label) -> some View {
         if selecting {
             Button {
                 if selectedKeys.contains(item.key) {
@@ -4724,7 +4995,7 @@ struct PlaylistsView: View {
                     selectedKeys.insert(item.key)
                 }
             } label: {
-                playlistEntryLabel(item, gridCell: gridCell, selecting: true)
+                label()
             }
             .buttonStyle(.plain)
             .accessibilityLabel("\(item.name)，\(selectedKeys.contains(item.key) ? "已选" : "未选")")
@@ -4734,7 +5005,7 @@ struct PlaylistsView: View {
                 NavigationLink {
                     RemotePlaylistView(playlist: pl, showPlayer: $showPlayer)
                 } label: {
-                    playlistEntryLabel(item, gridCell: gridCell)
+                    label()
                 }
                 .buttonStyle(.plain)
             case .local(let pl):
@@ -4742,13 +5013,21 @@ struct PlaylistsView: View {
                     LocalPlaylistDetailView(playlistId: pl.id,
                                             showPlayer: $showPlayer)
                 } label: {
-                    playlistEntryLabel(item, gridCell: gridCell)
+                    label()
                 }
                 .buttonStyle(.plain)
                 .contextMenu {
                     Button("删除歌单", role: .destructive) { deleteLocal(pl) }
                 }
             }
+        }
+    }
+    @ViewBuilder
+    private func playlistEntry(_ item: PlaylistEntryItem,
+                               gridCell: CGFloat? = nil) -> some View {
+        playlistEntry(item) {
+            playlistEntryLabel(item, gridCell: gridCell,
+                               selecting: selecting)
         }
     }
     @ViewBuilder
@@ -5446,14 +5725,13 @@ struct MineView: View {
                             NavigationLink {
                                 SettingsView()
                             } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "gearshape")
-                                        .font(.system(size: 15, weight: .medium))
-                                    Text("设置").font(.system(size: 14, weight: .medium))
-                                }
-                                .foregroundStyle(G.ink)
-                                .padding(.horizontal, 14).frame(height: 40)
-                                .glassCapsule()
+                                // 设置按钮只留齿轮，不写「设置」两字
+                                Image(systemName: "gearshape")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(G.ink)
+                                    .frame(width: 40, height: 40)
+                                    .glassCapsule()
+                                    .accessibilityLabel("设置")
                             }
                         }
                         .id("top")
