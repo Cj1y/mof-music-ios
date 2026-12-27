@@ -2131,13 +2131,9 @@ struct SwipeNextModifier: ViewModifier {
                         let target: CGFloat = (base
                             + v.predictedEndTranslation.width)
                             < -40 ? -98 : 0
-                        let releaseVelocity: CGFloat
-                        if #available(iOS 17.0, *) {
-                            releaseVelocity = v.velocity.width
-                        } else {
-                            releaseVelocity = v.predictedEndTranslation.width
-                                - v.translation.width
-                        }
+                        let releaseVelocity: CGFloat =
+                            (v.predictedEndTranslation.width
+                                - v.translation.width) * 4
                         let distance = max(abs(target - offset), 1)
                         withAnimation(.interpolatingSpring(
                             stiffness: 340, damping: 37,
@@ -12027,84 +12023,7 @@ struct LyricsView: View {
                             .contentShape(Rectangle())
                             .onTapGesture { onBlankTap() }
                         ForEach(Array(player.lyrics.enumerated()), id: \.offset) { i, line in
-                            let active = line.id == currentLineId
-                            let size: CGFloat = landscape ? (active ? 26 : 19)
-                                : active ? (minimal ? 30 : 29)
-                                : (minimal ? 23 : 21)
-                            // 点字跳转，点字旁空白唤醒/回封面（照网页）：
-                            // 文字只占实际宽度，行其余地方是空白热区
-                            WrapWidthLayout {
-                                VStack(alignment: state.lyricLeft ? .leading : .center, spacing: 3) {
-                                    if line.words.count > 1 {
-                                        // 有逐字一直用逐字视图，当前/非当前
-                                        // 只换 active：换句时切换视图类型会
-                                        // 交叉淡入淡出，部分字短暂消失
-                                        WordLyricText(line: line, size: size,
-                                                      weight: minimal ? .heavy : .bold,
-                                                      alignment: state.lyricLeft ? .leading : .center,
-                                                      active: active,
-                                                      dimOpacity: minimal ? 0.48 : 0.34,
-                                                      inactiveOpacity: minimal ? 0.48 : 0.38)
-                                    } else {
-                                        Text(line.text)
-                                            .font(.system(size: size,
-                                                          weight: minimal ? .heavy : .bold))
-                                            .multilineTextAlignment(state.lyricLeft ? .leading : .center)
-                                            .lineLimit(nil)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                    }
-                                    if player.showTranslation && !line.translation.isEmpty {
-                                        Text(line.translation)
-                                            .font(.system(size: size * 0.54, weight: .semibold))
-                                            // 翻译都用未播颜色
-                                            .foregroundStyle(.white.opacity(minimal ? 0.48 : 0.38))
-                                            .multilineTextAlignment(state.lyricLeft ? .leading : .center)
-                                            .lineLimit(nil)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                    }
-                                    if let gap = interlude(after: i) {
-                                        // 间奏三点：这句唱完到下一句
-                                        // 空 8 秒以上才有，位置固定
-                                        // 不随出现/消失顶动整列；
-                                        // 没到/唱过去时压暗，间奏里呼吸
-                                        LyricBreathingDots(
-                                            start: gap.start, end: gap.end)
-                                            .frame(height: 26)
-                                            .padding(.top, 4)
-                                    }
-                                }
-                                // 已播/未播照网页：经典 .38，极简 .48；当前句纯白
-                                .foregroundStyle(active ? .white : .white.opacity(minimal ? 0.48 : 0.38))
-                                // 字号不做动画（照网页）：放大过程里
-                                // 每帧重新折行，字会抽搐、部分短暂消失；
-                                // 换句字号直接到位，整列平滑滚动
-                                // 虚化照网页：按行在可视区的位置淡，
-                                // 手动滚动时字滚到上下边自己变淡，
-                                // 只变淡不用模糊（模糊会漏色边）
-                                .modifier(LyricFadeModifier(
-                                    anchorOffset: anchorOffset,
-                                    screenHeight: screenHeight,
-                                    viewportHeight: viewportHeight,
-                                    fallbackOpacity: fade(index: i),
-                                    scaleAnchor: state.lyricLeft
-                                        ? .leading : .center))
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    if !immersive { onInteract() }
-                                    player.seek(to: line.time)
-                                }
-                            }
-                            .padding(.vertical, 8)
-                            .padding(.leading, state.lyricLeft ? 14 : 10)
-                            .padding(.trailing, landscape ? 12 : 10)
-                            .frame(maxWidth: .infinity, minHeight: 62,
-                                   alignment: state.lyricLeft ? .leading : .center)
-                            .background {
-                                Color.clear
-                                    .contentShape(Rectangle())
-                                    .onTapGesture { onBlankTap() }
-                            }
-                            .id(line.id)
+                            lyricRow(i, line)
                         }
                         Color.clear.frame(height: 320)
                             .contentShape(Rectangle())
@@ -12221,6 +12140,87 @@ struct LyricsView: View {
                 // 横/竖分支重建，onAppear 会重新落锚点。
             }
         }
+    }
+    @ViewBuilder
+    private func lyricRow(_ i: Int, _ line: LyricLine) -> some View {
+        let active = line.id == currentLineId
+        let size: CGFloat = landscape ? (active ? 26 : 19)
+            : active ? (minimal ? 30 : 29)
+            : (minimal ? 23 : 21)
+        // 点字跳转，点字旁空白唤醒/回封面（照网页）：
+        // 文字只占实际宽度，行其余地方是空白热区
+        WrapWidthLayout {
+            VStack(alignment: state.lyricLeft ? .leading : .center, spacing: 3) {
+                if line.words.count > 1 {
+                    // 有逐字一直用逐字视图，当前/非当前
+                    // 只换 active：换句时切换视图类型会
+                    // 交叉淡入淡出，部分字短暂消失
+                    WordLyricText(line: line, size: size,
+                                  weight: minimal ? .heavy : .bold,
+                                  alignment: state.lyricLeft ? .leading : .center,
+                                  active: active,
+                                  dimOpacity: minimal ? 0.48 : 0.34,
+                                  inactiveOpacity: minimal ? 0.48 : 0.38)
+                } else {
+                    Text(line.text)
+                        .font(.system(size: size,
+                                      weight: minimal ? .heavy : .bold))
+                        .multilineTextAlignment(state.lyricLeft ? .leading : .center)
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if player.showTranslation && !line.translation.isEmpty {
+                    Text(line.translation)
+                        .font(.system(size: size * 0.54, weight: .semibold))
+                        // 翻译都用未播颜色
+                        .foregroundStyle(.white.opacity(minimal ? 0.48 : 0.38))
+                        .multilineTextAlignment(state.lyricLeft ? .leading : .center)
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let gap = interlude(after: i) {
+                    // 间奏三点：这句唱完到下一句
+                    // 空 8 秒以上才有，位置固定
+                    // 不随出现/消失顶动整列；
+                    // 没到/唱过去时压暗，间奏里呼吸
+                    LyricBreathingDots(
+                        start: gap.start, end: gap.end)
+                        .frame(height: 26)
+                        .padding(.top, 4)
+                }
+            }
+            // 已播/未播照网页：经典 .38，极简 .48；当前句纯白
+            .foregroundStyle(active ? .white : .white.opacity(minimal ? 0.48 : 0.38))
+            // 字号不做动画（照网页）：放大过程里
+            // 每帧重新折行，字会抽搐、部分短暂消失；
+            // 换句字号直接到位，整列平滑滚动
+            // 虚化照网页：按行在可视区的位置淡，
+            // 手动滚动时字滚到上下边自己变淡，
+            // 只变淡不用模糊（模糊会漏色边）
+            .modifier(LyricFadeModifier(
+                anchorOffset: anchorOffset,
+                screenHeight: screenHeight,
+                viewportHeight: viewportHeight,
+                fallbackOpacity: fade(index: i),
+                scaleAnchor: state.lyricLeft
+                    ? .leading : .center))
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if !immersive { onInteract() }
+                player.seek(to: line.time)
+            }
+        }
+        .padding(.vertical, 8)
+        .padding(.leading, state.lyricLeft ? 14 : 10)
+        .padding(.trailing, landscape ? 12 : 10)
+        .frame(maxWidth: .infinity, minHeight: 62,
+               alignment: state.lyricLeft ? .leading : .center)
+        .background {
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture { onBlankTap() }
+        }
+        .id(line.id)
     }
     /// 这句唱完到下一句的间奏：有逐字才知道这句何时
     /// 唱完，空 8 秒以上才算间奏；没逐字不编结束时间
