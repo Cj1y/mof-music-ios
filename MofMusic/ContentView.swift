@@ -4553,7 +4553,7 @@ struct PlaylistsView: View {
                     PlaylistEntryItem(
                         key: remoteKey(pl),
                         // 我喜欢的歌单封面自带大白爱心还糊，
-                        // 用第一首歌的高清封面，没爱心
+                        // 用第一首歌的高清大图，没爱心
                         cover: pl.liked
                             ? (state.accountLikedSongs.first?.cover
                                ?? pl.cover) : pl.cover,
