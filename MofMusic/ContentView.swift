@@ -6179,51 +6179,30 @@ struct SyncView: View {
 struct PlayPauseIcon: View {
     let isPlaying: Bool
     var size: CGFloat
-    /// 形变进度：0 是播放三角，1 是暂停两竖条。
-    /// 照 MelismaKit 播放/暂停形变细节自己写：三角
-    /// 左右两半分别长成两根竖条，弹簧走完落稳，
-    /// 不是两个图标硬切/交叉淡入。静止时尺寸位置
-    /// 和原来 SVG 一样（24 坐标系、圆角靠圆头描边）。
-    @State private var morph: Double = 0
     var body: some View {
         Canvas { ctx, sz in
             let s = sz.width / 24
-            let t = CGFloat(min(max(morph, 0), 1))
-            func mix(_ a: CGFloat, _ b: CGFloat) -> CGFloat {
-                (a + (b - a) * t) * s
-            }
-            // 左半：三角左半 -> 左竖条
-            // 右半：三角尖 -> 右竖条
-            let quads: [[CGPoint]] = [
-                [CGPoint(x: mix(7.9, 6.9), y: mix(6.0, 5.4)),
-                 CGPoint(x: mix(13.0, 9.3), y: mix(9.3, 5.4)),
-                 CGPoint(x: mix(13.0, 9.3), y: mix(14.7, 18.6)),
-                 CGPoint(x: mix(7.9, 6.9), y: mix(18.0, 18.6))],
-                [CGPoint(x: mix(13.0, 14.7), y: mix(9.3, 5.4)),
-                 CGPoint(x: mix(18.5, 17.1), y: mix(12.0, 5.4)),
-                 CGPoint(x: mix(18.5, 17.1), y: mix(12.0, 18.6)),
-                 CGPoint(x: mix(13.0, 14.7), y: mix(14.7, 18.6))],
-            ]
-            for quad in quads {
+            if isPlaying {
+                for x in [6.0, 13.8] {
+                    let r = CGRect(x: x * s, y: 4.5 * s, width: 4.2 * s, height: 15 * s)
+                    ctx.fill(Path(roundedRect: r, cornerRadius: 1.6 * s), with: .foreground)
+                }
+            } else {
                 var p = Path()
-                p.move(to: quad[0])
-                for point in quad.dropFirst() { p.addLine(to: point) }
+                p.move(to: CGPoint(x: 7 * s, y: 6.4 * s))
+                p.addQuadCurve(to: CGPoint(x: 9.2 * s, y: 5.1 * s),
+                               control: CGPoint(x: 7 * s, y: 3.9 * s))
+                p.addLine(to: CGPoint(x: 18.5 * s, y: 10.3 * s))
+                p.addQuadCurve(to: CGPoint(x: 18.5 * s, y: 13.7 * s),
+                               control: CGPoint(x: 20.5 * s, y: 12 * s))
+                p.addLine(to: CGPoint(x: 9.2 * s, y: 18.9 * s))
+                p.addQuadCurve(to: CGPoint(x: 7 * s, y: 17.6 * s),
+                               control: CGPoint(x: 7 * s, y: 20.1 * s))
                 p.closeSubpath()
                 ctx.fill(p, with: .foreground)
-                ctx.stroke(p, with: .foreground,
-                           style: StrokeStyle(lineWidth: 1.8 * s,
-                                              lineCap: .round,
-                                              lineJoin: .round))
             }
         }
         .frame(width: size, height: size)
-        .onAppear { morph = isPlaying ? 1 : 0 }
-        .onChange(of: isPlaying) { playing in
-            withAnimation(.spring(response: 0.34,
-                                  dampingFraction: 1)) {
-                morph = playing ? 1 : 0
-            }
-        }
     }
 }
 
