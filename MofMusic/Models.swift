@@ -381,10 +381,11 @@ struct LyricLine: Identifiable, Hashable, Codable {
 /// 按这里选的源重新匹配同一首。
 enum MusicSource {
     static let all = ["netease", "qq", "kugou", "qishui",
-                      "bodian", "apple"]
+                      "bodian", "apple", "spotify"]
     static let names = ["netease": "网易云", "qq": "QQ音乐",
                         "kugou": "酷狗", "qishui": "汽水",
                         "bodian": "波点", "apple": "Apple Music",
+                        "spotify": "Spotify",
                         "kuwo": "酷我"]
     static func name(_ source: String) -> String { names[source] ?? source }
     private static let key = "selectedMusicSources"
@@ -410,6 +411,14 @@ enum MusicSource {
         if !UserDefaults.standard.bool(forKey: appleKey) {
             UserDefaults.standard.set(true, forKey: appleKey)
             if !clean.contains("apple") { clean.append("apple") }
+            clean = all.filter { clean.contains($0) }
+        }
+        // Spotify 是后加的第七路：第一次见到默认开着，
+        // 她手动关掉后记下，不再加回。
+        let spotifyKey = "spotifySourceSeen"
+        if !UserDefaults.standard.bool(forKey: spotifyKey) {
+            UserDefaults.standard.set(true, forKey: spotifyKey)
+            if !clean.contains("spotify") { clean.append("spotify") }
             clean = all.filter { clean.contains($0) }
         }
         return clean.isEmpty ? all : clean
@@ -1301,7 +1310,7 @@ return ""
             async let legacy = qqSearch(q, offset: offset, timeout: timeout)
             let (d, l) = await (direct, legacy)
             return Array(cleanSearchResults(mergeSongs(d, l), query: q).prefix(30))
-        case "kugou", "qishui", "bodian", "apple":
+        case "kugou", "qishui", "bodian", "apple", "spotify":
             let hits = await ProviderAPI.search(source, q, offset: offset)
             return Array(cleanSearchResults(hits, query: q).prefix(30))
         case "kuwo":
@@ -1547,7 +1556,7 @@ return ""
 
     static func searchHome(source: String) async -> (chartName: String, chart: [Song], recommend: [Song]) {
         guard sourceEnabled(source) else { return ("排行", [], []) }
-        if ["kugou", "qishui", "bodian", "apple"].contains(source) {
+        if ["kugou", "qishui", "bodian", "apple", "spotify"].contains(source) {
             return await ProviderAPI.searchHome(source)
         }
         let d = await get("/api/search-home?source=\(source)")
@@ -2196,7 +2205,8 @@ return ""
         let artist = firstArtist(song)
         var lanes: [(String, String)] = []
         for src in enabledSources
-        where src != song.source && src != "kugou" && src != "apple" {
+        where src != song.source && src != "kugou" && src != "apple"
+            && src != "spotify" {
             lanes.append(("\(title) \(artist)", src))
         }
         guard !lanes.isEmpty else { return nil }
@@ -2503,7 +2513,12 @@ return ""
     private static func rawPlayURL(song: Song) async -> URL? {
         // Apple Music 没有音频地址，走系统播放器，
         // 不许落到网易云分支拿它的编号去问地址
-        if song.source == "apple" { return nil }
+        // Spotify 没有整首音频地址（官方只给 Premium
+        // 设备控制/试听），不拿 30 秒试听冒充整首：
+        // 回空，上层按严格同歌去其他已选源找同一首。
+        if song.source == "apple" || song.source == "spotify" {
+            return nil
+        }
         switch song.source {
         case "kugou", "qishui", "bodian":
             return await ProviderAPI.playURL(song)
@@ -7451,7 +7466,251 @@ enum AppleDirect {
     }
 }
 
-// MARK: 六平台统一入口（搜索/播放/歌词/歌单/收藏/登录）
+
+// MARK: Spotify（网页登录 sp_dc，歌单/喜欢/搜索/收藏）
+
+/// Spotify 没有公开整首播放地址：登录后同步歌单、
+/// 我喜欢、搜索、收藏写回；播放按严格同歌去其他
+/// 已选源找同一首原唱，不拿 30 秒试听冒充整首。
+/// 登录走官方网页，凭证 sp_dc 只存本机 Keychain，
+/// 换来的 access token 只放内存、过期自动重换。
+enum SpotifyDirect {
+    private static let ua =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        + "AppleWebKit/537.36 (KHTML, like Gecko) "
+        + "Chrome/134.0.0.0 Safari/537.36"
+    private static var tokenCache: [String: (String, Date)] = [:]
+    private static let tokenLock = NSLock()
+
+    private static func token(cookies: [String: String])
+        async -> String? {
+        guard let spdc = cookies["sp_dc"], !spdc.isEmpty
+        else { return nil }
+        tokenLock.lock()
+        if let hit = tokenCache[spdc], hit.1 > Date() {
+            tokenLock.unlock(); return hit.0
+        }
+        tokenLock.unlock()
+        var cookie = "sp_dc=\(spdc)"
+        if let key = cookies["sp_key"], !key.isEmpty {
+            cookie += "; sp_key=\(key)"
+        }
+        let r = await ProviderHTTP.json(
+            "https://open.spotify.com/get_access_token"
+            + "?reason=transport&productType=web_player",
+            headers: ["User-Agent": ua, "Cookie": cookie,
+                      "Referer": "https://open.spotify.com/"],
+            timeout: 10)
+        guard let obj = r?.0,
+              obj["isAnonymous"] as? Bool != true,
+              let value = obj["accessToken"] as? String,
+              !value.isEmpty else { return nil }
+        let expMs = PJSON.int64(obj["accessTokenExpirationTimestampMs"])
+        let exp = expMs > 0
+            ? Date(timeIntervalSince1970: Double(expMs) / 1000 - 120)
+            : Date().addingTimeInterval(1800)
+        tokenLock.lock(); tokenCache[spdc] = (value, exp)
+        tokenLock.unlock()
+        return value
+    }
+
+    private static func api(_ path: String,
+                            account: MusicAccount?,
+                            method: String = "GET",
+                            body: Data? = nil)
+        async -> [String: Any]? {
+        guard let account,
+              let value = await token(cookies: account.cookies)
+        else { return nil }
+        var headers = ["Authorization": "Bearer \(value)",
+                       "User-Agent": ua]
+        if body != nil {
+            headers["Content-Type"] = "application/json"
+        }
+        let r = await ProviderHTTP.json(
+            "https://api.spotify.com/v1" + path,
+            method: method, headers: headers, body: body,
+            timeout: 12)
+        if r?.1?.statusCode == 401 {
+            // token 被提前作废：清缓存重换一次
+            if let spdc = account.cookies["sp_dc"] {
+                tokenLock.lock(); tokenCache[spdc] = nil
+                tokenLock.unlock()
+            }
+            guard let fresh = await token(cookies: account.cookies)
+            else { return nil }
+            headers["Authorization"] = "Bearer \(fresh)"
+            return await ProviderHTTP.json(
+                "https://api.spotify.com/v1" + path,
+                method: method, headers: headers, body: body,
+                timeout: 12)?.0
+        }
+        return r?.0
+    }
+
+    static func account(cookies: [String: String])
+        async -> MusicAccount? {
+        let keep = cookies.filter {
+            ["sp_dc", "sp_key"].contains($0.key)
+        }
+        guard keep["sp_dc"] != nil else { return nil }
+        let probe = MusicAccount(
+            id: "spotify:probe", platform: "spotify",
+            userId: "", nickname: "", avatar: "", cookies: keep)
+        guard let me = await api("/me", account: probe),
+              !PJSON.str(me["id"]).isEmpty else { return nil }
+        let uid = PJSON.str(me["id"])
+        let images = PJSON.list(me["images"])
+        return MusicAccount(
+            id: "spotify:\(uid)", platform: "spotify",
+            userId: uid,
+            nickname: PJSON.str(me["display_name"]).isEmpty
+                ? "Spotify" : PJSON.str(me["display_name"]),
+            avatar: images.first.map { PJSON.str($0["url"]) } ?? "",
+            cookies: keep)
+    }
+
+    private static func song(_ track: [String: Any]) -> Song? {
+        let id = PJSON.str(track["id"])
+        let title = PJSON.str(track["name"])
+        guard !id.isEmpty, !title.isEmpty,
+              track["is_local"] as? Bool != true else { return nil }
+        let artists = PJSON.list(track["artists"])
+            .map { PJSON.str($0["name"]) }
+            .filter { !$0.isEmpty }.joined(separator: " / ")
+        let images = PJSON.list(PJSON.dict(track["album"])["images"])
+        // images 大到小排，取中间那张够清晰又不拖列表
+        let cover = images.count > 1
+            ? PJSON.str(images[1]["url"])
+            : (images.first.map { PJSON.str($0["url"]) } ?? "")
+        return Song(key: "spotify:\(id)", title: title,
+                    artist: artists,
+                    durationMs: PJSON.int(track["duration_ms"]),
+                    cover: cover, source: "spotify",
+                    remoteId: id)
+    }
+
+    private static func tracks(_ items: [[String: Any]]) -> [Song] {
+        items.compactMap { item in
+            song(PJSON.dict(item["track"]).isEmpty
+                 ? item : PJSON.dict(item["track"]))
+        }
+    }
+
+    static func search(_ q: String, offset: Int,
+                       account: MusicAccount?) async -> [Song] {
+        guard let account else { return [] }
+        let d = await api(
+            "/search?type=track&limit=30&offset=\(offset)"
+            + "&q=\(API.enc(q))", account: account)
+        return tracks(PJSON.list(
+            PJSON.dict(d?["tracks"])["items"]))
+    }
+
+    static func searchHome(account: MusicAccount?)
+        async -> (String, [Song], [Song]) {
+        guard let account else { return ("Spotify", [], []) }
+        async let recent = api(
+            "/me/player/recently-played?limit=30", account: account)
+        async let top = api(
+            "/me/top/tracks?limit=30&time_range=short_term",
+            account: account)
+        let (r, t) = await (recent, top)
+        var seen = Set<String>()
+        let recentSongs = tracks(PJSON.list(r?["items"]))
+            .filter { seen.insert($0.key).inserted }
+        let topSongs = tracks(PJSON.list(t?["items"]))
+        return ("最近播放", recentSongs, topSongs)
+    }
+
+    static func playlists(account: MusicAccount)
+        async -> [PlaylistInfo] {
+        var out: [PlaylistInfo] = []
+        // 我喜欢（Liked Songs）单独一份，排最前
+        if let liked = await api("/me/tracks?limit=1",
+                                 account: account) {
+            let total = PJSON.int(liked["total"])
+            let first = tracks(PJSON.list(liked["items"])).first
+            out.append(PlaylistInfo(
+                id: PUtil.stableId("spotify:liked"),
+                name: "我喜欢的音乐", cover: first?.cover ?? "",
+                count: total, liked: true, source: "spotify",
+                remoteId: "spotify-liked",
+                accountId: account.id, subtitle: "Spotify"))
+        }
+        var offset = 0
+        while offset < 500 {
+            guard let d = await api(
+                "/me/playlists?limit=50&offset=\(offset)",
+                account: account) else { break }
+            let items = PJSON.list(d["items"])
+            if items.isEmpty { break }
+            for item in items {
+                let rid = PJSON.str(item["id"])
+                guard !rid.isEmpty else { continue }
+                let images = PJSON.list(item["images"])
+                out.append(PlaylistInfo(
+                    id: PUtil.stableId("spotify:" + rid),
+                    name: PJSON.str(item["name"]),
+                    cover: images.first.map {
+                        PJSON.str($0["url"]) } ?? "",
+                    count: PJSON.int(
+                        PJSON.dict(item["tracks"])["total"]),
+                    liked: false, source: "spotify",
+                    remoteId: rid, accountId: account.id,
+                    subtitle: "Spotify"))
+            }
+            if items.count < 50 { break }
+            offset += 50
+        }
+        return out
+    }
+
+    static func playlistSongs(account: MusicAccount,
+                              playlist: PlaylistInfo)
+        async -> [Song] {
+        guard let rid = playlist.remoteId else { return [] }
+        var out: [Song] = []
+        var seen = Set<String>()
+        var offset = 0
+        while offset < 5000 {
+            let path = rid == "spotify-liked"
+                ? "/me/tracks?limit=50&offset=\(offset)"
+                : "/playlists/\(rid)/tracks?limit=100"
+                  + "&offset=\(offset)"
+            guard let d = await api(path, account: account)
+            else { break }
+            let items = PJSON.list(d["items"])
+            if items.isEmpty { break }
+            for s in tracks(items)
+            where seen.insert(s.key).inserted {
+                out.append(s)
+            }
+            let page = rid == "spotify-liked" ? 50 : 100
+            if items.count < page { break }
+            offset += page
+        }
+        return out
+    }
+
+    static func setLiked(account: MusicAccount, song: Song,
+                         liked: Bool) async -> Bool {
+        guard !song.remoteId.isEmpty,
+              let value = await token(cookies: account.cookies)
+        else { return false }
+        // 成功回 200 空体，看状态码不看字典
+        let r = await ProviderHTTP.request(
+            "https://api.spotify.com/v1/me/tracks"
+            + "?ids=\(API.enc(song.remoteId))",
+            method: liked ? "PUT" : "DELETE",
+            headers: ["Authorization": "Bearer \(value)",
+                      "User-Agent": ua],
+            timeout: 10)
+        return (r?.1?.statusCode ?? 0) / 100 == 2
+    }
+}
+
+// MARK: 七平台统一入口（搜索/播放/歌词/歌单/收藏/登录）
 
 enum ProviderAPI {
     static func search(_ source: String, _ q: String,
@@ -7466,6 +7725,9 @@ enum ProviderAPI {
             return await BodianDirect.search(q, offset: offset, account: account)
         case "apple":
             return await AppleDirect.search(q, offset: offset)
+        case "spotify":
+            return await SpotifyDirect.search(q, offset: offset,
+                                              account: account)
         default:
             return []
         }
@@ -7482,6 +7744,8 @@ enum ProviderAPI {
             return await BodianDirect.searchHome(account: account)
         case "apple":
             return await AppleDirect.searchHome()
+        case "spotify":
+            return await SpotifyDirect.searchHome(account: account)
         default:
             return ("", [], [])
         }
@@ -7515,6 +7779,8 @@ enum ProviderAPI {
         case "qishui": return await QishuiDirect.playlists(account: account)
         case "bodian": return await BodianDirect.playlists(account: account)
         case "apple": return await AppleDirect.playlists(account: account)
+        case "spotify":
+            return await SpotifyDirect.playlists(account: account)
         default: return []
         }
     }
@@ -7538,6 +7804,9 @@ enum ProviderAPI {
                 account: account, playlist: playlist)
         case "apple":
             return await AppleDirect.playlistSongs(playlist: playlist)
+        case "spotify":
+            return await SpotifyDirect.playlistSongs(
+                account: account, playlist: playlist)
         default:
             return []
         }
@@ -7562,6 +7831,9 @@ enum ProviderAPI {
         case "bodian":
             return await BodianDirect.setLiked(
                 account: account, song: song, liked: liked)
+        case "spotify":
+            return await SpotifyDirect.setLiked(
+                account: account, song: song, liked: liked)
         default:
             return false
         }
@@ -7575,6 +7847,8 @@ enum ProviderAPI {
         case "kugou": return await KugouDirect.account(cookies: cookies)
         case "qishui": return await QishuiDirect.account(cookies: cookies)
         case "bodian": return await BodianDirect.account(cookies: cookies)
+        case "spotify":
+            return await SpotifyDirect.account(cookies: cookies)
         default: return nil
         }
     }
@@ -7587,6 +7861,7 @@ enum ProviderAPI {
         case "qishui": return ["扫码登录", "短信登录", "网页登录", "Cookie 登录"]
         case "bodian": return ["扫码登录", "Cookie 登录"]
         case "apple": return ["授权同步"]
+        case "spotify": return ["网页登录", "Cookie 登录"]
         default: return []
         }
     }

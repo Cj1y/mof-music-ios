@@ -5805,7 +5805,7 @@ struct MineView: View {
                                     .foregroundStyle(G.ink).lineLimit(1)
                                 Text(state.activeAccount.map {
                                     MusicSource.name($0.platform)
-                                } ?? "网易云 / QQ / 酷狗 / 汽水 / 波点")
+                                } ?? "网易云 / QQ / 酷狗 / 汽水 / 波点 / Spotify")
                                     .font(.system(size: 13)).foregroundStyle(G.inkSoft)
                             }
                             Spacer()
@@ -13851,7 +13851,8 @@ enum VoiceCommand {
         ("网易云", "netease"), ("QQ音乐", "qq"), ("QQ", "qq"),
         ("酷狗", "kugou"), ("汽水", "qishui"), ("波点", "bodian"),
         ("Apple Music", "apple"), ("苹果音乐", "apple"),
-        ("苹果", "apple")]
+        ("苹果", "apple"), ("Spotify", "spotify"),
+        ("spotify", "spotify")]
 
     /// 音源开关/只用某源/全部音源
     private static func sourceCommand(_ cmd: String) -> Bool {
@@ -15626,6 +15627,9 @@ struct WebLoginView: UIViewRepresentable {
                         case "qishui":
                             ok = domain == "qishui.com"
                                 || domain.hasSuffix(".qishui.com")
+                        case "spotify":
+                            ok = domain == "spotify.com"
+                                || domain.hasSuffix(".spotify.com")
                         default:
                             ok = false
                         }
@@ -15641,6 +15645,8 @@ struct WebLoginView: UIViewRepresentable {
                     case "qishui":
                         ready = jar["sessionid"] != nil
                             || jar["sessionid_ss"] != nil
+                    case "spotify":
+                        ready = jar["sp_dc"] != nil
                     default: ready = false
                     }
                     if ready {
@@ -15677,6 +15683,9 @@ struct WebLoginView: UIViewRepresentable {
         case "netease": address = "https://music.163.com/m/login"
         case "qq": address = "https://y.qq.com/n/ryqq/profile"
         case "qishui": address = "https://www.qishui.com/"
+        case "spotify":
+            address = "https://accounts.spotify.com/login"
+                + "?continue=https%3A%2F%2Fopen.spotify.com%2F"
         default: address = "about:blank"
         }
         if let url = URL(string: address) {
