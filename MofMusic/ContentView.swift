@@ -2270,7 +2270,7 @@ struct SongCardList: View {
     @State private var downloadedKeys: Set<String> = []
     @State private var favSong: Song? = nil
     @State private var openSwipeRow: Int? = nil
-    /// 真行窗口：只建当前附近约两百行，其余用等高空位顶。
+    /// 真行窗口（滚动与回弹独立同时跑）：只建当前附近约两百行，其余用等高空位顶。
     /// 病根在这里：SongCardList 是外层 LazyVStack 里的一个
     /// 子视图，懒加载只对直接子视图生效，整单 1000 首行
     /// （每行手势+长按菜单+通知订阅+弹窗+两个任务）全建
