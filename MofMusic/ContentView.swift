@@ -4449,6 +4449,8 @@ struct PlaylistsView: View {
     @State private var selectedKeys: Set<String> = []
     @State private var foldedExpanded = false
     @AppStorage("foldedPlaylistKeys") private var foldedRaw = ""
+    // 长按置顶的歌单（最近置顶在前），存本机
+    @AppStorage("pinnedPlaylistKeys") private var pinnedRaw = ""
     // 排列三种模式：列表（原行列表）/ 网格（两列大图，横屏
     // 四列）/ 焦点（顶上封面大图贴顶横滑 + 下面歌单横排）。
     // 选择记本机；老版本只记了网格开关，没记模式时按它迁移
@@ -4508,6 +4510,30 @@ struct PlaylistsView: View {
     private var foldedKeys: Set<String> {
         Set(foldedRaw.split(separator: "\n").map(String.init))
     }
+    private var pinnedKeys: [String] {
+        pinnedRaw.split(separator: "\n").map(String.init)
+    }
+    private func pinSorted(_ items: [PlaylistEntryItem])
+        -> [PlaylistEntryItem] {
+        let order = pinnedKeys
+        guard !order.isEmpty else { return items }
+        return items.enumerated().sorted { a, b in
+            let pa = order.firstIndex(of: a.element.key) ?? Int.max
+            let pb = order.firstIndex(of: b.element.key) ?? Int.max
+            return pa != pb ? pa < pb : a.offset < b.offset
+        }.map(\.element)
+    }
+    private func togglePin(_ item: PlaylistEntryItem) {
+        var next = pinnedKeys
+        if let i = next.firstIndex(of: item.key) {
+            next.remove(at: i)
+        } else {
+            next.insert(item.key, at: 0)
+        }
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
+            pinnedRaw = next.joined(separator: "\n")
+        }
+    }
     private func remoteKey(_ pl: PlaylistInfo) -> String {
         "remote|\(pl.source ?? "netease")|\(pl.remoteId ?? String(pl.id))"
     }
@@ -4548,7 +4574,10 @@ struct PlaylistsView: View {
                     sub: "\(state.isSynced ? "已同步" : "未同步") · \(pl.songs.count) 首",
                     destination: .local(pl))
             }))
-        return groups
+        // 置顶的排到本组最前
+        return groups.map {
+            PlaylistGroup(title: $0.title, items: pinSorted($0.items))
+        }
     }
     private func visibleGroups(
         from groups: [PlaylistGroup]) -> [PlaylistGroup] {
@@ -4706,21 +4735,13 @@ struct PlaylistsView: View {
                 .overlay(alignment: .top) {
                     if layoutMode == .focus && !selecting {
                         HStack(alignment: .center) {
-                            Text("歌单")
-                                .font(.system(size: 34, weight: .heavy))
-                                .foregroundStyle(.white)
-                                .shadow(color: .black.opacity(0.45),
-                                        radius: 6, y: 2)
-                                .onTapGesture(count: 2) {
-                                    withAnimation {
-                                        proxy.scrollTo("top", anchor: .top)
-                                    }
-                                }
                             Spacer()
                             playlistMenu()
                         }
                         .padding(.horizontal, 16)
-                        .padding(.top, geo.safeAreaInsets.top + 6)
+                        // overlay 本身已在安全区下，再加 safeAreaInsets
+                        // 会把更多按钮往下推一截
+                        .padding(.top, 6)
                     }
                 }
                 .overlay(alignment: .topTrailing) {
@@ -4754,8 +4775,7 @@ struct PlaylistsView: View {
                             .disabled(selectedKeys.isEmpty)
                             .accessibilityLabel(foldActionTitle)
                         }
-                        .padding(.top, layoutMode == .focus
-                                 ? geo.safeAreaInsets.top + 6 : 14)
+                        .padding(.top, layoutMode == .focus ? 6 : 14)
                         .padding(.trailing, 16)
                     }
                 }
@@ -4835,7 +4855,7 @@ struct PlaylistsView: View {
         for pool in pools {
             for song in pool where seen.insert(song.key).inserted {
                 out.append(song)
-                if out.count >= 9 { return out }
+                if out.count >= 3 { return out }
             }
         }
         return out
@@ -4850,7 +4870,10 @@ struct PlaylistsView: View {
             pages.append(FocusPage(
                 id: "pl|" + first.key, cover: first.cover,
                 localCoverId: first.localCoverId,
-                title: first.name, sub: first.sub, item: first))
+                title: first.name,
+                // 我喜欢的音乐下面不显示 xxx 首
+                sub: first.name == "我喜欢的音乐" ? "" : first.sub,
+                item: first))
         }
         let recent = recentCollectedSongs
         for (i, song) in recent.enumerated() {
@@ -4926,12 +4949,14 @@ struct PlaylistsView: View {
                     .shadow(color: .black.opacity(0.45),
                             radius: 6, y: 2)
                     .lineLimit(2)
+                if !page.sub.isEmpty {
                 Text(page.sub)
                     .font(.system(size: 16))
                     .foregroundStyle(.white.opacity(0.9))
                     .shadow(color: .black.opacity(0.45),
                             radius: 6, y: 2)
                     .lineLimit(1)
+                }
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 22)
@@ -5008,6 +5033,14 @@ struct PlaylistsView: View {
                     label()
                 }
                 .buttonStyle(.plain)
+                .contextMenu {
+                    Button(pinnedKeys.contains(item.key)
+                           ? "取消置顶" : "置顶",
+                           systemImage: pinnedKeys.contains(item.key)
+                               ? "pin.slash" : "pin") {
+                        togglePin(item)
+                    }
+                }
             case .local(let pl):
                 NavigationLink {
                     LocalPlaylistDetailView(playlistId: pl.id,
@@ -5017,6 +5050,12 @@ struct PlaylistsView: View {
                 }
                 .buttonStyle(.plain)
                 .contextMenu {
+                    Button(pinnedKeys.contains(item.key)
+                           ? "取消置顶" : "置顶",
+                           systemImage: pinnedKeys.contains(item.key)
+                               ? "pin.slash" : "pin") {
+                        togglePin(item)
+                    }
                     Button("删除歌单", role: .destructive) { deleteLocal(pl) }
                 }
             }
@@ -5115,6 +5154,8 @@ struct PlaylistsView: View {
         var next = foldedKeys
         next.remove("local|\(pl.id)")
         foldedRaw = next.sorted().joined(separator: "\n")
+        pinnedRaw = pinnedKeys.filter { $0 != "local|\(pl.id)" }
+            .joined(separator: "\n")
         state.persist(); state.pushCloud()
     }
     private func groupHead(_ title: String) -> some View {
