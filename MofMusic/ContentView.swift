@@ -11645,6 +11645,7 @@ struct LyricBreathingDots: View {
             anchorDate = Date()
         }
     }
+    // 单颗点拆出来标注类型，免得整表达式类型推断超时
     private func dot(index i: Int, progress: Double,
                      phase: Double) -> some View {
         let fill: Double = min(max(progress * 3 - Double(i), 0), 1)
