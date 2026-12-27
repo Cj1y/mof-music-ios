@@ -1992,231 +1992,11 @@ private func neteaseAlbum(songId: String,
 /// 系统只建屏幕上那十几行，滑到哪建到哪；不再先摆 48 首
 /// 再后台每 400 毫秒补 160 首反复重排整列，也不用等高
 /// 空位和几万 pt 高的 clipShape/描边层拖合成。
-/// 歌单内歌曲左滑：露出「下一首播放」按钮（插队）。
-/// LazyVStack 没有系统 swipeActions，自己跟手拖，
-/// 横向拖动才动，竖滑列表不受影响。
-private struct ClipWhenActive: ViewModifier {
-    let active: Bool
-    @ViewBuilder func body(content: Content) -> some View {
-        if active { content.clipped() } else { content }
-    }
-}
-
-struct SwipeNextModifier: ViewModifier {
-    let enabled: Bool
-    let rowID: Int
-    @Binding var openRowID: Int?
-    let action: () -> Void
-    @State private var offset: CGFloat = 0
-    @State private var base: CGFloat = 0
-    /// 拖动方向锁：0 未定、1 横滑、2 上下滑。
-    /// 上下滑优先：一旦判定上下，整单照常滚动，
-    /// 这行跟着滚同时回弹隐藏按钮，不抢滚动。
-    @State private var dragAxis = 0
-    /// 按钮出现进度：左滑过一小段才整颗淡入放大，
-    /// 回弹收起时整颗淡出缩小。按钮在歌曲行上面一层，
-    /// 不被行白底盖住，出现消失都不切字。
-    private var reveal: CGFloat {
-        min(1, max(0, (-offset - 14) / 52))
-    }
-    func body(content: Content) -> some View {
-        if !enabled {
-            content
-        } else {
-            ZStack(alignment: .trailing) {
-                content
-                    // 行底色随回弹进度渐隐：以前 offset 到 0
-                    // 那一帧从卡片色硬切透明，结尾闪一下；
-                    // 现在快归位时底色已经淡没，撤不撤都一样
-                    .background(G.card.opacity(
-                        Double(min(1, max(0, -offset / 28)))))
-                    .offset(x: offset)
-                if offset != 0 {
-                Button {
-                    action()
-                    // 临界阻尼收尾：不过冲到原位右边再弹回，
-                    // 结尾不闪一下
-                    withAnimation(.spring(response: 0.3,
-                                          dampingFraction: 1)) {
-                        offset = 0
-                        base = 0
-                    }
-                    if openRowID == rowID { openRowID = nil }
-                } label: {
-                    // 自设计胶囊按钮：左滑跟手露出，图标在圆里
-                    HStack(spacing: 6) {
-                        Image(systemName: "forward.end.fill")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(G.blue)
-                            .frame(width: 22, height: 22)
-                            .background(Circle().fill(.white))
-                        Text("下一首")
-                            .font(.system(size: 13, weight: .semibold))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true,
-                                       vertical: false)
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .frame(width: 92, height: 44)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(LinearGradient(
-                                colors: [G.blue,
-                                         Color(red: 0.35, green: 0.34,
-                                               blue: 0.95)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing))
-                            .shadow(color: G.blue.opacity(0.18),
-                                    radius: 4, y: 2))
-                    .scaleEffect(0.82 + 0.18 * reveal,
-                                 anchor: .trailing)
-                    .opacity(reveal)
-                    .padding(.trailing, 6)
-                }
-                .buttonStyle(.plain)
-                .allowsHitTesting(offset < -40)
-                .accessibilityHidden(offset >= -40)
-                }
-            }
-            .modifier(ClipWhenActive(active: offset != 0))
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 14)
-                    .onChanged { v in
-                        // 其他输入立即响应：别行一有拖动，
-                        // 打开那行马上回弹隐藏，不等滚动判定
-                        if let open = openRowID, open != rowID {
-                            openRowID = nil
-                        }
-                        if dragAxis == 2 { return }
-                        if dragAxis == 0 {
-                            // 横向明显占优才锁横滑，不然一律
-                            // 让给上下滚动：斜着起手时旧判定
-                            // 容易误锁横滑，列表就滑不动
-                            if abs(v.translation.width)
-                                < abs(v.translation.height) * 1.2 {
-                                dragAxis = 2
-                                if offset != 0 {
-                                    withAnimation(.spring(
-                                        response: 0.4,
-                                        dampingFraction: 1)) {
-                                        offset = 0
-                                        base = 0
-                                    }
-                                    if openRowID == rowID {
-                                        openRowID = nil
-                                    }
-                                }
-                                return
-                            }
-                            dragAxis = 1
-                        }
-                        // 拉过按钮位有橡皮筋阻力，不硬顶在
-                        // -98 停住；机制不变，还是跟手左滑
-                        let raw = base + v.translation.width
-                        if raw < -98 {
-                            // 橡皮筋越拉阻力越大，不线性打折
-                            let over = -(raw + 98)
-                            offset = -98 - (over * 98 * 0.55)
-                                / (98 + 0.55 * over)
-                        } else {
-                            offset = min(0, raw)
-                        }
-                        if offset < 0, openRowID != rowID {
-                            openRowID = rowID
-                        }
-                    }
-                    .onEnded { v in
-                        defer { dragAxis = 0 }
-                        guard dragAxis == 1 else { return }
-                        // 松手看速度：轻甩一下也打开，
-                        // 往右甩就收起，不只看拖了多远；
-                        // 弹簧继承手指速度，拖和动画之间
-                        // 没有接缝。临界阻尼不过冲不闪
-                        let target: CGFloat = (base
-                            + v.predictedEndTranslation.width)
-                            < -40 ? -98 : 0
-                        let releaseVelocity: CGFloat =
-                            (v.predictedEndTranslation.width
-                                - v.translation.width) * 4
-                        let distance = max(abs(target - offset), 1)
-                        withAnimation(.interpolatingSpring(
-                            stiffness: 340, damping: 37,
-                            initialVelocity: Double(
-                                releaseVelocity / distance))) {
-                            offset = target
-                            base = target
-                        }
-                        let newOpen: Int? = target == 0 ? nil : rowID
-                        if openRowID != newOpen {
-                            openRowID = newOpen
-                        }
-                    })
-            .onChange(of: openRowID) { newValue in
-                // 同一时间只开一首：别的行左滑，这行慢慢往右回弹收起
-                if newValue != rowID && offset != 0 {
-                    withAnimation(.spring(response: 0.6,
-                                          dampingFraction: 1)) {
-                        offset = 0
-                        base = 0
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// 其他输入自动折叠：照左滑另一首同一机制——
-/// 把 openRowID 清掉，打开那行自己慢慢往右回弹。
-/// 触发挂在真正的 ScrollView 上（以前挂在列表内容上
-/// 收不到滚动，所以滑起来不折叠）。不加遮罩，
-/// 遮罩会抢手势害滑动失灵。回弹跟着列表滚动一起跑。
 extension Notification.Name {
-    static let mofCloseSwipeNext =
-        Notification.Name("MofCloseSwipeNext")
     /// 定位当前歌：先把列表窗口挪到那首附近再滚动，
     /// 窗口外没有真行，scrollTo 找不到目标
     static let mofLocateSongRow =
         Notification.Name("MofLocateSongRow")
-}
-
-private final class SwipeScrollCloseBox {
-    var lastY: CGFloat? = nil
-    var posted = false
-}
-
-struct SwipeNextScrollCloseModifier: ViewModifier {
-    @State private var box = SwipeScrollCloseBox()
-    @ViewBuilder func body(content: Content) -> some View {
-        if #available(iOS 18.0, *) {
-            content
-                .onScrollPhaseChange { _, phase in
-                    if phase == .idle {
-                        box.posted = false
-                    } else if !box.posted {
-                        // 一开始滑就触发，不等滚过一段
-                        box.posted = true
-                        NotificationCenter.default.post(
-                            name: .mofCloseSwipeNext,
-                            object: nil)
-                    }
-                }
-                .onScrollGeometryChange(
-                    for: CGFloat.self,
-                    of: { $0.contentOffset.y }) { _, newY in
-                    let last = box.lastY
-                    box.lastY = newY
-                    guard let last, !box.posted,
-                          abs(newY - last) > 0.5 else { return }
-                    box.posted = true
-                    NotificationCenter.default.post(
-                        name: .mofCloseSwipeNext,
-                        object: nil)
-                }
-        } else {
-            content
-        }
-    }
 }
 
 /// 卡片背景一段：首行上圆角、末行下圆角、中间直边，
@@ -2262,21 +2042,17 @@ struct SongCardList: View {
     @EnvironmentObject var player: Player
     let songs: [Song]
     var numbered = false
-    /// 歌单内列表：长按多出下一首播放/分享，左滑出下一首播放
+    /// 歌单内列表：长按多出下一首播放/分享
     var playlistMenu = false
     @Binding var showPlayer: Bool
     var onTapIndex: ((Int) -> Void)? = nil
     var onLastAppear: (() -> Void)? = nil
     @State private var downloadedKeys: Set<String> = []
     @State private var favSong: Song? = nil
-    @State private var openSwipeRow: Int? = nil
-    /// 真行窗口（滚动与回弹独立同时跑）：只建当前附近约两百行，其余用等高空位顶。
-    /// 病根在这里：SongCardList 是外层 LazyVStack 里的一个
-    /// 子视图，懒加载只对直接子视图生效，整单 1000 首行
-    /// （每行手势+长按菜单+通知订阅+弹窗+两个任务）全建
-    /// 出来；左滑打开状态是整单共享的 @State，一变就整单
-    /// 重算，打开按钮后一滑列表就冻住。窗口化后真行最多
-    /// 两百多，打开/回弹/滚动触发的重算只涉及窗口内行。
+    /// 真行窗口：只建当前附近约两百行，其余用等高空位顶。
+    /// SongCardList 是外层 LazyVStack 里的一个子视图，懒加载
+    /// 只对直接子视图生效，整单 1000 首行全建出来会拖住滚动；
+    /// 窗口化后真行最多两百多，滚动重算只涉及窗口内行。
     @State private var winLow = 0
     @State private var winHigh = 90
     private var rowH: CGFloat { numbered ? 54 : 68 }
@@ -2305,12 +2081,6 @@ struct SongCardList: View {
                     .padding(.bottom,
                              i == count - 1 ? 6 : 0)
                     .onTapGesture {
-                        // 左滑开着时点任何一首：先回弹隐藏，
-                        // 这一下不点歌，免得误触
-                        if openSwipeRow != nil {
-                            openSwipeRow = nil
-                            return
-                        }
                         if let onTapIndex { onTapIndex(i) }
                         else {
                             player.play(songs: songs, startAt: i)
@@ -2348,11 +2118,6 @@ struct SongCardList: View {
                             }
                         }
                     }
-                    .modifier(SwipeNextModifier(
-                        enabled: playlistMenu, rowID: i,
-                        openRowID: $openSwipeRow) {
-                        player.playNext(song)
-                    })
                     .background(
                         CardSegmentShape(
                             top: i == 0,
@@ -2363,17 +2128,6 @@ struct SongCardList: View {
             if hi < count {
                 Color.clear.frame(
                     height: CGFloat(count - hi) * rowH + 6)
-            }
-        }
-        // 其他输入（滑动整个列表等）自动折叠：整单只订阅
-        // 一份。以前每行一份 onReceive，1000 行一起收到、
-        // 一起改共享状态，滚动第一下就冻住。照左滑另一首
-        // 同一机制：清掉打开行，它自己慢慢往右回弹归位，
-        // 跟着列表滚动跑；右滑归位、左滑其他歌曲归位不变
-        .onReceive(NotificationCenter.default.publisher(
-            for: .mofCloseSwipeNext)) { _ in
-            if playlistMenu, openSwipeRow != nil {
-                openSwipeRow = nil
             }
         }
         .onReceive(NotificationCenter.default.publisher(
@@ -2410,11 +2164,10 @@ struct SongCardList: View {
                 downloadedKeys = found
             }
         }
-        // 换了一单/搜索过滤换了开头：窗口回顶部、关左滑
+        // 换了一单/搜索过滤换了开头：窗口回顶部
         .onChange(of: songs.first?.key) { _ in
             winLow = 0
             winHigh = 90
-            if openSwipeRow != nil { openSwipeRow = nil }
         }
     }
 
@@ -4569,8 +4322,6 @@ struct SongListView: View {
         .ignoresSafeArea(edges: .top)
         // 歌单内搜索：滑动列表就收起输入法
         .scrollDismissesKeyboard(.immediately)
-        // 滑动等其他输入：左滑打开的下一首自动回弹折叠
-        .modifier(SwipeNextScrollCloseModifier())
         // 定位钮位置固定：按屏底算位置，播放控件展开/折叠
         // 安全区变高变低都不跟着上下跳
         .overlay {
