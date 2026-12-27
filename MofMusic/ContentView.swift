@@ -1999,44 +1999,6 @@ extension Notification.Name {
         Notification.Name("MofLocateSongRow")
 }
 
-/// 卡片背景一段：首行上圆角、末行下圆角、中间直边，
-/// 拼起来还是原来一整张圆角卡。以前整单一张几万 pt 高
-/// 的圆角矩形垫底，滑动时大图层分块重画；现在每行
-/// 只画自己那一段，滑到哪画到哪。
-private struct CardSegmentShape: Shape {
-    let top: Bool
-    let bottom: Bool
-    func path(in rect: CGRect) -> Path {
-        let r: CGFloat = 20
-        var p = Path()
-        let x0 = rect.minX, x1 = rect.maxX
-        let y0 = rect.minY, y1 = rect.maxY
-        p.move(to: CGPoint(x: x0 + (top ? r : 0), y: y0))
-        p.addLine(to: CGPoint(x: x1 - (top ? r : 0), y: y0))
-        if top {
-            p.addQuadCurve(to: CGPoint(x: x1, y: y0 + r),
-                           control: CGPoint(x: x1, y: y0))
-        }
-        p.addLine(to: CGPoint(x: x1, y: y1 - (bottom ? r : 0)))
-        if bottom {
-            p.addQuadCurve(to: CGPoint(x: x1 - r, y: y1),
-                           control: CGPoint(x: x1, y: y1))
-        }
-        p.addLine(to: CGPoint(x: x0 + (bottom ? r : 0), y: y1))
-        if bottom {
-            p.addQuadCurve(to: CGPoint(x: x0, y: y1 - r),
-                           control: CGPoint(x: x0, y: y1))
-        }
-        p.addLine(to: CGPoint(x: x0, y: y0 + (top ? r : 0)))
-        if top {
-            p.addQuadCurve(to: CGPoint(x: x0 + r, y: y0),
-                           control: CGPoint(x: x0, y: y0))
-        }
-        p.closeSubpath()
-        return p
-    }
-}
-
 struct SongCardList: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
@@ -2049,24 +2011,15 @@ struct SongCardList: View {
     var onLastAppear: (() -> Void)? = nil
     @State private var downloadedKeys: Set<String> = []
     @State private var favSong: Song? = nil
-    /// 真行窗口：只建当前附近约两百行，其余用等高空位顶。
-    /// SongCardList 是外层 LazyVStack 里的一个子视图，懒加载
-    /// 只对直接子视图生效，整单 1000 首行全建出来会拖住滚动；
-    /// 窗口化后真行最多两百多，滚动重算只涉及窗口内行。
-    @State private var winLow = 0
-    @State private var winHigh = 90
-    private var rowH: CGFloat { numbered ? 54 : 68 }
     var body: some View {
-        let count = songs.count
-        let lo = min(max(0, winLow), count)
-        let hi = min(max(lo, winHigh), count)
+        // 回退到做左滑下一首之前的歌单滑动：整单一个
+        // LazyVStack 真懒加载，滑到哪建到哪；不再窗口化
+        // 空位顶高、不再滑动中写窗口状态重排整列。
+        // 长按下一首播放保留。
         let currentKey = player.current?.key ?? ""
         let signature = state.selectedSources.joined(separator: ",")
-        Group {
-            if lo > 0 {
-                Color.clear.frame(height: CGFloat(lo) * rowH + 6)
-            }
-            ForEach(lo..<hi, id: \.self) { i in
+        LazyVStack(spacing: 0) {
+            ForEach(0..<songs.count, id: \.self) { i in
                 let song = songs[i]
                 ListSongRow(song: song,
                             number: numbered ? i + 1 : nil,
@@ -2074,12 +2027,9 @@ struct SongCardList: View {
                             coverOn: state.songCoverOn,
                             downloaded: downloadedKeys.contains(song.key),
                             sourceSignature: signature,
-                            isLast: i == count - 1)
+                            isLast: i == songs.count - 1)
                     .equatable()
-                    .padding(.horizontal, 4)
-                    .padding(.top, i == 0 ? 6 : 0)
-                    .padding(.bottom,
-                             i == count - 1 ? 6 : 0)
+                    .id(i)
                     .onTapGesture {
                         if let onTapIndex { onTapIndex(i) }
                         else {
@@ -2088,8 +2038,7 @@ struct SongCardList: View {
                         }
                     }
                     .onAppear {
-                        expandWindow(visible: i)
-                        if i >= max(0, count - 10) {
+                        if i >= max(0, songs.count - 10) {
                             onLastAppear?()
                         }
                     }
@@ -2118,40 +2067,24 @@ struct SongCardList: View {
                             }
                         }
                     }
-                    .background(
-                        CardSegmentShape(
-                            top: i == 0,
-                            bottom: i == count - 1)
-                            .fill(G.card))
-                    .id(i)
-            }
-            if hi < count {
-                Color.clear.frame(
-                    height: CGFloat(count - hi) * rowH + 6)
             }
         }
-        .onReceive(NotificationCenter.default.publisher(
-            for: .mofLocateSongRow)) { note in
-            if let i = note.object as? Int,
-               songs.indices.contains(i) {
-                winLow = max(0, i - 60)
-                winHigh = min(count, i + 61)
-            }
-        }
-        // 收藏弹窗整单只挂一份，不再每行一份 sheet
+        .padding(.vertical, 6).padding(.horizontal, 4)
+        .background(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(G.card))
         .sheet(item: $favSong) { picked in
             FavoritePlaylistPicker(song: picked)
                 .environmentObject(state)
         }
-        // 预备地址整单只跑一份，不再每行起任务
-        .task(id: "warm|\(count)|\(songs.first?.key ?? "")") {
+        .task(id: "warm|\(songs.count)|\(songs.first?.key ?? "")") {
             // 刚进歌单先让转场和第一下滑动跑完，
             // 预备地址延后半秒，不和出现那一下抢帧
             try? await Task.sleep(nanoseconds: 500_000_000)
             guard !Task.isCancelled else { return }
             await API.prefetchPlayURLs(Array(songs.prefix(12)))
         }
-        .task(id: "dl|\(count)|\(songs.first?.key ?? "")|\(songs.last?.key ?? "")") {
+        .task(id: "dl|\(songs.count)|\(songs.first?.key ?? "")|\(songs.last?.key ?? "")") {
             try? await Task.sleep(nanoseconds: 500_000_000)
             guard !Task.isCancelled else { return }
             let keys = Set(songs.map(\.key))
@@ -2162,29 +2095,6 @@ struct SongCardList: View {
             }.value
             if !Task.isCancelled, found != downloadedKeys {
                 downloadedKeys = found
-            }
-        }
-        // 换了一单/搜索过滤换了开头：窗口回顶部
-        .onChange(of: songs.first?.key) { _ in
-            winLow = 0
-            winHigh = 90
-        }
-    }
-
-    /// 滑到离窗口边缘还 20 行就往那个方向补一大段，
-    /// 远端超出两百多行就收掉，窗口跟着滚动走；
-    /// 空位高度同步增减，整单总高不变、不跳位
-    private func expandWindow(visible i: Int) {
-        let count = songs.count
-        if i >= winHigh - 20, winHigh < count {
-            winHigh = min(count, winHigh + 72)
-            if winHigh - winLow > 216 {
-                winLow = max(0, i - 144)
-            }
-        } else if i < winLow + 20, winLow > 0 {
-            winLow = max(0, winLow - 72)
-            if winHigh - winLow > 216 {
-                winHigh = min(count, i + 145)
             }
         }
     }

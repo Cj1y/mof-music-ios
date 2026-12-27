@@ -8391,8 +8391,29 @@ final class Player: ObservableObject {
     let clock = PlaybackClock()
     @Published var queue: [Song] = []
     @Published var index: Int = -1
-    @Published var isPlaying = false
-    @Published var loading = false
+    // 播放/加载状态没变不发通知：以前周期回调每 0.5 秒
+    // （Apple 每 0.1 秒）把 isPlaying=true、loading=false
+    // 原样再写一遍，@Published 照样通知，观察 Player 的
+    // 根视图和列表整树重算，播放时滑动信息流就一卡一卡；
+    // 暂停时周期回调不跑，所以暂停不卡。现在值真变才通知。
+    private var isPlayingStored = false
+    var isPlaying: Bool {
+        get { isPlayingStored }
+        set {
+            guard newValue != isPlayingStored else { return }
+            objectWillChange.send()
+            isPlayingStored = newValue
+        }
+    }
+    private var loadingStored = false
+    var loading: Bool {
+        get { loadingStored }
+        set {
+            guard newValue != loadingStored else { return }
+            objectWillChange.send()
+            loadingStored = newValue
+        }
+    }
     var currentTime: Double {
         get { clock.time }
         set { if abs(clock.time - newValue) > 0.01 { clock.time = newValue } }
@@ -8687,8 +8708,15 @@ final class Player: ObservableObject {
     /// 状态不是正在播、速率写的是 0、时长还是 0（有些歌
     /// 拿来时没时长，真时长后到却没人补写），任一成立
     /// 就补发。几秒最多补一次，不刷岛。
+    private var lastHealCheck = Date.distantPast
     private func healNowPlaying() {
         guard !appleActive, isPlaying, current != nil else { return }
+        // 周期回调每 0.5 秒调到这里，以前每次都读一遍
+        // nowPlayingInfo（带封面对象）检查；巡检 3 秒一次够，
+        // 其余时候直接返回，不和滑动抢主线程
+        guard Date().timeIntervalSince(lastHealCheck) > 3
+        else { return }
+        lastHealCheck = Date()
         let center = MPNowPlayingInfoCenter.default()
         guard let info = center.nowPlayingInfo else {
             if Date().timeIntervalSince(lastNowPlayingHeal) > 2 {
