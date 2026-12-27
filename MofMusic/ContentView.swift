@@ -4497,7 +4497,6 @@ struct PlaylistsView: View {
         let cover: String
         var localCoverId: String? = nil
         let name: String
-        let sub: String
         let destination: PlaylistDestination
         var id: String { key }
     }
@@ -4558,7 +4557,6 @@ struct PlaylistsView: View {
                             ? (state.accountLikedSongs.first?.cover
                                ?? pl.cover) : pl.cover,
                         name: pl.liked ? "我喜欢的音乐" : pl.name,
-                        sub: "\(pl.subtitle ?? MusicSource.name(account.platform)) · \(pl.count) 首",
                         destination: .remote(pl))
                 }))
         }
@@ -4574,7 +4572,6 @@ struct PlaylistsView: View {
                                 ? (state.accountLikedSongs.first?.cover
                                    ?? pl.cover) : pl.cover,
                             name: pl.liked ? "我喜欢的音乐" : pl.name,
-                            sub: "网易云导入 · \(pl.count) 首",
                             destination: .remote(pl))
                     }))
             }
@@ -4586,7 +4583,6 @@ struct PlaylistsView: View {
                     key: "local|\(pl.id)",
                     cover: pl.songs.first?.cover ?? "",
                     localCoverId: pl.id, name: pl.name,
-                    sub: "\(state.isSynced ? "已同步" : "未同步") · \(pl.songs.count) 首",
                     destination: .local(pl))
             }))
         // 置顶的排到本组最前
@@ -4886,8 +4882,8 @@ struct PlaylistsView: View {
                 id: "pl|" + first.key, cover: first.cover,
                 localCoverId: first.localCoverId,
                 title: first.name,
-                // 我喜欢的音乐下面不显示 xxx 首
-                sub: first.name == "我喜欢的音乐" ? "" : first.sub,
+                // 歌单只留标题，下面不显示小字
+                sub: "",
                 item: first))
         }
         let recent = recentCollectedSongs
@@ -5092,7 +5088,7 @@ struct PlaylistsView: View {
             playlistGridCell(item, cell: gridCell, selecting: selecting)
         } else {
             playlistRow(cover: item.cover, localCoverId: item.localCoverId,
-                        name: item.name, sub: item.sub,
+                        name: item.name,
                         selecting: selecting,
                         selected: selectedKeys.contains(item.key))
         }
@@ -5136,11 +5132,6 @@ struct PlaylistsView: View {
                 .lineLimit(2)
                 .multilineTextAlignment(.leading)
                 .frame(width: cell, height: 38, alignment: .topLeading)
-            Text(item.sub)
-                .font(.system(size: 12))
-                .foregroundStyle(G.inkFaint)
-                .lineLimit(1)
-                .frame(width: cell, alignment: .leading)
         }
         .contentShape(Rectangle())
     }
@@ -5192,7 +5183,7 @@ struct PlaylistsView: View {
         Divider().overlay(G.line).padding(.leading, 76)
     }
     private func playlistRow(cover: String, localCoverId: String? = nil,
-                             name: String, sub: String,
+                             name: String,
                              selecting: Bool = false,
                              selected: Bool = false) -> some View {
         HStack(spacing: 12) {
@@ -5206,13 +5197,9 @@ struct PlaylistsView: View {
             } else {
                 QueueCoverImage(url: cover)
             }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(name)
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(G.ink).lineLimit(1)
-                Text(sub)
-                    .font(.system(size: 13)).foregroundStyle(G.inkSoft)
-            }
+            Text(name)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(G.ink).lineLimit(1)
             Spacer()
             if !selecting {
                 Image(systemName: "chevron.right")
