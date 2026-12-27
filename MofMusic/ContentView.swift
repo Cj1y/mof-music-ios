@@ -7974,7 +7974,10 @@ struct PlayerView: View {
                         // 极简底部照网页绝对位置叠放：播放键盒 64x64、
                         // 右 12、盒底离屏底小白条+22，图标 56；
                         // 歌名左 22、歌手行底离屏底小白条+34；
-                        // 进度线左右 20、线底离屏底小白条+4。
+                        // 进度线左端和歌名左对齐（22）、右端和
+                        // 播放图标右缘对齐（离屏右 16）；轨道
+                        // 本身两头内收 12，外边距相应扣掉，
+                        // 线底离屏底小白条+4。
                         // 沉浸只藏歌名和进度，播放键原地留着能按。
                         ZStack(alignment: .bottom) {
                             // 空白点按层垫底，不和歌名抢宽度
@@ -7986,7 +7989,8 @@ struct PlayerView: View {
                                     else { pokeImmersive(); withAnimation(.spring(response: 0.38, dampingFraction: 1)) { showLyrics = false } }
                                 }
                             progressBar(height: 40, line: 4, bottomPad: 2)
-                                .padding(.horizontal, 20)
+                                .padding(.leading, 10)
+                                .padding(.trailing, 4)
                                 .opacity(immersive ? 0 : 1)
                                 .offset(y: immersive ? 14 : 0)
                                 .allowsHitTesting(!immersive)
