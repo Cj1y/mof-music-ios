@@ -4512,23 +4512,6 @@ struct PlaylistsView: View {
     private var pinnedKeys: [String] {
         pinnedRaw.split(separator: "\n").map(String.init)
     }
-    private func pinSorted(_ items: [PlaylistEntryItem])
-        -> [PlaylistEntryItem] {
-        let order = pinnedKeys
-        guard !order.isEmpty else { return items }
-        // 我喜欢的音乐永远最左，置顶的排它右边
-        return items.enumerated().sorted { a, b in
-            func rank(_ e: (offset: Int, element: PlaylistEntryItem))
-                -> (Int, Int) {
-                if e.element.name == "我喜欢的音乐" { return (0, 0) }
-                if let i = order.firstIndex(of: e.element.key) {
-                    return (1, i)
-                }
-                return (2, e.offset)
-            }
-            return rank(a) < rank(b)
-        }.map(\.element)
-    }
     private func togglePin(_ item: PlaylistEntryItem) {
         var next = pinnedKeys
         if let i = next.firstIndex(of: item.key) {
@@ -4547,7 +4530,7 @@ struct PlaylistsView: View {
         var groups: [PlaylistGroup] = []
         if let account = state.activeAccount, !state.accountPlaylists.isEmpty {
             groups.append(PlaylistGroup(
-                title: "\(MusicSource.name(account.platform)) · \(account.nickname)",
+                title: MusicSource.name(account.platform),
                 items: state.accountPlaylists.map { pl in
                     PlaylistEntryItem(
                         key: remoteKey(pl),
@@ -4585,10 +4568,8 @@ struct PlaylistsView: View {
                     localCoverId: pl.id, name: pl.name,
                     destination: .local(pl))
             }))
-        // 置顶的排到本组最前
-        return groups.map {
-            PlaylistGroup(title: $0.title, items: pinSorted($0.items))
-        }
+        // 置顶只进焦点大图（我喜欢后面），下面歌单顺序不动
+        return groups
     }
     private func visibleGroups(
         from groups: [PlaylistGroup]) -> [PlaylistGroup] {
@@ -4885,6 +4866,17 @@ struct PlaylistsView: View {
                 // 歌单只留标题，下面不显示小字
                 sub: "",
                 item: first))
+        }
+        // 置顶歌单排我喜欢后面、最近3首前面，
+        // 最近置顶的在前；我喜欢本身不重复摆
+        let pinnedItems = pinnedKeys.compactMap { key in
+            items.first { $0.key == key }
+        }.filter { $0.key != first?.key }
+        for item in pinnedItems {
+            pages.append(FocusPage(
+                id: "pin|" + item.key, cover: item.cover,
+                localCoverId: item.localCoverId,
+                title: item.name, sub: "", item: item))
         }
         let recent = recentCollectedSongs
         for (i, song) in recent.enumerated() {
