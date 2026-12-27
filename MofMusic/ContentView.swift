@@ -2207,6 +2207,44 @@ struct SwipeNextScrollCloseModifier: ViewModifier {
     }
 }
 
+/// 卡片背景一段：首行上圆角、末行下圆角、中间直边，
+/// 拼起来还是原来一整张圆角卡。以前整单一张几万 pt 高
+/// 的圆角矩形垫底，滑动时大图层分块重画；现在每行
+/// 只画自己那一段，滑到哪画到哪。
+private struct CardSegmentShape: Shape {
+    let top: Bool
+    let bottom: Bool
+    func path(in rect: CGRect) -> Path {
+        let r: CGFloat = 20
+        var p = Path()
+        let x0 = rect.minX, x1 = rect.maxX
+        let y0 = rect.minY, y1 = rect.maxY
+        p.move(to: CGPoint(x: x0 + (top ? r : 0), y: y0))
+        p.addLine(to: CGPoint(x: x1 - (top ? r : 0), y: y0))
+        if top {
+            p.addQuadCurve(to: CGPoint(x: x1, y: y0 + r),
+                           control: CGPoint(x: x1, y: y0))
+        }
+        p.addLine(to: CGPoint(x: x1, y: y1 - (bottom ? r : 0)))
+        if bottom {
+            p.addQuadCurve(to: CGPoint(x: x1 - r, y: y1),
+                           control: CGPoint(x: x1, y: y1))
+        }
+        p.addLine(to: CGPoint(x: x0 + (bottom ? r : 0), y: y1))
+        if bottom {
+            p.addQuadCurve(to: CGPoint(x: x0, y: y1 - r),
+                           control: CGPoint(x: x0, y: y1))
+        }
+        p.addLine(to: CGPoint(x: x0, y: y0 + (top ? r : 0)))
+        if top {
+            p.addQuadCurve(to: CGPoint(x: x0 + r, y: y0),
+                           control: CGPoint(x: x0, y: y0))
+        }
+        p.closeSubpath()
+        return p
+    }
+}
+
 struct SongCardList: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
@@ -2218,12 +2256,17 @@ struct SongCardList: View {
     var onTapIndex: ((Int) -> Void)? = nil
     var onLastAppear: (() -> Void)? = nil
     @State private var downloadedKeys: Set<String> = []
-    @State private var favSong: Song? = nil
+    @State private var favIndex: Int? = nil
     @State private var openSwipeRow: Int? = nil
     var body: some View {
         let currentKey = player.current?.key ?? ""
         let signature = state.selectedSources.joined(separator: ",")
-        LazyVStack(spacing: 0) {
+        // 行直接进外层 ScrollView 的 LazyVStack，不再自己
+        // 套一层 LazyVStack：懒加载套懒加载（中间还隔着
+        // VStack）时系统按一整块算，1000 首全建出来，
+        // 每行手势/长按菜单/封面任务一起压着，滑动卡顿。
+        // 现在滑到哪建到哪，屏幕外不建。
+        Group {
             ForEach(0..<songs.count, id: \.self) { i in
                 let song = songs[i]
                 ListSongRow(song: song,
@@ -2234,6 +2277,10 @@ struct SongCardList: View {
                             sourceSignature: signature,
                             isLast: i == songs.count - 1)
                     .equatable()
+                    .padding(.horizontal, 4)
+                    .padding(.top, i == 0 ? 6 : 0)
+                    .padding(.bottom,
+                             i == songs.count - 1 ? 6 : 0)
                     .onTapGesture {
                         // 左滑开着时点任何一首：先回弹隐藏，
                         // 这一下不点歌，免得误触
@@ -2254,7 +2301,7 @@ struct SongCardList: View {
                     }
                     .contextMenu {
                         Button {
-                            favSong = song
+                            favIndex = i
                         } label: {
                             Label("收藏到歌单", systemImage: "heart")
                         }
@@ -2282,44 +2329,65 @@ struct SongCardList: View {
                         openRowID: $openSwipeRow) {
                         player.playNext(song)
                     })
-            }
-        }
-        .padding(.vertical, 6).padding(.horizontal, 4)
-        .background(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(G.card))
-        .onReceive(NotificationCenter.default.publisher(
-            for: .mofCloseSwipeNext)) { _ in
-            // 其他输入（滑动等）：照左滑另一首同一机制，
-            // 清掉打开行，它自己慢慢往右回弹收起
-            if playlistMenu, openSwipeRow != nil {
-                openSwipeRow = nil
-            }
-        }
-        .sheet(item: $favSong) { song in
-            FavoritePlaylistPicker(song: song)
-                .environmentObject(state)
-        }
-        // 主页/搜索/艺人列表也提前备前 12 首（歌单页本来就有）：
-        // 冷启动打开主页第一首点下去，地址和开头已在备，
-        // 不等点下去才现拿。备过的去重，不重复发。
-        .task(id: "warm|\(songs.count)|\(songs.first?.key ?? "")") {
-            // 刚进歌单先让转场和第一下滑动跑完，
-            // 预备地址延后半秒，不和出现那一下抢帧
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            guard !Task.isCancelled else { return }
-            await API.prefetchPlayURLs(Array(songs.prefix(12)))
-        }
-        .task(id: "\(songs.count)|\(songs.first?.key ?? "")|\(songs.last?.key ?? "")") {
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            guard !Task.isCancelled else { return }
-            let keys = Set(songs.map(\.key))
-            let found = await Task.detached(priority: .utility) {
-                DiskCache.song.cachedKeysSnapshot().intersection(keys)
-                    .filter { DiskCache.song.peekURL(for: $0) != nil }
-            }.value
-            if !Task.isCancelled, found != downloadedKeys {
-                downloadedKeys = found
+                    .background(
+                        CardSegmentShape(
+                            top: i == 0,
+                            bottom: i == songs.count - 1)
+                            .fill(G.card))
+                    .onReceive(NotificationCenter.default.publisher(
+                        for: .mofCloseSwipeNext)) { _ in
+                        // 其他输入（滑动等）：照左滑另一首同一机制，
+                        // 清掉打开行，它自己慢慢往右回弹收起
+                        if playlistMenu, openSwipeRow != nil {
+                            openSwipeRow = nil
+                        }
+                    }
+                    // 收藏弹窗挂在长按那一行上：行拍平进外层
+                    // 懒加载后没有整单容器可挂，挂首行的话
+                    // 滑到深处首行已销毁、弹窗弹不出来
+                    .sheet(item: Binding(
+                        get: { favIndex == i ? song : nil },
+                        set: { if $0 == nil { favIndex = nil } }
+                    )) { picked in
+                        FavoritePlaylistPicker(song: picked)
+                            .environmentObject(state)
+                    }
+                    // 预备/下载标记只挂首行跑一次，其余行
+                    // 直接返回，不每行起一份
+                    .task(id: i == 0
+                          ? "warm|\(songs.count)|\(songs.first?.key ?? "")"
+                          : "warm-off") {
+                        guard i == 0 else { return }
+                        // 刚进歌单先让转场和第一下滑动跑完，
+                        // 预备地址延后半秒，不和出现那一下抢帧
+                        try? await Task.sleep(
+                            nanoseconds: 500_000_000)
+                        guard !Task.isCancelled else { return }
+                        await API.prefetchPlayURLs(
+                            Array(songs.prefix(12)))
+                    }
+                    .task(id: i == 0
+                          ? "dl|\(songs.count)|\(songs.first?.key ?? "")|\(songs.last?.key ?? "")"
+                          : "dl-off") {
+                        guard i == 0 else { return }
+                        try? await Task.sleep(
+                            nanoseconds: 500_000_000)
+                        guard !Task.isCancelled else { return }
+                        let keys = Set(songs.map(\.key))
+                        let found = await Task.detached(
+                            priority: .utility) {
+                            DiskCache.song.cachedKeysSnapshot()
+                                .intersection(keys)
+                                .filter {
+                                    DiskCache.song.peekURL(
+                                        for: $0) != nil
+                                }
+                        }.value
+                        if !Task.isCancelled,
+                           found != downloadedKeys {
+                            downloadedKeys = found
+                        }
+                    }
             }
         }
     }
@@ -2399,7 +2467,9 @@ private struct QueueCoverImage: View {
             return
         }
         let img = await CoverMemory.task(for: memKey + "|q156") {
-            await Task.detached(priority: .userInitiated) { () -> UIImage? in
+            // 后台优先级解：快滑时一屏行一起解码，
+            // 不跟滑动本身抢 CPU，封面晚一帧出来不卡手
+            await Task.detached(priority: .utility) { () -> UIImage? in
                 // 本地有就只解行要的 156px，不解 600 大图
                 if let data = DiskCache.cover.data(for: diskKey),
                    let thumb = downsampledImage(data: data, maxPixel: 156) {
@@ -4380,7 +4450,10 @@ struct SongListView: View {
                     .frame(width: geo.size.width, height: h)
                     .clipped()
                 }
-                VStack(alignment: .leading, spacing: 0) {
+                // 不再用 VStack 包搜索框+列表：包一层后
+                // 列表行进不了外层懒加载，整单全建、滑动卡。
+                // 搜索框和每一行直接进 LazyVStack，
+                // 边距逐个补回原来那份
                 if !songs.isEmpty {
                     SystemSearchBar(text: $query,
                                     placeholder: "搜索歌单内歌曲",
@@ -4389,6 +4462,8 @@ struct SongListView: View {
                         .frame(maxWidth: .infinity)
                         .frame(height: 52)
                         .padding(.horizontal, -8)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 8)
                         .padding(.bottom, 8)
                 }
                 if !songs.isEmpty {
@@ -4397,6 +4472,7 @@ struct SongListView: View {
                             .font(.subheadline).foregroundStyle(G.inkSoft)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 28)
+                            .padding(.horizontal, 16)
                     } else {
                         SongCardList(
                             songs: foundSongs, numbered: numbered,
@@ -4408,6 +4484,7 @@ struct SongListView: View {
                                             startAt: found[i].0)
                                 showPlayer = true
                             })
+                            .padding(.horizontal, 16)
                     }
                 } else if loading {
                     // 还没拿到歌先摆骨架行，页头头像名字已经在，不整页空转圈
@@ -4431,18 +4508,18 @@ struct SongListView: View {
                     .padding(.vertical, 6).padding(.horizontal, 4)
                     .background(G.card)
                     .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
                 } else if let onRetry {
                     Button("重新加载") { onRetry() }
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(G.ink)
                         .systemGlassButton()
                         .frame(maxWidth: .infinity)
-                        .padding(.top, 24)
+                        .padding(.top, 32)
+                        .padding(.horizontal, 16)
                 }
                 Color.clear.frame(height: 56)
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
             }
         }
         .ignoresSafeArea(edges: .top)
