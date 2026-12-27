@@ -4517,10 +4517,17 @@ struct PlaylistsView: View {
         -> [PlaylistEntryItem] {
         let order = pinnedKeys
         guard !order.isEmpty else { return items }
+        // 我喜欢的音乐永远最左，置顶的排它右边
         return items.enumerated().sorted { a, b in
-            let pa = order.firstIndex(of: a.element.key) ?? Int.max
-            let pb = order.firstIndex(of: b.element.key) ?? Int.max
-            return pa != pb ? pa < pb : a.offset < b.offset
+            func rank(_ e: (offset: Int, element: PlaylistEntryItem))
+                -> (Int, Int) {
+                if e.element.name == "我喜欢的音乐" { return (0, 0) }
+                if let i = order.firstIndex(of: e.element.key) {
+                    return (1, i)
+                }
+                return (2, e.offset)
+            }
+            return rank(a) < rank(b)
         }.map(\.element)
     }
     private func togglePin(_ item: PlaylistEntryItem) {
