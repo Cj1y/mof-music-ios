@@ -1127,12 +1127,13 @@ struct MiniPlayer: View {
                         text: song.title,
                         font: .system(size: 15, weight: .medium),
                         color: G.ink, height: 18,
-                        playing: player.isPlaying)
+                        playing: player.isPlaying && !state.playerPresented)
                     MiniMarqueeText(
                         text: song.artist,
                         font: .system(size: 13),
                         color: G.inkSoft, height: 16,
-                        playing: player.isPlaying)
+                        playing: player.isPlaying
+                            && !state.playerPresented)
                 }
                 // 文字区一直显示到播放按钮左边一点，不留空
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1231,6 +1232,9 @@ enum CoverMemory {
     static func pinnedImage(_ key: String) -> UIImage? {
         pinned[key]
     }
+    /// 内存警告/退后台：没在看的封面内存全放掉，
+    /// 钉住的当前大图留着，回前台不闪空
+    static func trim() { cache.removeAllObjects() }
     static func pin(_ img: UIImage, key: String) {
         if pinned[key] == nil { pinnedOrder.append(key) }
         pinned[key] = img
@@ -6477,7 +6481,7 @@ struct PlayerView: View {
     @State private var coverDragX: CGFloat = 0
     // 左右滑切歌时提前备好目标封面：拖动途中就把大图
     // 解好，切过去新封面进来不用现解码、不会卡一下
-    @State private var coverPrewarmSong: Song? = nil
+    @State private var coverPrewarmSongs: [Song] = []
     @State private var coverSwitchSeq = 0
     // 背景虚化双层交叉淡入：切歌时旧背景留着打底，
     // 新背景慢慢盖上，不闪黑屏、不瞬间换
@@ -7360,8 +7364,9 @@ struct PlayerView: View {
         guard player.queue.indices.contains(idx) else { return }
         let song = player.queue[idx]
         guard song.key != player.current?.key,
-              coverPrewarmSong?.key != song.key else { return }
-        coverPrewarmSong = song
+              !coverPrewarmSongs.contains(where: { $0.key == song.key })
+        else { return }
+        coverPrewarmSongs.append(song)
     }
 
     /// 滑动封面切歌动画，滑封面和按控件切歌按钮共用：
@@ -7397,7 +7402,7 @@ struct PlayerView: View {
             }
             try? await Task.sleep(nanoseconds: 1_100_000_000)
             guard switchSeq == coverSwitchSeq else { return }
-            coverPrewarmSong = nil
+            coverPrewarmSongs.removeAll { $0.key == player.current?.key }
         }
     }
 
@@ -7428,7 +7433,7 @@ struct PlayerView: View {
                 .modifier(morphModifier(.backdrop))
             // 目标封面预备层：藏在屏外只把大图解好，
             // 切过去直接摆现成的，进来不卡解码那一下
-            if let prewarm = coverPrewarmSong {
+            ForEach(coverPrewarmSongs, id: \.key) { prewarm in
                 SongCoverImage(
                     song: prewarm,
                     size: landscape ? layoutH
@@ -8497,14 +8502,16 @@ struct PlayerView: View {
     @ViewBuilder
     private func backdropLayer(song: Song, w: CGFloat,
                                h: CGFloat) -> some View {
+        // 虚化背景只用 240 小图：放大后本来就糊，
+        // 360 图整屏虚化合成贵一倍，样子看不出差
         SongCoverImage(song: song,
-                       size: 360,
+                       size: 240,
                        cornerRadius: 0, onDark: true,
-                       maxPixelCap: 480, minPixel: 360)
-            .blur(radius: minimal ? 38 : 26)
+                       maxPixelCap: 320, minPixel: 240)
+            .blur(radius: minimal ? 26 : 18)
             .drawingGroup()
             .id(song.key)
-            .scaleEffect(max(w, h) * 1.15 / 360)
+            .scaleEffect(max(w, h) * 1.15 / 240)
             .frame(width: w, height: h)
             .clipped()
     }
@@ -8598,6 +8605,18 @@ struct PlayerView: View {
         }
         .onChange(of: player.current?.key) { _ in
             transitionBackdrop()
+        }
+        .task(id: player.current?.key) {
+            // 动画落稳后空闲时把上一首/下一首封面大图
+            // 都备好：左右切进来直接摆，不现下现解。
+            // 以前切歌那一刻才备，160 毫秒根本备不完
+            try? await Task.sleep(nanoseconds: 1_100_000_000)
+            guard !Task.isCancelled else { return }
+            coverPrewarmSongs.removeAll {
+                $0.key == player.current?.key
+            }
+            prewarmAdjacentCover(dir: -1)
+            prewarmAdjacentCover(dir: 1)
         }
         // 不 ignoresSafeArea 往屏外扩：扩出去的那截下拉时
         // 还盖在顶上，就是之前背后黑屏的来源。正好一屏，

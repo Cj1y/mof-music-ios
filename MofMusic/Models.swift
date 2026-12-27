@@ -2394,7 +2394,7 @@ return ""
     static func prepareHead(song: Song, url: URL) {
         urlLock.lock()
         if prepared[song.key]?.url != url {
-            if prepared.count >= 24,
+            if prepared.count >= 8,
                let oldest = prepared.min(by: { $0.value.at < $1.value.at })?.key {
                 prepared[oldest] = nil
             }
@@ -9030,7 +9030,8 @@ final class Player: ObservableObject {
         QuickAction.refresh(isPlaying: true, hasCurrent: true)
         if !retrying { onSongPlayed?(song) }
         Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 900_000_000)
+            // 封面切换/打开动画先跑完，陪衬活 1.8 秒后空闲再跑
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
             guard let self, token == self.playToken,
                   self.current?.key == song.key else { return }
             MontageColorCache.prewarm(cover: song.cover)
@@ -9083,6 +9084,16 @@ final class Player: ObservableObject {
     /// 上一首、下一首、下下首、下下下首的地址和开头都备上
     /// （照网页 warmAhead），切哪首都不用现等。
     private func warmAhead() {
+        // 切歌动画期间不抢：1.2 秒后还停在这首才预备
+        // 上下首地址/开头，连切时旧预备自动作废
+        let token = playToken
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard let self, token == self.playToken else { return }
+            self.warmAheadNow()
+        }
+    }
+    private func warmAheadNow() {
         var idxs: [Int] = []
         if mode == .shuffle {
             if let pos = shuffleOrder.firstIndex(of: index) {
@@ -9127,7 +9138,9 @@ final class Player: ObservableObject {
     /// 把封面和歌词也存本机，和音频一致：缓存歌断网时
     /// 音频、封面、歌词全本地，不缺一样。
     private func cacheCompanions(song: Song) {
+        // 存封面/歌词是后台活，动画和起播先走，2.5 秒后低优先级跑
         Task.detached(priority: .utility) {
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
             if API.cachedLyrics(song: song) == nil {
                 _ = await API.lyrics(song: song)
             }
@@ -9563,7 +9576,7 @@ final class Player: ObservableObject {
         return appleActive
     }
 
-    /// 0.1 秒跟一次系统进度：播放页进度条和歌词
+    /// 0.25 秒跟一次系统进度（歌词逐字靠锚点推算，不用 0.1 秒刷时钟压动画）：播放页进度条和歌词
     /// 实时走；暂停时也跟，Apple Music 里拉进度
     /// 播放页立刻落到同一句。暂停/切歌另有通知即时同步。
     private func pollApple(token: Int) {
@@ -9576,7 +9589,7 @@ final class Player: ObservableObject {
                     .applicationState == .active
                 try? await Task.sleep(
                     nanoseconds: foreground
-                        ? 100_000_000 : 500_000_000)
+                        ? 250_000_000 : 500_000_000)
             }
         }
     }

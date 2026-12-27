@@ -11,6 +11,12 @@ struct MofMusicApp: App {
     init() {
         Self.configureAudioSession()
         FrameRate120Driver.shared.start()
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil, queue: .main) { _ in CoverMemory.trim() }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil, queue: .main) { _ in CoverMemory.trim() }
         // 玻璃只在导航层，全用系统控件：底栏/搜索圆钮/迷你槽位/
         // 返回更多/菜单弹窗都交给系统，不自绘背景。
         // 前提是 Xcode 26+ 编译，见 .github/workflows/build-ipa.yml。
