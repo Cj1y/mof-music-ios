@@ -8978,7 +8978,7 @@ final class Player: ObservableObject {
         }
     }
 
-    private var avPlayer: AVPlayer?
+    private var avPlayer: AVQueuePlayer?
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
     private var shuffleOrder: [Int] = []
@@ -8996,6 +8996,14 @@ final class Player: ObservableObject {
     var onSongPlayed: ((Song) -> Void)?
     var cacheLimitBytes: () -> Int64 = { 2_000_000_000 }
     var shouldAutoDownload: () -> Bool = { true }
+    /// 切歌无缝衔接开关（设置里）：开着就提前把下一首
+    /// 挂进播放队列，这首播完系统直接接下一首，不停顿。
+    var gaplessEnabled: () -> Bool = { true }
+    private var gaplessItem: AVPlayerItem? = nil
+    private var gaplessFromItem: AVPlayerItem? = nil
+    private var gaplessIndex: Int? = nil
+    private var gaplessURL: URL? = nil
+    private var gaplessTask: Task<Void, Never>? = nil
     let songCache = DiskCache.song
     /// 摘耳机时是不是正在播：是才记下，戴上才恢复；
     /// 本来就暂停的不许戴上自己响。
@@ -9038,7 +9046,8 @@ final class Player: ObservableObject {
         // 冷启动先把播放器建好：第一首点下去只换播放项，
         // 不在点歌那一下才建 AVPlayer/挂观察者/热解码器。
         // 不 setActive，不抢别的 App 的声音。
-        avPlayer = AVPlayer()
+        avPlayer = AVQueuePlayer()
+        avPlayer?.actionAtItemEnd = .advance
         avPlayer?.automaticallyWaitsToMinimizeStalling = false
         addObservers()
     }
@@ -9326,6 +9335,7 @@ final class Player: ObservableObject {
         }
         queueOrderVersion += 1
         warmAhead()
+        refreshGapless()
     }
 
     private func rebuildShuffle() {
@@ -9360,6 +9370,7 @@ final class Player: ObservableObject {
         if appleActive, !suppressAppleModeSync {
             applyAppleModeToSystem()
         }
+        refreshGapless()
     }
 
     /// Mof 里的播放模式写回 Apple Music：
@@ -9612,8 +9623,10 @@ final class Player: ObservableObject {
         let songs = idxs.map { queue[$0] }
             .filter { $0.source != "apple"
                 && songCache.peekURL(for: $0.key) == nil }
-        guard !songs.isEmpty else { return }
-        Task { await API.prefetchPlayURLs(songs) }
+        if !songs.isEmpty {
+            Task { await API.prefetchPlayURLs(songs) }
+        }
+        prepareGapless(token: playToken)
     }
 
     private func loadLyrics(song: Song, token: Int) {
@@ -9705,22 +9718,166 @@ final class Player: ObservableObject {
 
     private func mount(url: URL, song: Song, token: Int) {
         guard token == playToken else { return }
+        clearGapless()
         // 预备好的播放项直接挂（开头已备），没备的现建；
         // 不等缓冲攒够才出声，有多少先播多少，照网页点下去就响
         let item = API.takePreparedItem(song: song, url: url)
             ?? AVPlayerItem(url: url)
         item.preferredForwardBufferDuration = 4
         if let p = avPlayer {
-            p.replaceCurrentItem(with: item)
+            p.removeAllItems()
+            p.insert(item, after: nil)
         } else {
-            avPlayer = AVPlayer(playerItem: item)
+            avPlayer = AVQueuePlayer(items: [item])
             addObservers()
         }
+        avPlayer?.actionAtItemEnd = .advance
         avPlayer?.automaticallyWaitsToMinimizeStalling = false
         ensurePlaybackSession()
         avPlayer?.playImmediately(atRate: 1)
         isPlaying = true
         updateNowPlaying(song: song)
+        // 起播先走，下一首无缝衔接稍后备，不抢第一声；
+        // 快播完时 seek 和 warmAhead 还会再催一次
+        gaplessTask?.cancel()
+        gaplessTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            guard let self, token == self.playToken
+            else { return }
+            self.prepareGapless(token: token)
+        }
+    }
+
+    // MARK: 切歌无缝衔接
+
+    private func clearGapless(removeQueued: Bool = false) {
+        gaplessTask?.cancel()
+        gaplessTask = nil
+        if removeQueued, let item = gaplessItem {
+            avPlayer?.remove(item)
+        }
+        gaplessItem = nil
+        gaplessFromItem = nil
+        gaplessIndex = nil
+        gaplessURL = nil
+    }
+
+    /// 开关或播放模式变了：关就撤掉已挂的下一首，
+    /// 开就马上备下一首，不用等这首播完才生效。
+    func refreshGapless() {
+        if gaplessEnabled() {
+            clearGapless(removeQueued: true)
+            prepareGapless(token: playToken)
+        } else {
+            clearGapless(removeQueued: true)
+        }
+    }
+
+    private func gaplessNextIndex() -> Int? {
+        guard queue.indices.contains(index) else { return nil }
+        switch mode {
+        case .single:
+            return index
+        case .shuffle:
+            guard let pos = shuffleOrder.firstIndex(of: index),
+                  pos + 1 < shuffleOrder.count else { return nil }
+            return shuffleOrder[pos + 1]
+        case .sequence:
+            return index + 1 < queue.count ? index + 1 : nil
+        }
+    }
+
+    /// 把下一首提前挂进播放队列：这首一播完系统
+    /// 直接接下一首，中间不停顿、不用现拿地址。
+    /// Apple Music 走系统播放器，不挂；下一首是
+    /// Apple 的也不挂，播完照旧走 startCurrent。
+    private func prepareGapless(token: Int) {
+        guard gaplessEnabled(), !appleActive, !appleStarting,
+              gaplessItem == nil,
+              let currentSong = current,
+              currentSong.source != "apple",
+              let nextIndex = gaplessNextIndex(),
+              queue.indices.contains(nextIndex)
+        else { return }
+        let nextSong = queue[nextIndex]
+        guard nextSong.source != "apple",
+              let player = avPlayer,
+              let currentItem = player.currentItem,
+              player.items().count == 1
+        else { return }
+        let fromIndex = index
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let url: URL?
+            if let local = self.localAudioURL(song: nextSong) {
+                url = local
+            } else {
+                url = await API.resolveURL(song: nextSong)
+            }
+            guard let url, token == self.playToken,
+                  self.index == fromIndex,
+                  self.gaplessItem == nil,
+                  self.gaplessEnabled(),
+                  let player = self.avPlayer,
+                  player.currentItem === currentItem,
+                  player.items().count == 1,
+                  self.gaplessNextIndex() == nextIndex
+            else { return }
+            let item = API.takePreparedItem(
+                song: nextSong, url: url)
+                ?? AVPlayerItem(url: url)
+            // 无缝衔接要提前把开头备足，播完直接出声
+            item.preferredForwardBufferDuration = 12
+            player.insert(item, after: currentItem)
+            self.gaplessItem = item
+            self.gaplessFromItem = currentItem
+            self.gaplessIndex = nextIndex
+            self.gaplessURL = url
+        }
+    }
+
+    /// 队列已经无缝接到下一首：声音不用再挂，
+    /// 只把界面状态换到下一首（歌词/封面/锁屏/最近）。
+    private func advanceGapless(to nextIndex: Int) {
+        guard queue.indices.contains(nextIndex) else { return }
+        let url = gaplessURL
+        gaplessItem = nil
+        gaplessFromItem = nil
+        gaplessIndex = nil
+        gaplessURL = nil
+        index = nextIndex
+        let song = queue[nextIndex]
+        retriedKeys.remove(song.key)
+        playToken += 1
+        let token = playToken
+        loading = false
+        message = ""
+        pendingSeekTarget = nil
+        currentTime = 0
+        duration = Double(song.durationMs) / 1000
+        isPlaying = true
+        lyrics = API.cachedLyrics(song: song) ?? []
+        lyricsEmptySince = lyrics.isEmpty ? Date() : nil
+        lockLyricLine = ""
+        if dynamicCoverKey != song.key {
+            dynamicCoverKey = song.key
+            dynamicCoverURL = ""
+            clearLockArtwork()
+        }
+        ensurePlaybackSession()
+        updateNowPlaying(song: song)
+        scheduleWatchdog(song: song, token: token)
+        startCompanions(song: song, token: token,
+                        retrying: false)
+        loadLyrics(song: song, token: token)
+        warmAhead()
+        if let url, !url.isFileURL {
+            scheduleCacheDownload(song: song, url: url,
+                                  token: token)
+        } else {
+            cacheCompanions(song: song)
+        }
+        prepareGapless(token: token)
     }
 
     private func addObservers() {
@@ -9754,7 +9911,21 @@ final class Player: ObservableObject {
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main) { [weak self] note in
             Task { @MainActor in
-                guard let self, (note.object as? AVPlayerItem) === self.avPlayer?.currentItem else { return }
+                guard let self,
+                      let ended = note.object as? AVPlayerItem
+                else { return }
+                // 无缝衔接：队列已自动接到下一首，
+                // 播完的是上一首、当前项已是下一首，
+                // 只换界面状态，不重新挂歌
+                if ended === self.gaplessFromItem,
+                   let nextItem = self.gaplessItem,
+                   self.avPlayer?.currentItem === nextItem,
+                   let nextIndex = self.gaplessIndex {
+                    self.advanceGapless(to: nextIndex)
+                    return
+                }
+                guard ended === self.avPlayer?.currentItem
+                else { return }
                 self.handleEnded()
             }
         }
@@ -10148,6 +10319,19 @@ final class Player: ObservableObject {
 
     func next(auto: Bool = false) {
         guard !queue.isEmpty else { return }
+        // 下一首已无缝挂好：手动切也直接接过去，
+        // 不重新拿地址重新缓冲
+        if !auto, mode != .single,
+           let nextIndex = gaplessIndex,
+           gaplessNextIndex() == nextIndex,
+           gaplessItem != nil {
+            avPlayer?.advanceToNextItem()
+            if avPlayer?.currentItem === gaplessItem {
+                advanceGapless(to: nextIndex)
+                return
+            }
+            clearGapless()
+        }
         if mode == .shuffle {
             guard let pos = shuffleOrder.firstIndex(of: index) else { return }
             let np = pos + 1
@@ -10220,6 +10404,9 @@ final class Player: ObservableObject {
         }
         currentTime = target
         updateNowPlayingState()
+        if duration - target < 20 {
+            prepareGapless(token: playToken)
+        }
     }
 
     func jump(to i: Int) {
@@ -11090,6 +11277,7 @@ final class AppState: ObservableObject {
     @Published var forceFullscreen: Bool = false  // 强制全屏隐藏状态栏，默认关
     @Published var lyricLeft: Bool = true       // 歌词居左默认开；封面页歌词常开、无开关
     @Published var autoDownload: Bool = true    // 音频下载：播过的歌自动下载到本地，默认开
+    @Published var gaplessOn: Bool = true       // 切歌无缝衔接默认开
     @Published var islandMascotOn: Bool = true  // 灵动岛团子默认开
     @Published var islandEyeSize: String = "小眼睛"  // 团子眼睛默认小眼睛
     @Published var audioQuality: String = "标准"  // 音质默认标准
@@ -11286,6 +11474,7 @@ final class AppState: ObservableObject {
             Int64((self?.coverCacheGB ?? 2) * 1_000_000_000)
         }
         player.shouldAutoDownload = { [weak self] in self?.autoDownload ?? true }
+        player.gaplessEnabled = { [weak self] in self?.gaplessOn ?? true }
         if !uid.isEmpty {
             // 云端拉取等首帧画完再跑，不和启动渲染抢主线程，
             // 也不在第一帧就改歌单列表
@@ -11633,6 +11822,7 @@ final class AppState: ObservableObject {
         let playerStyle = playerStyle, landStyle = landStyle
         let forceFullscreen = forceFullscreen
         let lyricLeft = lyricLeft, autoDownload = autoDownload
+        let gaplessOn = gaplessOn
         let islandMascotOn = islandMascotOn, islandEyeSize = islandEyeSize
         let audioQuality = audioQuality
         let selectedSources = selectedSources
@@ -11658,6 +11848,7 @@ final class AppState: ObservableObject {
             d.set(forceFullscreen, forKey: "forceFullscreen")
             d.set(lyricLeft, forKey: "lyricLeft")
             d.set(autoDownload, forKey: "autoDownload")
+            d.set(gaplessOn, forKey: "gaplessOn")
             d.set(islandMascotOn, forKey: "islandMascotOn")
             d.set(islandEyeSize, forKey: "islandEyeSize")
             d.set(audioQuality, forKey: "audioQuality")
@@ -11726,6 +11917,7 @@ final class AppState: ObservableObject {
         forceFullscreen = d.object(forKey: "forceFullscreen") as? Bool ?? false
         lyricLeft = d.object(forKey: "lyricLeft") as? Bool ?? true
         autoDownload = d.object(forKey: "autoDownload") as? Bool ?? true
+        gaplessOn = d.object(forKey: "gaplessOn") as? Bool ?? true
         islandMascotOn = d.object(forKey: "islandMascotOn") as? Bool ?? true
         islandEyeSize = d.string(forKey: "islandEyeSize") ?? "小眼睛"
         if !["小眼睛", "大眼睛"].contains(islandEyeSize) {

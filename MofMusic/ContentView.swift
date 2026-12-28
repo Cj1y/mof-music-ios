@@ -13,6 +13,7 @@ import StoreKit
 import LinkPresentation
 import AuthenticationServices
 import CryptoKit
+import UniformTypeIdentifiers
 
 // MARK: - 网页液态玻璃配色（照真站 theme-glass 变量）
 enum G {
@@ -4454,6 +4455,10 @@ struct PlaylistsView: View {
     @AppStorage("foldedPlaylistKeys") private var foldedRaw = ""
     // 长按置顶的歌单（最近置顶在前），存本机
     @AppStorage("pinnedPlaylistKeys") private var pinnedRaw = ""
+    // 长按拖动排好的歌单顺序（key 一行一个），存本机，
+    // 列表/网格/焦点三种排列都按这个顺序摆
+    @AppStorage("playlistOrderKeys") private var playlistOrderRaw = ""
+    @State private var draggingPlaylistKey: String? = nil
     // 排列三种模式：列表（原行列表）/ 网格（两列大图，横屏
     // 四列）/ 焦点（顶上封面大图贴顶横滑 + 下面歌单横排）。
     // 选择记本机；老版本只记了网格开关，没记模式时按它迁移
@@ -4526,6 +4531,47 @@ struct PlaylistsView: View {
             pinnedRaw = next.joined(separator: "\n")
         }
     }
+    private var playlistOrderKeys: [String] {
+        playlistOrderRaw.split(separator: "\n").map(String.init)
+    }
+    private func orderedItems(
+        _ items: [PlaylistEntryItem]) -> [PlaylistEntryItem] {
+        let pos = Dictionary(
+            uniqueKeysWithValues: playlistOrderKeys.enumerated()
+                .map { ($1, $0) })
+        return items.enumerated().sorted { a, b in
+            let pa = pos[a.element.key] ?? Int.max
+            let pb = pos[b.element.key] ?? Int.max
+            if pa != pb { return pa < pb }
+            return a.offset < b.offset
+        }.map { $0.element }
+    }
+    /// 长按拖动排序：拖到哪首歌单上就插到它前面，
+    /// 只在同一组里排，顺序存本机，松手就定下来。
+    private func reorderPlaylist(dragged: String,
+                                 target: String,
+                                 scope: [String]) {
+        guard dragged != target,
+              scope.contains(dragged),
+              scope.contains(target),
+              let from = scope.firstIndex(of: dragged),
+              let to = scope.firstIndex(of: target)
+        else { return }
+        var nextScope = scope
+        nextScope.remove(at: from)
+        nextScope.insert(dragged, at: to)
+        var global = playlistOrderKeys.filter {
+            !scope.contains($0)
+        }
+        let insertAt = playlistOrderKeys.firstIndex(
+            where: { scope.contains($0) }) ?? global.count
+        global.insert(contentsOf: nextScope,
+                      at: min(insertAt, global.count))
+        withAnimation(.spring(response: 0.35,
+                              dampingFraction: 0.9)) {
+            playlistOrderRaw = global.joined(separator: "\n")
+        }
+    }
     private func remoteKey(_ pl: PlaylistInfo) -> String {
         "remote|\(pl.source ?? "netease")|\(pl.remoteId ?? String(pl.id))"
     }
@@ -4572,7 +4618,11 @@ struct PlaylistsView: View {
                     destination: .local(pl))
             }))
         // 置顶只进焦点大图：我喜欢+置顶+最近3首，下面顺序不动
-        return groups
+        // 下面顺序按长按拖动排好的来，没排过的照平台顺序
+        return groups.map {
+            PlaylistGroup(title: $0.title,
+                          items: orderedItems($0.items))
+        }
     }
     private func visibleGroups(
         from groups: [PlaylistGroup]) -> [PlaylistGroup] {
@@ -4584,9 +4634,9 @@ struct PlaylistsView: View {
     private func foldedItems(
         from groups: [PlaylistGroup]) -> [PlaylistEntryItem] {
         var seen: Set<String> = []
-        return groups.flatMap(\.items).filter {
+        return orderedItems(groups.flatMap(\.items).filter {
             foldedKeys.contains($0.key) && seen.insert($0.key).inserted
-        }
+        })
     }
     private var selectedAllFolded: Bool {
         !selectedKeys.isEmpty && selectedKeys.isSubset(of: foldedKeys)
@@ -4656,8 +4706,8 @@ struct PlaylistsView: View {
                                         .padding(.horizontal, 16)
                                 } else {
                                     groupCard {
-                                        ForEach(Array(group.items.enumerated()), id: \.offset) { i, item in
-                                            playlistEntry(item)
+                                        ForEach(Array(group.items.enumerated()), id: \.element.key) { i, item in
+                                            playlistEntry(item, scope: group.items)
                                             if i < group.items.count - 1 { rowDivider }
                                         }
                                     }
@@ -4711,8 +4761,8 @@ struct PlaylistsView: View {
                                             .padding(.bottom, 12)
                                     } else {
                                         rowDivider
-                                        ForEach(Array(folded.enumerated()), id: \.offset) { i, item in
-                                            playlistEntry(item)
+                                        ForEach(Array(folded.enumerated()), id: \.element.key) { i, item in
+                                            playlistEntry(item, scope: folded)
                                             if i < folded.count - 1 { rowDivider }
                                         }
                                     }
@@ -4982,7 +5032,7 @@ struct PlaylistsView: View {
         .clipped()
         .contentShape(Rectangle())
         if let item = page.item {
-            playlistEntry(item) { label }
+            playlistEntry(item, draggable: false) { label }
         } else if let song = page.song {
             Button {
                 if !selecting {
@@ -5003,8 +5053,8 @@ struct PlaylistsView: View {
                           inset: CGFloat = 16) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(alignment: .top, spacing: 16) {
-                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                    playlistEntry(item) {
+                ForEach(Array(items.enumerated()), id: \.element.key) { _, item in
+                    playlistEntry(item, scope: items) {
                         playlistGridCell(item, cell: cardW,
                                          selecting: selecting)
                     }
@@ -5014,8 +5064,67 @@ struct PlaylistsView: View {
         }
     }
 
+    /// 长按拖动排序的落点：拖进哪首歌单就排到它前面，
+    /// 拖动中实时让位，松手顺序存本机。
+    private struct PlaylistDropDelegate: DropDelegate {
+        let targetKey: String
+        let scopeKeys: [String]
+        @Binding var draggingKey: String?
+        let reorder: (String, String, [String]) -> Void
+        func validateDrop(info: DropInfo) -> Bool {
+            guard let draggingKey else { return false }
+            return scopeKeys.contains(draggingKey)
+        }
+        func dropEntered(info: DropInfo) {
+            guard let draggingKey,
+                  draggingKey != targetKey else { return }
+            reorder(draggingKey, targetKey, scopeKeys)
+        }
+        func dropUpdated(info: DropInfo) -> DropProposal? {
+            DropProposal(operation: .move)
+        }
+        func performDrop(info: DropInfo) -> Bool {
+            draggingKey = nil
+            return true
+        }
+    }
+
     @ViewBuilder
     private func playlistEntry<Label: View>(
+        _ item: PlaylistEntryItem,
+        scope: [PlaylistEntryItem] = [],
+        draggable: Bool = true,
+        @ViewBuilder label: () -> Label) -> some View {
+        // 长按抬起拖动排序；轻点照旧进歌单，
+        // 长按菜单里的置顶/删除还在。焦点大图和
+        // 多选时不拖，免得和横滑翻页/勾选打架。
+        if selecting || !draggable {
+            playlistEntryContent(item, label: label)
+        } else {
+        Group {
+            playlistEntryContent(item, label: label)
+        }
+        .opacity(draggingPlaylistKey == item.key ? 0.45 : 1)
+        .onDrag {
+            draggingPlaylistKey = item.key
+            return NSItemProvider(
+                object: item.key as NSString)
+        }
+        .onDrop(of: [.text],
+                delegate: PlaylistDropDelegate(
+                    targetKey: item.key,
+                    scopeKeys: scope.map { $0.key },
+                    draggingKey: $draggingPlaylistKey,
+                    reorder: { dragged, target, scopeKeys in
+                        reorderPlaylist(
+                            dragged: dragged, target: target,
+                            scope: scopeKeys)
+                    }))
+        }
+    }
+
+    @ViewBuilder
+    private func playlistEntryContent<Label: View>(
         _ item: PlaylistEntryItem,
         @ViewBuilder label: () -> Label) -> some View {
         if selecting {
@@ -5069,8 +5178,10 @@ struct PlaylistsView: View {
     }
     @ViewBuilder
     private func playlistEntry(_ item: PlaylistEntryItem,
-                               gridCell: CGFloat? = nil) -> some View {
-        playlistEntry(item) {
+                               gridCell: CGFloat? = nil,
+                               scope: [PlaylistEntryItem] = [])
+        -> some View {
+        playlistEntry(item, scope: scope) {
             playlistEntryLabel(item, gridCell: gridCell,
                                selecting: selecting)
         }
@@ -5094,8 +5205,8 @@ struct PlaylistsView: View {
         LazyVGrid(columns: Array(repeating: GridItem(.fixed(cell), spacing: 16),
                                  count: cols),
                   alignment: .leading, spacing: 20) {
-            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                playlistEntry(item, gridCell: cell)
+            ForEach(Array(items.enumerated()), id: \.element.key) { _, item in
+                playlistEntry(item, gridCell: cell, scope: items)
             }
         }
     }
@@ -5157,6 +5268,9 @@ struct PlaylistsView: View {
         foldedRaw = next.sorted().joined(separator: "\n")
         pinnedRaw = pinnedKeys.filter { $0 != "local|\(pl.id)" }
             .joined(separator: "\n")
+        playlistOrderRaw = playlistOrderKeys.filter {
+            $0 != "local|\(pl.id)"
+        }.joined(separator: "\n")
         state.persist(); state.pushCloud()
     }
     private func groupHead(_ title: String) -> some View {
@@ -5941,6 +6055,14 @@ struct SettingsView: View {
                         state.audioQuality = $0; state.persist()
                         API.clearSourceCaches()
                     }
+                    rowDivider
+                    Toggle("切歌无缝衔接", isOn: $state.gaplessOn)
+                        .font(.system(size: 17))
+                        .onChange(of: state.gaplessOn) { _ in
+                            state.persist()
+                            state.player.refreshGapless()
+                        }
+                        .settingsRow()
                 }
 
                 settingsGroup("播放音源") {
@@ -13613,6 +13735,16 @@ enum VoiceCommand {
         case "关闭歌单封面", "隐藏歌单封面", "关闭歌曲封面":
             state.songCoverOn = false; state.persist()
             state.showToast("歌单内歌曲封面已关闭")
+            return true
+        case "打开无缝衔接", "开启无缝衔接", "切歌无缝衔接":
+            state.gaplessOn = true; state.persist()
+            state.player.refreshGapless()
+            state.showToast("切歌无缝衔接已打开")
+            return true
+        case "关闭无缝衔接":
+            state.gaplessOn = false; state.persist()
+            state.player.refreshGapless()
+            state.showToast("切歌无缝衔接已关闭")
             return true
         case "打开自动缓存", "开启自动缓存":
             state.autoDownload = true; state.persist()
