@@ -7482,31 +7482,77 @@ enum SpotifyDirect {
     private static var tokenCache: [String: (String, Date)] = [:]
     private static let tokenLock = NSLock()
 
+    /// 换凭证的表单要严格编码：跳回地址里的 : 和 /
+    /// 不编码，有些情况下服务器认不出、直接换不到。
+    private static func strictForm(
+        _ fields: [String: String]) -> Data {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return fields.map { key, value in
+            let k = key.addingPercentEncoding(
+                withAllowedCharacters: allowed) ?? key
+            let v = value.addingPercentEncoding(
+                withAllowedCharacters: allowed) ?? value
+            return "\(k)=\(v)"
+        }.joined(separator: "&").data(using: .utf8) ?? Data()
+    }
+
     /// 授权登录（照 Apple 授权同步那套）：系统浏览器
     /// OAuth + PKCE，Google 不拦。拿到 refresh token
     /// 存 Keychain，access token 只放内存过期重换。
+    /// 只回 access token 没回 refresh 时也先接住，
+    /// 别把已经拿到的凭证扔掉报换不到。
     static func oauthCookies(code: String, verifier: String,
                              clientId: String,
                              redirect: String =
                                  "mofmusic://spotify-auth")
         async -> [String: String]? {
-        let r = await ProviderHTTP.json(
-            "https://accounts.spotify.com/api/token",
-            method: "POST",
-            headers: ["Content-Type":
-                "application/x-www-form-urlencoded"],
-            body: ProviderHTTP.form([
-                "grant_type": "authorization_code",
-                "code": code,
-                "redirect_uri": redirect,
-                "client_id": clientId,
-                "code_verifier": verifier]),
-            timeout: 12)
-        guard let obj = r?.0,
-              let refresh = obj["refresh_token"] as? String,
-              !refresh.isEmpty else { return nil }
-        return ["sp_oauth_refresh": refresh,
-                "sp_client_id": clientId]
+        for attempt in 0..<3 {
+            if attempt > 0 {
+                try? await Task.sleep(
+                    nanoseconds: UInt64(attempt) * 1_500_000_000)
+            }
+            let r = await ProviderHTTP.json(
+                "https://accounts.spotify.com/api/token",
+                method: "POST",
+                headers: ["Content-Type":
+                    "application/x-www-form-urlencoded"],
+                body: strictForm([
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "redirect_uri": redirect,
+                    "client_id": clientId,
+                    "code_verifier": verifier]),
+                timeout: 12)
+            let status = r?.1?.statusCode ?? 0
+            if let obj = r?.0 {
+                var out: [String: String] = [
+                    "sp_client_id": clientId]
+                if let refresh = obj["refresh_token"]
+                    as? String, !refresh.isEmpty {
+                    out["sp_oauth_refresh"] = refresh
+                }
+                if let access = obj["access_token"]
+                    as? String, !access.isEmpty {
+                    out["sp_oauth_access"] = access
+                    let expSec = PJSON.int64(
+                        obj["expires_in"])
+                    let exp = Date().timeIntervalSince1970
+                        + Double(expSec > 240
+                                 ? expSec - 120 : 1800)
+                    out["sp_oauth_exp"] = String(Int(exp))
+                }
+                if out["sp_oauth_refresh"] != nil
+                    || out["sp_oauth_access"] != nil {
+                    return out
+                }
+            }
+            // 限流或服务器临时出错才重试；code 本身
+            // 不对时重试也没用，直接报换不到。
+            guard status == 429 || status >= 500
+                    || r == nil else { return nil }
+        }
+        return nil
     }
 
     private static func oauthToken(cookies: [String: String])
@@ -7530,7 +7576,7 @@ enum SpotifyDirect {
             method: "POST",
             headers: ["Content-Type":
                 "application/x-www-form-urlencoded"],
-            body: ProviderHTTP.form([
+            body: strictForm([
                 "grant_type": "refresh_token",
                 "refresh_token": useRefresh,
                 "client_id": clientId]),
@@ -7553,10 +7599,29 @@ enum SpotifyDirect {
         return value
     }
 
+    private static func storedAccess(
+        _ cookies: [String: String]) -> String? {
+        guard let access = cookies["sp_oauth_access"],
+              !access.isEmpty,
+              let expText = cookies["sp_oauth_exp"],
+              let exp = Double(expText),
+              exp > Date().timeIntervalSince1970
+        else { return nil }
+        return access
+    }
+
     private static func token(cookies: [String: String])
         async -> String? {
         if cookies["sp_oauth_refresh"] != nil {
-            return await oauthToken(cookies: cookies)
+            if let value = await oauthToken(cookies: cookies) {
+                return value
+            }
+            // 刷新被限流时，没过期的那份先顶上，
+            // 别一限流就整账号登不上。
+            return storedAccess(cookies)
+        }
+        if cookies["sp_oauth_access"] != nil {
+            return storedAccess(cookies)
         }
         guard let spdc = cookies["sp_dc"], !spdc.isEmpty
         else { return nil }
@@ -7657,40 +7722,63 @@ enum SpotifyDirect {
         if body != nil {
             headers["Content-Type"] = "application/json"
         }
-        let r = await ProviderHTTP.json(
-            "https://api.spotify.com/v1" + path,
-            method: method, headers: headers, body: body,
-            timeout: 12)
-        if r?.1?.statusCode == 401 {
-            // token 被提前作废：清缓存重换一次
-            tokenLock.lock()
-            if let spdc = account.cookies["sp_dc"] {
-                tokenCache[spdc] = nil
+        var refreshed = false
+        var waitSeconds: UInt64 = 0
+        for attempt in 0..<4 {
+            if waitSeconds > 0 {
+                try? await Task.sleep(
+                    nanoseconds: waitSeconds
+                        * 1_000_000_000)
+                waitSeconds = 0
             }
-            if let refresh = account.cookies["sp_oauth_refresh"] {
-                tokenCache[refresh] = nil
-            }
-            tokenLock.unlock()
-            guard let fresh = await token(cookies: account.cookies)
-            else { return nil }
-            headers["Authorization"] = "Bearer \(fresh)"
-            return await ProviderHTTP.json(
+            let r = await ProviderHTTP.json(
                 "https://api.spotify.com/v1" + path,
                 method: method, headers: headers, body: body,
-                timeout: 12)?.0
+                timeout: 12)
+            let status = r?.1?.statusCode ?? 0
+            if status == 401, !refreshed {
+                // token 被提前作废：清缓存重换一次
+                refreshed = true
+                tokenLock.lock()
+                if let spdc = account.cookies["sp_dc"] {
+                    tokenCache[spdc] = nil
+                }
+                if let refresh =
+                    account.cookies["sp_oauth_refresh"] {
+                    tokenCache[refresh] = nil
+                }
+                tokenLock.unlock()
+                guard let fresh = await token(
+                    cookies: account.cookies)
+                else { return nil }
+                headers["Authorization"] = "Bearer \(fresh)"
+                continue
+            }
+            // 这个登录入口很容易被限流：429 时等一下
+            // 再试，别一次被限就报凭证失效。写操作
+            // 不重试，免得重复收藏。
+            if (status == 429
+                || (status >= 500 && method == "GET")),
+               attempt < 3 {
+                waitSeconds = UInt64(attempt + 1) * 2
+                continue
+            }
+            return r?.0
         }
-        return r?.0
+        return nil
     }
 
     static func account(cookies: [String: String])
         async -> MusicAccount? {
         let keep = cookies.filter {
             ["sp_dc", "sp_key", "sp_t",
-             "sp_oauth_refresh",
+             "sp_oauth_refresh", "sp_oauth_access",
+             "sp_oauth_exp",
              "sp_client_id"].contains($0.key)
         }
         guard keep["sp_dc"] != nil
                 || keep["sp_oauth_refresh"] != nil
+                || keep["sp_oauth_access"] != nil
         else { return nil }
         let probe = MusicAccount(
             id: "spotify:probe", platform: "spotify",

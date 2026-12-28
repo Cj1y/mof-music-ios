@@ -15317,6 +15317,278 @@ final class SpotifyAuthPresenter: NSObject,
     }
 }
 
+/// Spotify 网页登录的回环接回：先在本机 127.0.0.1
+/// 上绑好监听并等它就绪，再开系统浏览器授权页。
+/// 点继续后 Spotify 跳回 http://127.0.0.1:端口/login，
+/// 这里接住 code，再 302 跳 mofmusic:// 把授权页关掉。
+/// 监听只绑回环，不走局域网，不用本地网络权限；
+/// 端口被占就换下一个，跳回地址跟着实际端口走。
+final class SpotifyLoopbackLogin: NSObject,
+    ASWebAuthenticationPresentationContextProviding {
+    var onCode: ((String, String, String) -> Void)? = nil
+    var onError: ((String) -> Void)? = nil
+    var onCancel: (() -> Void)? = nil
+    private var listener: NWListener? = nil
+    private var session: ASWebAuthenticationSession? = nil
+    private var captured = false
+    private var opened = false
+    private var clientId = ""
+    private var verifier = ""
+    private var stateValue = ""
+    private var redirect = ""
+    private var bgTask: UIBackgroundTaskIdentifier = .invalid
+    private let queue = DispatchQueue(
+        label: "mofmusic.spotify.loopback")
+    private let ports: [UInt16] =
+        [8898, 8989, 5588, 4381, 8899, 8900]
+
+    func presentationAnchor(
+        for session: ASWebAuthenticationSession)
+        -> ASPresentationAnchor {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .first { $0.isKeyWindow }
+            ?? ASPresentationAnchor()
+    }
+
+    func start(clientId: String) {
+        cancel()
+        captured = false
+        opened = false
+        self.clientId = clientId
+        let chars = Array(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        verifier = String((0..<64).map { _ in
+            chars[Int.random(in: 0..<chars.count)] })
+        stateValue = String((0..<24).map { _ in
+            chars[Int.random(in: 0..<chars.count)] })
+        tryPort(0)
+    }
+
+    func cancel() {
+        listener?.cancel()
+        listener = nil
+        session?.cancel()
+        session = nil
+        endBackground()
+    }
+
+    private func endBackground() {
+        if bgTask != .invalid {
+            UIApplication.shared.endBackgroundTask(bgTask)
+            bgTask = .invalid
+        }
+    }
+
+    private func fail(_ message: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.cancel()
+            self.onError?(message)
+        }
+    }
+
+    private func tryPort(_ index: Int) {
+        guard index < ports.count,
+              let port = NWEndpoint.Port(
+                rawValue: ports[index]) else {
+            fail("登录没打开，再试一次")
+            return
+        }
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        params.includePeerToPeer = false
+        params.requiredLocalEndpoint = .hostPort(
+            host: NWEndpoint.Host("127.0.0.1"), port: port)
+        guard let listener = try? NWListener(using: params)
+        else {
+            tryPort(index + 1)
+            return
+        }
+        self.listener = listener
+        var settled = false
+        listener.stateUpdateHandler = { [weak self] state in
+            guard let self, !settled else { return }
+            switch state {
+            case .ready:
+                settled = true
+                DispatchQueue.main.async {
+                    self.openAuth(port: ports[index])
+                }
+            case .failed, .cancelled:
+                settled = true
+                if !self.opened {
+                    self.tryPort(index + 1)
+                }
+            case .waiting:
+                // 回环监听不该等网络；等太久多半是端口
+                // 或权限问题，换下一个端口再试。
+                self.queue.asyncAfter(
+                    deadline: .now() + 2) { [weak self] in
+                    guard let self, !settled,
+                          !self.opened else { return }
+                    settled = true
+                    listener.cancel()
+                    self.tryPort(index + 1)
+                }
+            default:
+                break
+            }
+        }
+        listener.newConnectionHandler = { [weak self] conn in
+            self?.handle(conn)
+        }
+        listener.start(queue: queue)
+    }
+
+    private func openAuth(port: UInt16) {
+        guard !opened, !captured else { return }
+        opened = true
+        redirect = "http://127.0.0.1:\(port)/login"
+        let digest = SHA256.hash(data: Data(verifier.utf8))
+        let challenge = Data(digest).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let scope = [
+            "user-library-read", "user-library-modify",
+            "playlist-read-private",
+            "playlist-read-collaborative",
+            "user-read-recently-played", "user-top-read",
+            "user-read-private",
+            "user-read-playback-state",
+            "user-modify-playback-state",
+            "user-read-currently-playing",
+        ].joined(separator: " ")
+        var comps = URLComponents(
+            string: "https://accounts.spotify.com/authorize")!
+        comps.queryItems = [
+            URLQueryItem(name: "client_id", value: clientId),
+            URLQueryItem(name: "response_type", value: "code"),
+            URLQueryItem(name: "redirect_uri", value: redirect),
+            URLQueryItem(name: "scope", value: scope),
+            URLQueryItem(name: "state", value: stateValue),
+            URLQueryItem(name: "code_challenge_method",
+                         value: "S256"),
+            URLQueryItem(name: "code_challenge",
+                         value: challenge),
+        ]
+        guard let url = comps.url else {
+            fail("登录没打开，再试一次")
+            return
+        }
+        // 切去谷歌或 Spotify 确认时，别让系统把本机
+        // 监听挂掉，点继续跳回来还要靠它接。
+        bgTask = UIApplication.shared.beginBackgroundTask(
+            withName: "spotify-login") { [weak self] in
+            self?.endBackground()
+        }
+        let session = ASWebAuthenticationSession(
+            url: url, callbackURLScheme: "mofmusic"
+        ) { [weak self] _, err in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.listener?.cancel()
+                self.listener = nil
+                self.session = nil
+                self.endBackground()
+                if self.captured { return }
+                if let err = err as? ASWebAuthenticationSessionError,
+                   err.code == .canceledLogin {
+                    self.onCancel?()
+                } else {
+                    self.onError?("登录没完成，再试一次")
+                }
+            }
+        }
+        session.presentationContextProvider = self
+        session.prefersEphemeralWebBrowserSession = false
+        self.session = session
+        if !session.start() {
+            fail("登录页没打开，再试一次")
+        }
+    }
+
+    private final class Buffer { var data = Data() }
+
+    private func handle(_ conn: NWConnection) {
+        let buffer = Buffer()
+        conn.start(queue: queue)
+        receive(conn, buffer: buffer)
+    }
+
+    private func receive(_ conn: NWConnection,
+                         buffer: Buffer) {
+        conn.receive(minimumIncompleteLength: 1,
+                     maximumLength: 16384) {
+            [weak self] data, _, isComplete, _ in
+            guard let self else { conn.cancel(); return }
+            if let data { buffer.data.append(data) }
+            let text = String(data: buffer.data,
+                              encoding: .utf8) ?? ""
+            let headerDone = text.contains("\r\n\r\n")
+            if !headerDone, !isComplete,
+               buffer.data.count < 65536 {
+                self.receive(conn, buffer: buffer)
+                return
+            }
+            self.respond(conn, request: text)
+        }
+    }
+
+    private func respond(_ conn: NWConnection,
+                         request: String) {
+        let path = request.split(separator: " ")
+            .dropFirst().first.map(String.init) ?? ""
+        let comps = URLComponents(
+            string: "http://127.0.0.1" + path)
+        guard comps?.path == "/login" else {
+            send(conn, status: "404 Not Found", location: nil)
+            return
+        }
+        let items = comps?.queryItems ?? []
+        let code = items.first(
+            where: { $0.name == "code" })?.value
+        let backState = items.first(
+            where: { $0.name == "state" })?.value
+        let hasError = items.contains(
+            where: { $0.name == "error" })
+        // 先把授权页关掉回到软件，再换凭证；
+        // 接没接到、状态对不对，都当场说清，不装成功。
+        captured = true
+        send(conn, status: "302 Found",
+             location: "mofmusic://spotify-auth")
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.listener?.cancel()
+            self.listener = nil
+            self.endBackground()
+            if hasError || code == nil
+                || backState != self.stateValue {
+                self.onError?("没接到凭证，再试一次")
+            } else if let code {
+                self.onCode?(code, self.verifier,
+                             self.redirect)
+            }
+        }
+    }
+
+    private func send(_ conn: NWConnection, status: String,
+                      location: String?) {
+        var reply = "HTTP/1.1 \(status)\r\n"
+        if let location {
+            reply += "Location: \(location)\r\n"
+        }
+        reply += "Content-Length: 0\r\n"
+            + "Connection: close\r\n\r\n"
+        conn.send(content: Data(reply.utf8),
+                  completion: .contentProcessed { _ in
+            conn.cancel()
+        })
+    }
+}
+
 struct LoginSheet: View {
     let platform: String
     @EnvironmentObject var state: AppState
@@ -15334,8 +15606,7 @@ struct LoginSheet: View {
     @AppStorage("spotifyClientId") private var spotifyClientId = ""
     @State private var authSession: ASWebAuthenticationSession? = nil
     @State private var authPresenter = SpotifyAuthPresenter()
-    @State private var spotifyListener: NWListener? = nil
-    @State private var spotifyCodeCaptured = false
+    @State private var spotifyLogin = SpotifyLoopbackLogin()
 
     var body: some View {
         NavigationStack {
@@ -15394,7 +15665,7 @@ struct LoginSheet: View {
                     method = ProviderAPI.loginMethods(platform).first ?? ""
                 }
             }
-            .onDisappear { pollTask?.cancel(); spotifyListener?.cancel() }
+            .onDisappear { pollTask?.cancel(); spotifyLogin.cancel() }
         }
         // 网页里滑动/点登录面板不能把整个登录页拖收掉，
         // 只能点取消或登录成功后关
@@ -15441,124 +15712,36 @@ struct LoginSheet: View {
         }
     }
     // 谷歌不让在软件内嵌网页里登录，换 UA 也没用。
-    // 网页登录改走系统浏览器授权：不用填编号，
-    // 登录完跳回本机地址，软件自己接住换凭证同步。
+    // 网页登录走系统浏览器授权：不用填编号，点继续
+    // 后跳回本机回环地址，软件自己接住换凭证同步。
+    // 旧版监听没绑回环、没等就绪就开登录页，点继续
+    // 跳回来时没人接，凭证就丢了。现在先绑好回环
+    // 监听、等它真就绪，再开登录页。
     private func startSpotifyWebLogin() {
         error = ""
-        spotifyCodeCaptured = false
-        let clientId = "65b708073fc0480ea92a077233ca87bd"
-        let redirect = "http://127.0.0.1:8898/login"
-        let chars = Array(
-            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
-        let verifier = String((0..<64).map { _ in
-            chars[Int.random(in: 0..<chars.count)] })
-        let stateValue = String((0..<24).map { _ in
-            chars[Int.random(in: 0..<chars.count)] })
-        let digest = SHA256.hash(data: Data(verifier.utf8))
-        let challenge = Data(digest).base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
-        let scope = [
-            "user-library-read", "user-library-modify",
-            "playlist-read-private",
-            "playlist-read-collaborative",
-            "user-read-recently-played", "user-top-read",
-            "user-read-private",
-            "user-read-playback-state",
-            "user-modify-playback-state",
-            "user-read-currently-playing",
-        ].joined(separator: " ")
-        var comps = URLComponents(
-            string: "https://accounts.spotify.com/authorize")!
-        comps.queryItems = [
-            URLQueryItem(name: "client_id", value: clientId),
-            URLQueryItem(name: "response_type", value: "code"),
-            URLQueryItem(name: "redirect_uri", value: redirect),
-            URLQueryItem(name: "scope", value: scope),
-            URLQueryItem(name: "state", value: stateValue),
-            URLQueryItem(name: "code_challenge_method",
-                         value: "S256"),
-            URLQueryItem(name: "code_challenge",
-                         value: challenge),
-        ]
-        guard let url = comps.url,
-              let port = NWEndpoint.Port(rawValue: 8898),
-              let listener = try? NWListener(
-                using: .tcp, on: port) else {
-            error = "登录没打开，再试一次"
-            return
-        }
-        spotifyListener?.cancel()
-        spotifyListener = listener
-        listener.newConnectionHandler = { conn in
-            conn.start(queue: .main)
-            conn.receive(minimumIncompleteLength: 1,
-                         maximumLength: 16384) { data, _, _, _ in
-                let text = data.flatMap {
-                    String(data: $0, encoding: .utf8) } ?? ""
-                let path = text.split(separator: " ")
-                    .dropFirst().first.map(String.init) ?? ""
-                let items = URLComponents(
-                    string: "http://127.0.0.1" + path)?
-                    .queryItems ?? []
-                let code = items.first(
-                    where: { $0.name == "code" })?.value
-                let backState = items.first(
-                    where: { $0.name == "state" })?.value
-                let body = "<html><meta charset=utf-8>"
-                    + "<body>登录成功，回到 Mof Music</body></html>"
-                let reply = "HTTP/1.1 200 OK\r\n"
-                    + "Content-Type: text/html; charset=utf-8\r\n"
-                    + "Content-Length: \(body.utf8.count)\r\n"
-                    + "Connection: close\r\n\r\n" + body
-                conn.send(content: Data(reply.utf8),
-                          completion: .contentProcessed { _ in
-                    conn.cancel()
-                })
-                guard let code, backState == stateValue
-                else { return }
-                Task { @MainActor in
-                    spotifyCodeCaptured = true
-                    authSession?.cancel()
-                    spotifyListener?.cancel()
-                    spotifyListener = nil
-                    if let cookies = await SpotifyDirect
-                        .oauthCookies(code: code,
-                                      verifier: verifier,
-                                      clientId: clientId,
-                                      redirect: redirect) {
-                        busy = false
-                        finish(cookies: cookies)
-                    } else {
-                        busy = false
-                        error = "没登录上，再试一次"
-                    }
-                }
-            }
-        }
-        listener.start(queue: .main)
         busy = true
-        let session = ASWebAuthenticationSession(
-            url: url, callbackURLScheme: "mofmusic"
-        ) { _, _ in
-            Task { @MainActor in
-                if !spotifyCodeCaptured {
-                    busy = false
-                    spotifyListener?.cancel()
-                    spotifyListener = nil
+        let clientId = "65b708073fc0480ea92a077233ca87bd"
+        spotifyLogin.onCancel = {
+            busy = false
+        }
+        spotifyLogin.onError = { message in
+            busy = false
+            error = message
+        }
+        spotifyLogin.onCode = { code, verifier, redirect in
+            Task {
+                let cookies = await SpotifyDirect.oauthCookies(
+                    code: code, verifier: verifier,
+                    clientId: clientId, redirect: redirect)
+                busy = false
+                if let cookies {
+                    finish(cookies: cookies)
+                } else {
+                    error = "凭证换不到，再试一次"
                 }
             }
         }
-        session.presentationContextProvider = authPresenter
-        session.prefersEphemeralWebBrowserSession = false
-        authSession = session
-        if !session.start() {
-            busy = false
-            spotifyListener?.cancel()
-            spotifyListener = nil
-            error = "登录页没打开，再试一次"
-        }
+        spotifyLogin.start(clientId: clientId)
     }
     @ViewBuilder private var spotifyAuthArea: some View {
         VStack(spacing: 14) {
