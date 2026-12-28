@@ -7999,7 +7999,7 @@ enum ProviderAPI {
         case "qishui": return ["扫码登录", "短信登录", "网页登录", "Cookie 登录"]
         case "bodian": return ["扫码登录", "Cookie 登录"]
         case "apple": return ["授权同步"]
-        case "spotify": return ["网页登录", "Cookie 登录", "授权登录"]
+        case "spotify": return ["网页登录"]
         default: return []
         }
     }
