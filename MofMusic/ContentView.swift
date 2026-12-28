@@ -15656,8 +15656,25 @@ struct WebLoginView: UIViewRepresentable {
         let view = WKWebView(frame: .zero, configuration: config)
         view.navigationDelegate = context.coordinator
         view.uiDelegate = context.coordinator
-        view.customUserAgent =
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+        if platform == "spotify" {
+            // Spotify 里点 Google 登录，桌面 Chrome 的
+            // UA 和 iPhone 的 WebKit 对不上，Google 会
+            // 拦「此浏览器或应用可能不安全」。换成和
+            // 本机系统版本一致的 iPhone Safari UA。
+            let version = UIDevice.current.systemVersion
+            let os = version.replacingOccurrences(
+                of: ".", with: "_")
+            let major = version.split(separator: ".")
+                .first.map(String.init) ?? "18"
+            view.customUserAgent =
+                "Mozilla/5.0 (iPhone; CPU iPhone OS \(os) "
+                + "like Mac OS X) AppleWebKit/605.1.15 "
+                + "(KHTML, like Gecko) Version/\(major).0 "
+                + "Mobile/15E148 Safari/604.1"
+        } else {
+            view.customUserAgent =
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+        }
         let address: String
         switch platform {
         case "netease": address = "https://music.163.com/m/login"
