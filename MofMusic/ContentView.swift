@@ -15630,7 +15630,7 @@ final class SpotifyLoopbackLogin: NSObject,
                 if let err = err as NSError?,
                    err.domain
                        == ASWebAuthenticationSessionErrorDomain,
-                   err.code == ASWebAuthenticationSessionError.Code
+                   err.code == ASWebAuthenticationSessionError
                        .canceledLogin.rawValue {
                     self.onCancel?()
                 } else {
