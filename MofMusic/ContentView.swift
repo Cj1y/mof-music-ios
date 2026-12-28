@@ -15400,24 +15400,25 @@ final class SpotifyLoopbackLogin: NSObject,
         params.allowLocalEndpointReuse = true
         params.includePeerToPeer = false
         params.requiredLocalEndpoint = .hostPort(
-            host: NWEndpoint.Host("127.0.0.1"), port: port)
+            host: .ipv4(IPv4Address("127.0.0.1")!),
+            port: port)
         guard let listener = try? NWListener(using: params)
         else {
             tryPort(index + 1)
             return
         }
         self.listener = listener
-        var settled = false
+        let settled = Flag()
         listener.stateUpdateHandler = { [weak self] state in
-            guard let self, !settled else { return }
+            guard let self, !settled.value else { return }
             switch state {
             case .ready:
-                settled = true
+                settled.value = true
                 DispatchQueue.main.async {
                     self.openAuth(port: ports[index])
                 }
             case .failed, .cancelled:
-                settled = true
+                settled.value = true
                 if !self.opened {
                     self.tryPort(index + 1)
                 }
@@ -15426,9 +15427,9 @@ final class SpotifyLoopbackLogin: NSObject,
                 // 或权限问题，换下一个端口再试。
                 self.queue.asyncAfter(
                     deadline: .now() + 2) { [weak self] in
-                    guard let self, !settled,
+                    guard let self, !settled.value,
                           !self.opened else { return }
-                    settled = true
+                    settled.value = true
                     listener.cancel()
                     self.tryPort(index + 1)
                 }
@@ -15494,8 +15495,11 @@ final class SpotifyLoopbackLogin: NSObject,
                 self.session = nil
                 self.endBackground()
                 if self.captured { return }
-                if let err = err as? ASWebAuthenticationSessionError,
-                   err.code == .canceledLogin {
+                if let err = err as NSError?,
+                   err.domain
+                       == ASWebAuthenticationSessionErrorDomain,
+                   err.code == ASWebAuthenticationSessionError.Code
+                       .canceledLogin.rawValue {
                     self.onCancel?()
                 } else {
                     self.onError?("登录没完成，再试一次")
@@ -15511,6 +15515,7 @@ final class SpotifyLoopbackLogin: NSObject,
     }
 
     private final class Buffer { var data = Data() }
+    private final class Flag { var value = false }
 
     private func handle(_ conn: NWConnection) {
         let buffer = Buffer()
@@ -15724,12 +15729,14 @@ struct LoginSheet: View {
         spotifyLogin.onCancel = {
             busy = false
         }
-        spotifyLogin.onError = { message in
+        spotifyLogin.onError = { (message: String) in
             busy = false
             error = message
         }
-        spotifyLogin.onCode = { code, verifier, redirect in
-            Task {
+        spotifyLogin.onCode = {
+            (code: String, verifier: String,
+             redirect: String) in
+            Task { @MainActor in
                 let cookies = await SpotifyDirect.oauthCookies(
                     code: code, verifier: verifier,
                     clientId: clientId, redirect: redirect)
