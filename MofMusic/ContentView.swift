@@ -11,6 +11,8 @@ import CoreImage.CIFilterBuiltins
 import MediaPlayer
 import StoreKit
 import LinkPresentation
+import AuthenticationServices
+import CryptoKit
 
 // MARK: - 网页液态玻璃配色（照真站 theme-glass 变量）
 enum G {
@@ -15302,6 +15304,19 @@ private struct LoginTarget: Identifiable {
     var id: String { platform }
 }
 
+final class SpotifyAuthPresenter: NSObject,
+    ASWebAuthenticationPresentationContextProviding {
+    func presentationAnchor(
+        for session: ASWebAuthenticationSession)
+        -> ASPresentationAnchor {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .first { $0.isKeyWindow }
+            ?? ASPresentationAnchor()
+    }
+}
+
 struct LoginSheet: View {
     let platform: String
     @EnvironmentObject var state: AppState
@@ -15316,6 +15331,9 @@ struct LoginSheet: View {
     @State private var busy = false
     @State private var error = ""
     @State private var pollTask: Task<Void, Never>? = nil
+    @AppStorage("spotifyClientId") private var spotifyClientId = ""
+    @State private var authSession: ASWebAuthenticationSession? = nil
+    @State private var authPresenter = SpotifyAuthPresenter()
 
     var body: some View {
         NavigationStack {
@@ -15333,6 +15351,8 @@ struct LoginSheet: View {
                     }
                     if platform == "apple" {
                         appleArea
+                    } else if method == "授权登录" {
+                        spotifyAuthArea
                     } else if method == "网页扫码" || method == "网页登录" {
                         WebLoginView(platform: platform) { cookies in
                             finish(cookies: cookies)
@@ -15399,6 +15419,101 @@ struct LoginSheet: View {
             .font(.system(size: 16, weight: .semibold))
             .frame(maxWidth: .infinity).frame(height: 50)
             .systemGlassButton(prominent: true)
+        }
+    }
+    @ViewBuilder private var spotifyAuthArea: some View {
+        VStack(spacing: 14) {
+            TextField("Spotify Client ID", text: $spotifyClientId)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .font(.system(size: 15)).settingsRow()
+                .background(G.groupedCard)
+                .clipShape(RoundedRectangle(cornerRadius: 28,
+                                            style: .continuous))
+            Text("回调地址填 mofmusic://spotify-auth")
+                .font(.system(size: 13))
+                .foregroundStyle(G.inkSoft)
+            Button(busy ? "授权中…" : "授权同步") {
+                startSpotifyAuth()
+            }
+            .disabled(busy || spotifyClientId
+                .trimmingCharacters(in: .whitespaces).isEmpty)
+            .font(.system(size: 16, weight: .semibold))
+            .frame(maxWidth: .infinity).frame(height: 50)
+            .systemGlassButton(prominent: true)
+        }
+    }
+    private func startSpotifyAuth() {
+        let clientId = spotifyClientId
+            .trimmingCharacters(in: .whitespaces)
+        guard !clientId.isEmpty else { return }
+        error = ""
+        let chars = Array(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        let verifier = String((0..<64).map { _ in
+            chars[Int.random(in: 0..<chars.count)] })
+        let digest = SHA256.hash(data: Data(verifier.utf8))
+        let challenge = Data(digest).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let scope = [
+            "user-library-read", "user-library-modify",
+            "playlist-read-private",
+            "playlist-read-collaborative",
+            "user-read-recently-played", "user-top-read",
+            "user-read-playback-state",
+            "user-modify-playback-state",
+            "user-read-currently-playing",
+        ].joined(separator: " ")
+        var comps = URLComponents(
+            string: "https://accounts.spotify.com/authorize")!
+        comps.queryItems = [
+            URLQueryItem(name: "client_id", value: clientId),
+            URLQueryItem(name: "response_type", value: "code"),
+            URLQueryItem(name: "redirect_uri",
+                         value: "mofmusic://spotify-auth"),
+            URLQueryItem(name: "scope", value: scope),
+            URLQueryItem(name: "code_challenge_method",
+                         value: "S256"),
+            URLQueryItem(name: "code_challenge",
+                         value: challenge),
+        ]
+        guard let url = comps.url else { return }
+        busy = true
+        let session = ASWebAuthenticationSession(
+            url: url, callbackURLScheme: "mofmusic"
+        ) { callback, _ in
+            Task { @MainActor in
+                guard let callback,
+                      let code = URLComponents(
+                        url: callback,
+                        resolvingAgainstBaseURL: false)?
+                        .queryItems?.first(
+                            where: { $0.name == "code" })?.value
+                else {
+                    busy = false
+                    error = "没授权，歌单同步不了"
+                    return
+                }
+                if let cookies = await SpotifyDirect
+                    .oauthCookies(code: code,
+                                  verifier: verifier,
+                                  clientId: clientId) {
+                    busy = false
+                    finish(cookies: cookies)
+                } else {
+                    busy = false
+                    error = "没授权上，检查 Client ID 和回调地址"
+                }
+            }
+        }
+        session.presentationContextProvider = authPresenter
+        session.prefersEphemeralWebBrowserSession = false
+        authSession = session
+        if !session.start() {
+            busy = false
+            error = "授权页没打开，再试一次"
         }
     }
     @ViewBuilder private var qrArea: some View {
