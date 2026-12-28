@@ -7563,27 +7563,83 @@ enum SpotifyDirect {
             tokenLock.unlock(); return hit.0
         }
         tokenLock.unlock()
-        var cookie = "sp_dc=\(spdc)"
-        if let key = cookies["sp_key"], !key.isEmpty {
-            cookie += "; sp_key=\(key)"
+        var parts = ["sp_dc=\(spdc)"]
+        for name in ["sp_key", "sp_t"] {
+            if let v = cookies[name], !v.isEmpty {
+                parts.append("\(name)=\(v)")
+            }
         }
-        let r = await ProviderHTTP.json(
-            "https://open.spotify.com/get_access_token"
-            + "?reason=transport&productType=web_player",
-            headers: ["User-Agent": ua, "Cookie": cookie,
-                      "Referer": "https://open.spotify.com/"],
-            timeout: 10)
-        guard let obj = r?.0,
-              obj["isAnonymous"] as? Bool != true,
-              let value = obj["accessToken"] as? String,
-              !value.isEmpty else { return nil }
-        let expMs = PJSON.int64(obj["accessTokenExpirationTimestampMs"])
-        let exp = expMs > 0
-            ? Date(timeIntervalSince1970: Double(expMs) / 1000 - 120)
-            : Date().addingTimeInterval(1800)
-        tokenLock.lock(); tokenCache[spdc] = (value, exp)
-        tokenLock.unlock()
-        return value
+        let cookie = parts.joined(separator: "; ")
+        let headers = ["User-Agent": ua, "Cookie": cookie,
+                       "Referer": "https://open.spotify.com/"]
+        // 旧 get_access_token 已停用：现在要带网页播放器
+        // 的时间码去 /api/token 换，少了就一直换不到，
+        // 登录页就会报凭证失效。先问服务器时间对齐。
+        var serverTime = Int(Date().timeIntervalSince1970)
+        if let st = await ProviderHTTP.json(
+            "https://open.spotify.com/api/server-time",
+            headers: headers, timeout: 8)?.0 {
+            let t = PJSON.int64(st["serverTime"])
+            if t > 0 { serverTime = Int(t) }
+        }
+        let localTime = Int(Date().timeIntervalSince1970)
+        for (ver, secret) in totpSecrets {
+            let totp = totpCode(secret: secret, time: localTime)
+            let totpServer = totpCode(secret: secret,
+                                      time: serverTime)
+            let r = await ProviderHTTP.json(
+                "https://open.spotify.com/api/token"
+                + "?reason=init&productType=web-player"
+                + "&totp=\(totp)&totpServer=\(totpServer)"
+                + "&totpVer=\(ver)",
+                headers: headers, timeout: 10)
+            guard let obj = r?.0,
+                  obj["isAnonymous"] as? Bool != true,
+                  let value = obj["accessToken"] as? String,
+                  !value.isEmpty else { continue }
+            let expMs = PJSON.int64(
+                obj["accessTokenExpirationTimestampMs"])
+            let exp = expMs > 0
+                ? Date(timeIntervalSince1970:
+                        Double(expMs) / 1000 - 120)
+                : Date().addingTimeInterval(1800)
+            tokenLock.lock(); tokenCache[spdc] = (value, exp)
+            tokenLock.unlock()
+            return value
+        }
+        return nil
+    }
+
+    /// 网页播放器时间码的密钥，最新版在前，轮换了
+    /// 旧版会被服务器拒，自动试下一版。
+    private static let totpSecrets: [(Int, String)] = [
+        (61, ",7/*F(\"rLJ2oxaKL^f+E1xvP@N"),
+        (60, "OmE{ZA.J^\":0FG\\Uz?[@WW"),
+        (59, "{iOFn;4}<1PFYKPV?5{%u14]M>/V0hDH"),
+    ]
+
+    private static func totpCode(secret: String,
+                                 time: Int) -> String {
+        var key = ""
+        for (i, scalar) in secret.unicodeScalars.enumerated() {
+            key += String(Int(scalar.value) ^ (i % 33 + 9))
+        }
+        var counter = UInt64(max(0, time) / 30)
+        var counterBytes = [UInt8](repeating: 0, count: 8)
+        for i in stride(from: 7, through: 0, by: -1) {
+            counterBytes[i] = UInt8(counter & 0xff)
+            counter >>= 8
+        }
+        let mac = HMAC<Insecure.SHA1>.authenticationCode(
+            for: Data(counterBytes),
+            using: SymmetricKey(data: Data(key.utf8)))
+        let bytes = [UInt8](mac)
+        let offset = Int(bytes[bytes.count - 1] & 0x0f)
+        let code = (Int(bytes[offset] & 0x7f) << 24)
+            | (Int(bytes[offset + 1]) << 16)
+            | (Int(bytes[offset + 2]) << 8)
+            | Int(bytes[offset + 3])
+        return String(format: "%06d", code % 1_000_000)
     }
 
     private static func api(_ path: String,
@@ -7627,7 +7683,8 @@ enum SpotifyDirect {
     static func account(cookies: [String: String])
         async -> MusicAccount? {
         let keep = cookies.filter {
-            ["sp_dc", "sp_key", "sp_oauth_refresh",
+            ["sp_dc", "sp_key", "sp_t",
+             "sp_oauth_refresh",
              "sp_client_id"].contains($0.key)
         }
         guard keep["sp_dc"] != nil
@@ -7940,7 +7997,7 @@ enum ProviderAPI {
         case "qishui": return ["扫码登录", "短信登录", "网页登录", "Cookie 登录"]
         case "bodian": return ["扫码登录", "Cookie 登录"]
         case "apple": return ["授权同步"]
-        case "spotify": return ["授权登录", "网页登录", "Cookie 登录"]
+        case "spotify": return ["网页登录", "Cookie 登录", "授权登录"]
         default: return []
         }
     }

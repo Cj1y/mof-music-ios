@@ -15600,8 +15600,10 @@ struct LoginSheet: View {
         }
     }
     private func finish(cookies: [String: String]) {
+        // 同一份凭证别叠着校验，后到的失败会盖掉先到的
+        guard !busy else { return }
+        busy = true
         Task {
-            busy = true
             let account = await ProviderAPI.validate(
                 platform: platform, cookies: cookies)
             busy = false
@@ -15704,6 +15706,14 @@ struct WebLoginView: UIViewRepresentable {
             check(webView)
         }
         func check(_ webView: WKWebView) {
+            // Spotify 还在登录页（输账号密码那步）时就
+            // 已经有 sp_dc 了，那是没登录的凭证，提前拿
+            // 去校验必失败、还会当场报凭证失效。等页面
+            // 真跳回 open.spotify.com 再读凭证校验。
+            if parent.platform == "spotify",
+               webView.url?.host != "open.spotify.com" {
+                return
+            }
             webView.configuration.websiteDataStore.httpCookieStore
                 .getAllCookies { [weak self] cookies in
                     guard let self else { return }
