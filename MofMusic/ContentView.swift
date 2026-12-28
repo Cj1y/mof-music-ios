@@ -1,3 +1,4 @@
+// Retrigger build 2026-12-28: playlist title only, no username, focus pin after liked
 import SwiftUI
 import PhotosUI
 import UIKit
@@ -4568,7 +4569,7 @@ struct PlaylistsView: View {
                     localCoverId: pl.id, name: pl.name,
                     destination: .local(pl))
             }))
-        // 置顶只进焦点大图（我喜欢后面），下面歌单顺序不动
+        // 置顶只进焦点大图：我喜欢+置顶+最近3首，下面顺序不动
         return groups
     }
     private func visibleGroups(
