@@ -7486,7 +7486,9 @@ enum SpotifyDirect {
     /// OAuth + PKCE，Google 不拦。拿到 refresh token
     /// 存 Keychain，access token 只放内存过期重换。
     static func oauthCookies(code: String, verifier: String,
-                             clientId: String)
+                             clientId: String,
+                             redirect: String =
+                                 "mofmusic://spotify-auth")
         async -> [String: String]? {
         let r = await ProviderHTTP.json(
             "https://accounts.spotify.com/api/token",
@@ -7496,7 +7498,7 @@ enum SpotifyDirect {
             body: ProviderHTTP.form([
                 "grant_type": "authorization_code",
                 "code": code,
-                "redirect_uri": "mofmusic://spotify-auth",
+                "redirect_uri": redirect,
                 "client_id": clientId,
                 "code_verifier": verifier]),
             timeout: 12)

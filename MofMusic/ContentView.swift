@@ -15334,6 +15334,8 @@ struct LoginSheet: View {
     @AppStorage("spotifyClientId") private var spotifyClientId = ""
     @State private var authSession: ASWebAuthenticationSession? = nil
     @State private var authPresenter = SpotifyAuthPresenter()
+    @State private var spotifyListener: NWListener? = nil
+    @State private var spotifyCodeCaptured = false
 
     var body: some View {
         NavigationStack {
@@ -15351,6 +15353,9 @@ struct LoginSheet: View {
                     }
                     if platform == "apple" {
                         appleArea
+                    } else if platform == "spotify",
+                              method == "网页登录" {
+                        spotifyWebArea
                     } else if method == "授权登录" {
                         spotifyAuthArea
                     } else if method == "网页扫码" || method == "网页登录" {
@@ -15389,7 +15394,7 @@ struct LoginSheet: View {
                     method = ProviderAPI.loginMethods(platform).first ?? ""
                 }
             }
-            .onDisappear { pollTask?.cancel() }
+            .onDisappear { pollTask?.cancel(); spotifyListener?.cancel() }
         }
         // 网页里滑动/点登录面板不能把整个登录页拖收掉，
         // 只能点取消或登录成功后关
@@ -15419,6 +15424,140 @@ struct LoginSheet: View {
             .font(.system(size: 16, weight: .semibold))
             .frame(maxWidth: .infinity).frame(height: 50)
             .systemGlassButton(prominent: true)
+        }
+    }
+    @ViewBuilder private var spotifyWebArea: some View {
+        VStack(spacing: 14) {
+            Button(busy ? "登录中…" : "网页登录") {
+                startSpotifyWebLogin()
+            }
+            .disabled(busy)
+            .font(.system(size: 16, weight: .semibold))
+            .frame(maxWidth: .infinity).frame(height: 50)
+            .systemGlassButton(prominent: true)
+            Text("点开后在系统浏览器里登录，谷歌登录也能用")
+                .font(.system(size: 13))
+                .foregroundStyle(G.inkSoft)
+        }
+    }
+    // 谷歌不让在软件内嵌网页里登录，换 UA 也没用。
+    // 网页登录改走系统浏览器授权：不用填编号，
+    // 登录完跳回本机地址，软件自己接住换凭证同步。
+    private func startSpotifyWebLogin() {
+        error = ""
+        spotifyCodeCaptured = false
+        let clientId = "65b708073fc0480ea92a077233ca87bd"
+        let redirect = "http://127.0.0.1:8898/login"
+        let chars = Array(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        let verifier = String((0..<64).map { _ in
+            chars[Int.random(in: 0..<chars.count)] })
+        let stateValue = String((0..<24).map { _ in
+            chars[Int.random(in: 0..<chars.count)] })
+        let digest = SHA256.hash(data: Data(verifier.utf8))
+        let challenge = Data(digest).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let scope = [
+            "user-library-read", "user-library-modify",
+            "playlist-read-private",
+            "playlist-read-collaborative",
+            "user-read-recently-played", "user-top-read",
+            "user-read-private",
+            "user-read-playback-state",
+            "user-modify-playback-state",
+            "user-read-currently-playing",
+        ].joined(separator: " ")
+        var comps = URLComponents(
+            string: "https://accounts.spotify.com/authorize")!
+        comps.queryItems = [
+            URLQueryItem(name: "client_id", value: clientId),
+            URLQueryItem(name: "response_type", value: "code"),
+            URLQueryItem(name: "redirect_uri", value: redirect),
+            URLQueryItem(name: "scope", value: scope),
+            URLQueryItem(name: "state", value: stateValue),
+            URLQueryItem(name: "code_challenge_method",
+                         value: "S256"),
+            URLQueryItem(name: "code_challenge",
+                         value: challenge),
+        ]
+        guard let url = comps.url,
+              let port = NWEndpoint.Port(rawValue: 8898),
+              let listener = try? NWListener(
+                using: .tcp, on: port) else {
+            error = "登录没打开，再试一次"
+            return
+        }
+        spotifyListener?.cancel()
+        spotifyListener = listener
+        listener.newConnectionHandler = { conn in
+            conn.start(queue: .main)
+            conn.receive(minimumIncompleteLength: 1,
+                         maximumLength: 16384) { data, _, _, _ in
+                let text = data.flatMap {
+                    String(data: $0, encoding: .utf8) } ?? ""
+                let path = text.split(separator: " ")
+                    .dropFirst().first.map(String.init) ?? ""
+                let items = URLComponents(
+                    string: "http://127.0.0.1" + path)?
+                    .queryItems ?? []
+                let code = items.first(
+                    where: { $0.name == "code" })?.value
+                let backState = items.first(
+                    where: { $0.name == "state" })?.value
+                let body = "<html><meta charset=utf-8>"
+                    + "<body>登录成功，回到 Mof Music</body></html>"
+                let reply = "HTTP/1.1 200 OK\r\n"
+                    + "Content-Type: text/html; charset=utf-8\r\n"
+                    + "Content-Length: \(body.utf8.count)\r\n"
+                    + "Connection: close\r\n\r\n" + body
+                conn.send(content: Data(reply.utf8),
+                          completion: .contentProcessed { _ in
+                    conn.cancel()
+                })
+                guard let code, backState == stateValue
+                else { return }
+                Task { @MainActor in
+                    spotifyCodeCaptured = true
+                    authSession?.cancel()
+                    spotifyListener?.cancel()
+                    spotifyListener = nil
+                    if let cookies = await SpotifyDirect
+                        .oauthCookies(code: code,
+                                      verifier: verifier,
+                                      clientId: clientId,
+                                      redirect: redirect) {
+                        busy = false
+                        finish(cookies: cookies)
+                    } else {
+                        busy = false
+                        error = "没登录上，再试一次"
+                    }
+                }
+            }
+        }
+        listener.start(queue: .main)
+        busy = true
+        let session = ASWebAuthenticationSession(
+            url: url, callbackURLScheme: "mofmusic"
+        ) { _, _ in
+            Task { @MainActor in
+                if !spotifyCodeCaptured {
+                    busy = false
+                    spotifyListener?.cancel()
+                    spotifyListener = nil
+                }
+            }
+        }
+        session.presentationContextProvider = authPresenter
+        session.prefersEphemeralWebBrowserSession = false
+        authSession = session
+        if !session.start() {
+            busy = false
+            spotifyListener?.cancel()
+            spotifyListener = nil
+            error = "登录页没打开，再试一次"
         }
     }
     @ViewBuilder private var spotifyAuthArea: some View {
@@ -15689,6 +15828,7 @@ struct WebLoginView: UIViewRepresentable {
         var timer: Timer? = nil
         var lastHash = ""
         var lastSentAt = Date.distantPast
+        var spotifyRedirected = false
         // QQ 登录点开是弹窗，WKWebView 默认拦掉，
         // 不接住就在本页打开，登录页永远出不来
         func webView(_ webView: WKWebView,
@@ -15719,6 +15859,7 @@ struct WebLoginView: UIViewRepresentable {
                url.host == "open.spotify.com"
                 || url.scheme == "spotify" {
                 decisionHandler(.cancel)
+                spotifyRedirected = true
                 check(webView, force: true)
                 return
             }
@@ -15730,6 +15871,7 @@ struct WebLoginView: UIViewRepresentable {
             // 去校验必失败、还会当场报凭证失效。等页面
             // 真跳回 open.spotify.com 再读凭证校验。
             if parent.platform == "spotify", !force,
+               !spotifyRedirected,
                webView.url?.host != "open.spotify.com" {
                 return
             }
