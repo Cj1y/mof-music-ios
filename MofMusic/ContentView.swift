@@ -15705,12 +15705,31 @@ struct WebLoginView: UIViewRepresentable {
                      didFinish navigation: WKNavigation!) {
             check(webView)
         }
-        func check(_ webView: WKWebView) {
+        // Spotify 登录成功会跳 open.spotify.com，系统
+        // 会把这个跳转接走、直接打开 Spotify app，
+        // 登录页就没了、凭证也没读回来。拦住这次跳转
+        // 留在登录页里，这时凭证已经写好，直接读。
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy)
+                -> Void) {
+            if parent.platform == "spotify",
+               let url = navigationAction.request.url,
+               url.host == "open.spotify.com"
+                || url.scheme == "spotify" {
+                decisionHandler(.cancel)
+                check(webView, force: true)
+                return
+            }
+            decisionHandler(.allow)
+        }
+        func check(_ webView: WKWebView, force: Bool = false) {
             // Spotify 还在登录页（输账号密码那步）时就
             // 已经有 sp_dc 了，那是没登录的凭证，提前拿
             // 去校验必失败、还会当场报凭证失效。等页面
             // 真跳回 open.spotify.com 再读凭证校验。
-            if parent.platform == "spotify",
+            if parent.platform == "spotify", !force,
                webView.url?.host != "open.spotify.com" {
                 return
             }
