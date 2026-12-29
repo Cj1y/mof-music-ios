@@ -7989,11 +7989,9 @@ struct PlayerView: View {
         stylePicking ? styleScale(forOffset: styleDragX) : 1
     }
     private var styleCardYOffset: CGFloat {
-        // 横屏居中缩小：上下不偏移，主题名落在下边距里；
-        // 竖屏上移一点给名字留位
-        stylePicking && !landscapeNow
-            ? -max(screenHeight, 1) * 0.045
-            : 0
+        // 居中重做：竖屏横屏都按屏幕正中心缩放，
+        // 不再靠上移偏移凑位置；主题名落在卡下边距里
+        0
     }
     /// 圆角大一点照效果图：屏幕上看着竖屏约 46、横屏约 36，
     /// 裁切在缩放之前做，半径按缩放折算才不变小
@@ -8885,7 +8883,7 @@ struct PlayerView: View {
         .shadow(color: Color.black.opacity(stylePicking ? 0.5 : 0),
                 radius: stylePicking ? 36 : 0,
                 y: stylePicking ? 20 : 0)
-        .scaleEffect(styleCenterScale)
+        .scaleEffect(styleCenterScale, anchor: .center)
         .offset(x: stylePicking ? styleDragX : 0,
                 y: styleCardYOffset)
         .animation(.spring(response: 0.42,
