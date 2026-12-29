@@ -166,15 +166,14 @@ struct WidgetPlayIntent: AudioPlaybackIntent {
     func perform() async throws -> some IntentResult {
         #if !WIDGET
         let state = AppState.shared
-        if state.player.isPlaying {
-            // 正在播：点小组件暂停，不跳转
+        if state.player.current != nil {
+            // 有当前歌：点小组件只暂停/继续播放，
+            // 不重播小组件歌单，不跳转
             state.player.toggle()
         } else if await state.playWidgetPlaylistRandom() {
-            // 没在播：从设置选的小组件歌单起播
+            // 没当前歌：从设置选的小组件歌单起播
             // （默认每日推荐），随机/顺序跟应用内
             // 上次选的播放模式，不打开软件
-        } else if state.player.current != nil {
-            state.player.toggle()
         } else {
             _ = try? await PlayLikedIntent().perform()
         }
