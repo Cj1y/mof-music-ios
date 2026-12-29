@@ -8458,7 +8458,7 @@ struct PlayerView: View {
         .scaleEffect(stylePicking ? 0.72 : 1)
         .offset(x: stylePicking ? styleDragX * 0.35 : 0)
         .clipShape(RoundedRectangle(
-            cornerRadius: stylePicking ? 36 : 0,
+            cornerRadius: stylePicking ? 56 : 0,
             style: .continuous))
         .animation(.spring(response: 0.42,
                            dampingFraction: 0.88),
@@ -8582,7 +8582,7 @@ struct PlayerView: View {
                         VStack(spacing: 10) {
                             if let song = player.current {
                                 SongCoverImage(song: song, size: 150,
-                                               cornerRadius: 24)
+                                               cornerRadius: 36)
                             }
                             Text(minimal ? "经典" : "极简")
                                 .font(.system(size: 17,
