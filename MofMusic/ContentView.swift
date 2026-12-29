@@ -15547,7 +15547,7 @@ final class SpotifyLoopbackLogin: NSObject,
             case .ready:
                 settled.value = true
                 DispatchQueue.main.async {
-                    self.openAuth(port: ports[index])
+                    self.openAuth(port: self.ports[index])
                 }
             case .failed, .cancelled:
                 settled.value = true

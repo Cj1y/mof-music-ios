@@ -130,7 +130,6 @@
 			buildConfigurationList = A00000000000000000000018 /* Build configuration list for PBXNativeTarget "MofMusic" */;
 			buildPhases = (
 				D00000000000000000000001 /* Clean Logo Icon */,
-				E00000000000000000000039 /* Diagnose Typecheck */,
 				A00000000000000000000010 /* Sources */,
 				A00000000000000000000012 /* Frameworks */,
 				A00000000000000000000011 /* Resources */,
@@ -249,20 +248,6 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "APPEX=\"$TARGET_BUILD_DIR/$WRAPPER_NAME/PlugIns/MofMusicWidget.appex\"\nif [ -d \"$APPEX\" ]; then\n  codesign --force --sign - --entitlements \"$SRCROOT/MofMusicWidget/MofMusicWidget.entitlements\" \"$APPEX\"\nfi\ncodesign --force --sign - --entitlements \"$SRCROOT/MofMusic/MofMusic.entitlements\" \"$TARGET_BUILD_DIR/$WRAPPER_NAME\"\n";
-		};
-		E00000000000000000000039 /* Diagnose Typecheck */ = {
-			isa = PBXShellScriptBuildPhase;
-			buildActionMask = 2147483647;
-			files = (
-			);
-			inputPaths = (
-			);
-			name = "Diagnose Typecheck";
-			outputPaths = (
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-			shellPath = /bin/sh;
-			shellScript = "cd \"$SRCROOT\"\nfor spec in \"16.1 MofMusic/*.swift Shared/*.swift\" \"17.0 MofMusicWidget/LyricWidget.swift Shared/*.swift\"; do\n  set -- $spec; ver=$1; shift\n  xcrun swiftc -typecheck -sdk \"$SDKROOT\" -target arm64-apple-ios$ver \"$@\" > /tmp/typecheck.log 2>&1 || true\n  grep -m 20 \"error:\" /tmp/typecheck.log | while IFS= read -r line; do\n    esc=$(printf '%s' \"$line\" | sed 's/%/%25/g')\n    echo \"::error::$esc\"\n  done\ndone\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
