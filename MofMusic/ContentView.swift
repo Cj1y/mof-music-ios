@@ -7646,6 +7646,27 @@ struct PlayerView: View {
     }
 
     private var minimal: Bool { state.playerStyle == "极简" }
+    // 长按切样式：竖屏极简/经典，横屏跟随/空间/蒙太奇，
+    // 横屏长按也一样整页缩小左右滑换
+    private var styleOptions: [String] {
+        landscapeNow ? ["跟随", "空间", "蒙太奇"]
+            : ["极简", "经典"]
+    }
+    private var currentStyleName: String {
+        landscapeNow ? state.landStyle : state.playerStyle
+    }
+    private func styleName(side: Int) -> String {
+        let opts = styleOptions
+        let i = opts.firstIndex(of: currentStyleName) ?? 0
+        return opts[(i + side + opts.count) % opts.count]
+    }
+    private func switchStyle(dir: CGFloat) {
+        // 左滑下一个、右滑上一个，直接生效不用应用按钮
+        let next = styleName(side: dir < 0 ? 1 : -1)
+        if landscapeNow { state.landStyle = next }
+        else { state.playerStyle = next }
+        state.persist()
+    }
     private var vinyl: Bool { false }
     /// 沉浸进/出主曲线照网页 FLIP：540ms cubic-bezier(.32,.72,.24,1)。
     /// 封面只动缩放和位置（transform），控件淡出下退同曲线，
@@ -8584,7 +8605,7 @@ struct PlayerView: View {
                                 SongCoverImage(song: song, size: 150,
                                                cornerRadius: 36)
                             }
-                            Text(minimal ? "经典" : "极简")
+                            Text(styleName(side: side))
                                 .font(.system(size: 17,
                                               weight: .semibold))
                                 .foregroundStyle(.white)
@@ -8596,7 +8617,7 @@ struct PlayerView: View {
                                 + styleDragX * 0.35)
                     }
                     // 当前卡片下方写主题名
-                    Text(state.playerStyle)
+                    Text(currentStyleName)
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(.white)
                         .shadow(color: .black.opacity(0.45),
@@ -8624,9 +8645,8 @@ struct PlayerView: View {
                         }
                         .onEnded { v in
                             if abs(v.translation.width) >= 40 {
-                                state.playerStyle = minimal
-                                    ? "经典" : "极简"
-                                state.persist()
+                                switchStyle(
+                                    dir: v.translation.width)
                             }
                             withAnimation(.spring(
                                 response: 0.38,
