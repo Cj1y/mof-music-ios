@@ -41,6 +41,11 @@ struct LyricProvider: TimelineProvider {
 
 struct LyricWidgetView: View {
     @Environment(\.widgetFamily) private var family
+    // 待机模式（StandBy）系统会把小组件换成强调色渲染，
+    // 夜间还会变红；照官方规范：强调色模式下不用彩色底，
+    // 内容黑底白字，要上色的部分标 widgetAccentable，
+    // 系统自己决定染什么色，远看也认得出。
+    @Environment(\.widgetRenderingMode) private var renderingMode
     var entry: LyricEntry
 
     private var snapshot: WidgetSnapshot? { entry.snapshot }
@@ -52,9 +57,18 @@ struct LyricWidgetView: View {
     /// 字号从大到小试，哪个尺寸能把整句摆全就用哪个：
     /// 短句大字，长句自动变小换行，不截断不省略。
     private var fontSizes: [CGFloat] {
-        family == .systemMedium
-            ? [40, 34, 29, 25, 21, 18, 15]
-            : [34, 29, 25, 21, 18, 15, 13]
+        switch family {
+        case .systemMedium:
+            return [40, 34, 29, 25, 21, 18, 15]
+        case .accessoryRectangular:
+            return [20, 17, 15, 13, 11]
+        default:
+            return [34, 29, 25, 21, 18, 15, 13]
+        }
+    }
+
+    private var isAccessory: Bool {
+        family == .accessoryRectangular
     }
 
     var body: some View {
@@ -81,14 +95,16 @@ struct LyricWidgetView: View {
                 Spacer(minLength: 0)
                 Image(systemName: (snapshot?.isPlaying ?? false)
                       ? "pause.circle.fill" : "play.circle.fill")
-                    .font(.system(size: 22))
+                    .font(.system(size: isAccessory ? 16 : 22))
                     .foregroundStyle(.white)
             }
+            .widgetAccentable()
         }
-        .padding(16)
+        .padding(isAccessory ? 4 : 16)
         .frame(maxWidth: .infinity, maxHeight: .infinity,
                alignment: .topLeading)
-        .widgetBackground()
+        .widgetBackground(accessory: isAccessory,
+                          accented: renderingMode != .fullColor)
         .widgetURL(URL(string: "mofmusic://player"))
     }
 
@@ -100,16 +116,25 @@ struct LyricWidgetView: View {
 }
 
 private extension View {
-    /// 紫色渐变底，照参考图那块。
-    func widgetBackground() -> some View {
+    /// 紫色渐变底，照参考图那块。待机/强调色模式照
+    /// 官方规范换黑底，锁屏小组件不铺底色，
+    /// 免得夜间红光下糊成一片、远看认不出字。
+    func widgetBackground(accessory: Bool,
+                          accented: Bool) -> some View {
         containerBackground(for: .widget) {
-            LinearGradient(
-                colors: [
-                    Color(red: 0.55, green: 0.36, blue: 1.0),
-                    Color(red: 0.36, green: 0.16, blue: 0.85),
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing)
+            if accessory {
+                Color.clear
+            } else if accented {
+                Color.black
+            } else {
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.55, green: 0.36, blue: 1.0),
+                        Color(red: 0.36, green: 0.16, blue: 0.85),
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing)
+            }
         }
     }
 }
@@ -122,7 +147,8 @@ struct MofMusicLyricWidget: Widget {
         }
         .configurationDisplayName("歌词")
         .description("当前歌词一句")
-        .supportedFamilies([.systemSmall, .systemMedium])
+        .supportedFamilies([.systemSmall, .systemMedium,
+                            .accessoryRectangular])
         .contentMarginsDisabled()
     }
 }
