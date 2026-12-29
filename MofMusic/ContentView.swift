@@ -7219,6 +7219,13 @@ struct PlayerView: View {
     // 极简/经典（不用应用按钮），点一下回全屏
     @State private var stylePicking = false
     @State private var styleDragX: CGFloat = 0
+    // 侧卡自己的平移：换卡时老卡退到侧位、新卡从侧位
+    // 进中间，位置连续不跳（见 onEnded 换卡处）
+    @State private var styleSideBase: CGFloat = 0
+    // 缩放全程盖住底下页面：背景先铺满再缩小，退出等
+    // 卡长回全屏才撤，不漏底下歌单/主页
+    @State private var styleBackdrop = false
+    @State private var styleBackdropOpacity: Double = 0
     @State private var showQueue = false
     @State private var queueArtist: ArtistInfo? = nil
     @State private var queueAlbum: AlbumInfo? = nil
@@ -7982,8 +7989,10 @@ struct PlayerView: View {
         stylePicking ? styleScale(forOffset: styleDragX) : 1
     }
     private var styleCardYOffset: CGFloat {
-        stylePicking
-            ? -max(screenHeight, 1) * (landscapeNow ? 0.04 : 0.045)
+        // 横屏居中缩小：上下不偏移，主题名落在下边距里；
+        // 竖屏上移一点给名字留位
+        stylePicking && !landscapeNow
+            ? -max(screenHeight, 1) * 0.045
             : 0
     }
     /// 圆角大一点照效果图：屏幕上看着竖屏约 46、横屏约 36，
@@ -7997,6 +8006,55 @@ struct PlayerView: View {
     private func styleNameY(scale: CGFloat) -> CGFloat {
         max(screenHeight, 1) / 2 + styleCardYOffset
             + scale * max(screenHeight, 1) / 2 + 24
+    }
+    /// 侧卡一侧的卡+名字。离中间比中间卡还近的那张
+    /// 走前面层（front），其余在后面层，左右滑时前后
+    /// 关系自然交接，不出现大卡躲在小卡后面露头
+    @ViewBuilder
+    private func styleSideCards(front: Bool) -> some View {
+        ForEach([-1, 1], id: \.self) { side in
+            let offset = CGFloat(side) * styleCardSpacing
+                + styleSideBase
+            let isFront = stylePicking
+                && abs(offset) < abs(styleDragX)
+            if isFront == front {
+                let scale = styleScale(forOffset: offset)
+                StylePreviewCard(
+                    name: styleName(side: side),
+                    followStyle: state.playerStyle,
+                    width: max(screenWidth, 320),
+                    height: max(screenHeight, 320),
+                    cornerRadius: (landscapeNow ? 36 : 46)
+                        / max(scale, 0.01),
+                    dim: 0.34 * min(
+                        abs(offset)
+                            / max(styleCardSpacing, 1), 1))
+                    .environmentObject(player)
+                    .environmentObject(player.clock)
+                    .scaleEffect(scale)
+                    .offset(x: offset, y: styleCardYOffset)
+                    .opacity(stylePicking ? 1 : 0)
+                    .allowsHitTesting(false)
+                Text(styleName(side: side))
+                    .font(.system(size: 17,
+                                  weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .shadow(color: .black.opacity(0.45),
+                            radius: 6, y: 2)
+                    .position(
+                        x: max(screenWidth, 320) / 2
+                            + CGFloat(side)
+                                * (max(screenWidth, 320) / 2 - 46)
+                            + styleSideBase,
+                        y: styleNameY(scale: scale))
+                    .opacity((stylePicking ? 1.0 : 0.0)
+                        * (1 - min(
+                            abs(abs(offset) - styleCardSpacing)
+                                / max(styleCardSpacing * 0.65, 1),
+                            1)))
+                    .allowsHitTesting(false)
+            }
+        }
     }
     private var vinyl: Bool { false }
     /// 沉浸进/出主曲线照网页 FLIP：540ms cubic-bezier(.32,.72,.24,1)。
@@ -8756,6 +8814,7 @@ struct PlayerView: View {
                 // 转屏后切换界面按新方向居中，拖动位置作废；
                 // 还在切换中就留在切换中，样式选项换成横屏那套
                 styleDragX = 0
+                styleSideBase = 0
                 if isLand { withAnimation(.spring(response: 0.38, dampingFraction: 1)) { showLyrics = false } }
                 // 排版尺寸按新方向窗口最终尺寸一次定好，不拿
                 // 转屏半路的 geo 尺寸，不然控件转完还要跳一下
@@ -8852,6 +8911,9 @@ struct PlayerView: View {
             coverDragX = 0
             stylePicking = false
             styleDragX = 0
+            styleSideBase = 0
+            styleBackdrop = false
+            styleBackdropOpacity = 0
             closing = false
             lyricTopClose = false
             flyVisible = false
@@ -8932,10 +8994,9 @@ struct PlayerView: View {
             }
         }
         .background {
-            if stylePicking {
-                // 照效果图：底是封面虚化压暗，两边是整页预览卡，
-                // 在中间卡后面被遮挡、只露外侧一截，主题名在
-                // 露出那截的下方。拖动时三张卡一起跟手走
+            if styleBackdrop {
+                // 底是封面虚化压暗，全程不透明盖住底下页面；
+                // 两边预览卡在中间卡后面，拖动时三张一起走
                 ZStack {
                     Color.black
                     if let song = player.current, !song.cover.isEmpty {
@@ -8945,49 +9006,12 @@ struct PlayerView: View {
                             .opacity(0.55)
                     }
                     Color.black.opacity(0.42)
-                    ForEach([-1, 1], id: \.self) { side in
-                        let offset = CGFloat(side) * styleCardSpacing
-                            + styleDragX
-                        let scale = styleScale(forOffset: offset)
-                        StylePreviewCard(
-                            name: styleName(side: side),
-                            followStyle: state.playerStyle,
-                            width: max(screenWidth, 320),
-                            height: max(screenHeight, 320),
-                            cornerRadius: (landscapeNow ? 36 : 46)
-                                / max(scale, 0.01),
-                            dim: 0.34 * min(
-                                abs(offset)
-                                    / max(styleCardSpacing, 1), 1))
-                            .environmentObject(player)
-                            .environmentObject(player.clock)
-                            .scaleEffect(scale)
-                            .offset(x: offset, y: styleCardYOffset)
-                        Text(styleName(side: side))
-                            .font(.system(size: 17,
-                                          weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.85))
-                            .shadow(color: .black.opacity(0.45),
-                                    radius: 6, y: 2)
-                            .position(
-                                x: max(screenWidth, 320) / 2
-                                    + CGFloat(side)
-                                        * (max(screenWidth, 320) / 2 - 46)
-                                    + styleDragX,
-                                y: styleNameY(scale: scale))
-                            // 卡不在侧位时名字淡掉，换卡途中
-                            // 不和中间卡的名字叠在一起
-                            .opacity(1 - min(
-                                abs(abs(offset) - styleCardSpacing)
-                                    / max(styleCardSpacing * 0.65, 1),
-                                1))
-                            .allowsHitTesting(false)
-                    }
+                    styleSideCards(front: false)
                 }
                 .frame(maxWidth: .infinity,
                        maxHeight: .infinity)
+                .opacity(styleBackdropOpacity)
                 .allowsHitTesting(false)
-                .transition(.opacity)
             }
         }
         .simultaneousGesture(
@@ -8998,12 +9022,20 @@ struct PlayerView: View {
                     cancelCoverTapPending()
                     immersiveTask?.cancel()
                     styleDragX = 0
+                    styleSideBase = 0
                     UIImpactFeedbackGenerator(style: .light)
                         .impactOccurred()
-                    withAnimation(.spring(response: 0.42,
-                                          dampingFraction: 0.88)) {
-                        immersive = false
-                        stylePicking = true
+                    // 背景先一帧铺满再开始缩小，缩放全程
+                    // 不漏底下页面
+                    styleBackdrop = true
+                    styleBackdropOpacity = 1
+                    DispatchQueue.main.async {
+                        guard !stylePicking else { return }
+                        withAnimation(.spring(response: 0.42,
+                                              dampingFraction: 0.88)) {
+                            immersive = false
+                            stylePicking = true
+                        }
                     }
                 })
         // 切样式时整页本体不接触摸：播放键/歌词/封面都
@@ -9016,6 +9048,9 @@ struct PlayerView: View {
                 // 背景不算数，防误触
                 GeometryReader { geo in
                     ZStack {
+                        // 滑过半程的迎面卡走到前面层，
+                        // 盖过正在退开的中间卡
+                        styleSideCards(front: true)
                         // 当前卡片下方写主题名，贴着卡片底边，
                         // 拖动/换卡时跟着卡一起走
                         Text(currentStyleName)
@@ -9052,6 +9087,7 @@ struct PlayerView: View {
                                         * (limit
                                            + (abs(dx) - limit)
                                            * 0.35)
+                                styleSideBase = styleDragX
                             }
                             .onEnded { v in
                                 let dx = v.translation.width
@@ -9076,6 +9112,30 @@ struct PlayerView: View {
                                             dampingFraction: 0.88)) {
                                             stylePicking = false
                                             styleDragX = 0
+                                            styleSideBase = 0
+                                        }
+                                        // 卡长回全屏后才撤背景，
+                                        // 缩放途中不漏底下页面
+                                        DispatchQueue.main
+                                            .asyncAfter(
+                                                deadline: .now()
+                                                    + 0.38) {
+                                            guard !stylePicking
+                                            else { return }
+                                            withAnimation(
+                                                .easeOut(
+                                                    duration: 0.14)) {
+                                                styleBackdropOpacity
+                                                    = 0
+                                            }
+                                            DispatchQueue.main
+                                                .asyncAfter(
+                                                    deadline: .now()
+                                                        + 0.16) {
+                                                guard !stylePicking
+                                                else { return }
+                                                styleBackdrop = false
+                                            }
                                         }
                                         scheduleImmersive()
                                     }
@@ -9086,6 +9146,7 @@ struct PlayerView: View {
                                         response: 0.42,
                                         dampingFraction: 0.88)) {
                                         styleDragX = 0
+                                        styleSideBase = 0
                                     }
                                     return
                                 }
@@ -9105,18 +9166,26 @@ struct PlayerView: View {
                                     let side: CGFloat =
                                         dx < 0 ? 1 : -1
                                     switchStyle(dir: dx)
+                                    // 位置连续交接：新中间卡
+                                    // 就站在迎面侧卡刚才的
+                                    // 位置，老卡退到它刚才的
+                                    // 侧位，另一侧卡在更外侧，
+                                    // 三张一起滑回正位不跳
+                                    let incoming = side
+                                        * styleCardSpacing
+                                        + styleDragX
                                     var reset = Transaction()
                                     reset.animation = nil
                                     withTransaction(reset) {
-                                        styleDragX = side
-                                            * styleCardSpacing
-                                            + styleDragX
+                                        styleDragX = incoming
+                                        styleSideBase = incoming
                                     }
                                 }
                                 withAnimation(.spring(
                                     response: 0.42,
                                     dampingFraction: 0.88)) {
                                     styleDragX = 0
+                                    styleSideBase = 0
                                 }
                             })
                 }
