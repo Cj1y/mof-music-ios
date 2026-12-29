@@ -4,7 +4,7 @@ import WidgetKit
 /// 桌面歌词小组件：底色从当前封面取色，不用固定紫色；
 /// 只显示当前这一句歌词，上下句不摆（她 2026-12-29 定）。
 /// 长句放不下就字号自适应、自动换行，整句摆全不截断。
-/// 底部不摆歌名歌手，只留播放状态图标。点整个小组件直接
+/// 底部歌名歌手和播放状态。点整个小组件直接
 /// 播放/暂停，不跳进软件（她 2026-12-29 定）。
 struct LyricEntry: TimelineEntry {
     var date: Date
@@ -98,6 +98,11 @@ struct LyricWidgetView: View {
             }
             Spacer(minLength: 0)
             HStack(spacing: 6) {
+                Text(bottomText)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(foreground.opacity(0.85))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                 Spacer(minLength: 0)
                 Image(systemName: (snapshot?.isPlaying ?? false)
                       ? "pause.circle.fill" : "play.circle.fill")
@@ -117,6 +122,11 @@ struct LyricWidgetView: View {
                           snapshot: snapshot)
     }
 
+    private var bottomText: String {
+        guard let snapshot else { return "播放一首歌" }
+        if snapshot.artist.isEmpty { return snapshot.title }
+        return "\(snapshot.title) · \(snapshot.artist)"
+    }
 }
 
 private extension View {
