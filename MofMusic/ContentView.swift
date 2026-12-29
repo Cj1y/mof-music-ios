@@ -5081,6 +5081,18 @@ struct PlaylistsView: View {
             draggingPlaylistKey = item.key
             return NSItemProvider(
                 object: item.key as NSString)
+        } preview: {
+            // 拖拽预览只摆封面，不要白底歌单名
+            Group {
+                if let localCoverId = item.localCoverId {
+                    LocalCoverImage(playlistId: localCoverId,
+                                    fallbackURL: item.cover,
+                                    size: 72)
+                } else {
+                    CoverImage(url: item.cover, size: 72)
+                }
+            }
+            .frame(width: 72, height: 72)
         }
         .onDrop(of: [.text],
                 delegate: PlaylistDropDelegate(
