@@ -4,7 +4,8 @@ import WidgetKit
 /// 桌面歌词小组件：底色从当前封面取色，不用固定紫色；
 /// 只显示当前这一句歌词，上下句不摆（她 2026-12-29 定）。
 /// 长句放不下就字号自适应、自动换行，整句摆全不截断。
-/// 底部歌名歌手和播放状态，点开进播放页。
+/// 底部歌名歌手和播放状态。点整个小组件直接
+/// 播放/暂停，不跳进软件（她 2026-12-29 定）。
 struct LyricEntry: TimelineEntry {
     var date: Date
     var snapshot: WidgetSnapshot?
@@ -81,6 +82,7 @@ struct LyricWidgetView: View {
     }
 
     var body: some View {
+        Button(intent: WidgetPlayIntent()) {
         VStack(alignment: .leading, spacing: 8) {
             ViewThatFits(in: .vertical) {
                 ForEach(fontSizes, id: \.self) { size in
@@ -112,10 +114,12 @@ struct LyricWidgetView: View {
         .padding(isAccessory ? 4 : 16)
         .frame(maxWidth: .infinity, maxHeight: .infinity,
                alignment: .topLeading)
+        .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
         .widgetBackground(accessory: isAccessory,
                           accented: renderingMode != .fullColor,
                           snapshot: snapshot)
-        .widgetURL(URL(string: "mofmusic://player"))
     }
 
     private var bottomText: String {

@@ -1,5 +1,6 @@
 import Foundation
 import WidgetKit
+import AppIntents
 
 /// 桌面小组件和主 App 共用的数据：主 App 把当前歌、
 /// 播放位置和整首歌词时间表写进 App Group，
@@ -147,5 +148,31 @@ enum WidgetStore {
             return snapshot
         }
         return nil
+    }
+}
+
+
+/// 点小组件直接播放/暂停，不跳进软件（她 2026-12-29 定）。
+/// AudioPlaybackIntent 由系统在主 App 进程后台执行，
+/// 软件没开也能起播；小组件扩展只认这个类型摆按钮，
+/// 真正播放的代码只编进主 App（WIDGET 标记区分）。
+@available(iOS 17.0, *)
+struct WidgetPlayIntent: AudioPlaybackIntent {
+    static var title: LocalizedStringResource = "播放或暂停"
+    static var openAppWhenRun: Bool = false
+    static var isDiscoverable: Bool = false
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        #if !WIDGET
+        // 还没播过歌（冷启动点小组件）：直接播我喜欢，
+        // 不点个空没反应
+        if AppState.shared.player.current == nil {
+            _ = try? await PlayLikedIntent().perform()
+        } else {
+            AppState.shared.player.toggle()
+        }
+        #endif
+        return .result()
     }
 }

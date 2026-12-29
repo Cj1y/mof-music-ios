@@ -472,6 +472,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = MofMusicWidget/MofMusicWidget.entitlements;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = WIDGET;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = "";
@@ -496,6 +497,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = MofMusicWidget/MofMusicWidget.entitlements;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = WIDGET;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = "";
