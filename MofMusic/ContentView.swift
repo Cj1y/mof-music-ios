@@ -7001,25 +7001,27 @@ struct StylePreviewCard: View {
                     ? Color(red: 0.11, green: 0.11, blue: 0.12)
                     : Color(red: 0.96, green: 0.96, blue: 0.97))
                 Text(lyric(offset: 0))
-                    .font(.system(size: 54, weight: .black))
+                    .font(.system(size: height * 0.17,
+                                  weight: .black))
                     .foregroundStyle(scheme == .dark
                         ? Color(red: 0.96, green: 0.96, blue: 0.97)
                         : Color(red: 0.11, green: 0.11, blue: 0.12))
                     .multilineTextAlignment(.center)
                     .lineLimit(3)
-                    .frame(maxWidth: width * 0.72)
+                    .frame(maxWidth: width * 0.88)
             }
         case "蒙太奇":
             // 专辑取色底 + 大字歌词，照蒙太奇本体
             ZStack(alignment: .bottomLeading) {
                 montageEntry.color
                 Text(lyric(offset: 0))
-                    .font(.system(size: 58, weight: .black))
+                    .font(.system(size: height * 0.18,
+                                  weight: .black))
                     .foregroundStyle(montageEntry.darkText
                                      ? Color.black : Color.white)
                     .lineLimit(3)
-                    .frame(maxWidth: width * 0.78, alignment: .leading)
-                    .offset(x: width * 0.07, y: -height * 0.30)
+                    .frame(maxWidth: width * 0.88, alignment: .leading)
+                    .offset(x: width * 0.06, y: -height * 0.28)
                 Text("\(player.current?.title ?? "") — \(player.current?.artist ?? "")")
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle((montageEntry.darkText
@@ -7047,30 +7049,30 @@ struct StylePreviewCard: View {
                 VStack(alignment: .leading, spacing: 14) {
                     Spacer()
                     Text(lyric(offset: -1))
-                        .font(.system(size: 24, weight: .semibold))
+                        .font(.system(size: 26, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.4))
                         .lineLimit(1)
                     Text(lyric(offset: 0))
-                        .font(.system(size: 32, weight: .heavy))
+                        .font(.system(size: 36, weight: .heavy))
                         .foregroundStyle(.white)
                         .lineLimit(2)
                     Text(lyric(offset: 1))
-                        .font(.system(size: 24, weight: .semibold))
+                        .font(.system(size: 26, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.55))
                         .lineLimit(1)
-                    titleBlock(size: 19, color: .white)
+                    titleBlock(size: 20, color: .white)
                         .padding(.top, 8)
                     Capsule()
                         .fill(Color.white.opacity(0.35))
-                        .frame(width: width * 0.34, height: 4)
+                        .frame(width: width * 0.40, height: 4)
                         .padding(.top, 10)
                     Spacer().frame(height: height * 0.08)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.leading, width * 0.50)
-                .padding(.trailing, width * 0.06)
+                .padding(.leading, width * 0.47)
+                .padding(.trailing, width * 0.045)
                 Image(systemName: playIcon)
-                    .font(.system(size: 42, weight: .semibold))
+                    .font(.system(size: 46, weight: .semibold))
                     .foregroundStyle(.white)
                     .padding(.trailing, width * 0.045)
                     .padding(.bottom, height * 0.10)
@@ -7117,23 +7119,23 @@ struct StylePreviewCard: View {
                     colors: [Color(red: 0.20, green: 0.21, blue: 0.24),
                              Color(red: 0.08, green: 0.09, blue: 0.11)],
                     startPoint: .topLeading, endPoint: .bottomTrailing)
-                HStack(spacing: width * 0.055) {
-                    cover(size: height * 0.62, radius: 18)
+                HStack(spacing: width * 0.045) {
+                    cover(size: height * 0.82, radius: 18)
                     VStack(alignment: .leading, spacing: 13) {
                         Text(lyric(offset: -1))
-                            .font(.system(size: 23, weight: .semibold))
+                            .font(.system(size: 25, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.4))
                             .lineLimit(1)
                         Text(lyric(offset: 0))
-                            .font(.system(size: 31, weight: .heavy))
+                            .font(.system(size: 35, weight: .heavy))
                             .foregroundStyle(.white)
                             .lineLimit(2)
                         Text(lyric(offset: 1))
-                            .font(.system(size: 23, weight: .semibold))
+                            .font(.system(size: 25, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.55))
                             .lineLimit(1)
                         HStack(alignment: .center, spacing: 26) {
-                            titleBlock(size: 19, color: .white)
+                            titleBlock(size: 20, color: .white)
                             Spacer(minLength: 0)
                             Image(systemName: "heart.fill")
                                 .font(.system(size: 26))
@@ -7146,7 +7148,9 @@ struct StylePreviewCard: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.horizontal, width * 0.07)
+                .padding(.horizontal, width * 0.045)
+                .frame(maxWidth: .infinity,
+                       maxHeight: .infinity)
             }
         default:
             // 经典竖屏：封面居中、歌名歌手、控件一排
@@ -7187,6 +7191,8 @@ struct StylePreviewCard: View {
     var body: some View {
         ZStack {
             content
+                .frame(width: width, height: height)
+                .clipped()
             Color.black.opacity(dim)
             RoundedRectangle(cornerRadius: cornerRadius,
                              style: .continuous)
@@ -7948,14 +7954,18 @@ struct PlayerView: View {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
     // 切样式照效果图：整页只缩小一点露出两边（竖屏 0.74、
-    // 横屏 0.78），两边整页预览卡在后面更小一号（0.66/0.70）
-    // 被中间卡遮挡；卡片整体上移一截，主题名写在卡片下方。
+    // 横屏 0.78），两边整页预览卡在后面更小一号（0.66/0.70），
+    // 整张落在屏内、内侧被中间卡遮挡；卡片整体上移一截，
+    // 主题名写在卡片下方。
     // 横屏居中：中间卡左右露出一样宽，上下靠上移给名字留位。
     private var styleBaseScale: CGFloat { landscapeNow ? 0.78 : 0.74 }
     private var styleSideScale: CGFloat { landscapeNow ? 0.70 : 0.66 }
-    /// 相邻卡中心离中间卡中心的距离
+    /// 相邻卡中心离中间卡中心的距离：背后卡整张落在
+    /// 屏内显示全，外侧圆角完整露出、不被屏边切掉，
+    /// 内侧被中间卡遮挡，前后关系靠遮挡和压暗
     private var styleCardSpacing: CGFloat {
-        max(screenWidth, 320) * (landscapeNow ? 0.58 : 0.60)
+        let w = max(screenWidth, 320)
+        return max(w * (0.5 - styleSideScale / 2) - 10, 44)
     }
     /// 卡离中间越远越小：拖动途中中间卡边走边缩、迎面来的
     /// 侧卡边走边长，松手换卡时新卡正好从侧卡大小长回中间
@@ -8966,10 +8976,12 @@ struct PlayerView: View {
                                 abs(abs(offset) - styleCardSpacing)
                                     / max(styleCardSpacing * 0.65, 1),
                                 1))
+                            .allowsHitTesting(false)
                     }
                 }
                 .frame(maxWidth: .infinity,
                        maxHeight: .infinity)
+                .allowsHitTesting(false)
                 .transition(.opacity)
             }
         }
@@ -8989,74 +9001,120 @@ struct PlayerView: View {
                         stylePicking = true
                     }
                 })
+        // 切样式时整页本体不接触摸：播放键/歌词/封面都
+        // 防误触，只剩下面这层手势（横滑换、点中间卡回全屏）
+        .allowsHitTesting(!stylePicking)
         .overlay {
             if stylePicking {
                 // 两边露出另一个样式的卡；左右滑直接换，
-                // 点一下回全屏，没有应用按钮
-                ZStack {
-                    // 当前卡片下方写主题名，贴着卡片底边，
-                    // 拖动/换卡时跟着卡一起走
-                    Text(currentStyleName)
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .shadow(color: .black.opacity(0.45),
-                                radius: 6, y: 2)
-                        .position(
-                            x: max(screenWidth, 320) / 2 + styleDragX,
-                            y: styleNameY(scale: styleCenterScale))
-                }
-                .frame(maxWidth: .infinity,
-                       maxHeight: .infinity)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    withAnimation(.spring(response: 0.42,
-                                          dampingFraction: 0.88)) {
-                        stylePicking = false
-                        styleDragX = 0
+                // 点中间卡回全屏，没有应用按钮。点背后卡和
+                // 背景不算数，防误触
+                GeometryReader { geo in
+                    ZStack {
+                        // 当前卡片下方写主题名，贴着卡片底边，
+                        // 拖动/换卡时跟着卡一起走
+                        Text(currentStyleName)
+                            .font(.system(size: 17,
+                                          weight: .semibold))
+                            .foregroundStyle(.white)
+                            .shadow(color: .black.opacity(0.45),
+                                    radius: 6, y: 2)
+                            .position(
+                                x: max(screenWidth, 320) / 2
+                                    + styleDragX,
+                                y: styleNameY(
+                                    scale: styleCenterScale))
+                            .allowsHitTesting(false)
                     }
-                    scheduleImmersive()
-                }
-                .gesture(
-                    DragGesture(minimumDistance: 12)
-                        .onChanged { v in
-                            // 卡跟手一比一走，拉过半程加橡皮筋
-                            // 阻力，不把卡整张拖出屏幕
-                            let dx = v.translation.width
-                            let limit = styleCardSpacing * 0.55
-                            styleDragX = abs(dx) <= limit ? dx
-                                : (dx > 0 ? 1 : -1)
-                                    * (limit + (abs(dx) - limit) * 0.35)
-                        }
-                        .onEnded { v in
-                            let dx = v.translation.width
-                            let predicted =
-                                v.predictedEndTranslation.width
-                            // 拖够 48 或快速轻甩按动量投影换卡
-                            let shouldSwitch = abs(dx) >= 48
-                                || (abs(dx) >= 18
-                                    && abs(predicted) >= 160
-                                    && (predicted > 0) == (dx > 0))
-                            if shouldSwitch {
-                                // 迎面那张侧卡就是新样式：换上后
-                                // 让中间卡从它刚才的位置滑进
-                                // 中心，老卡同时退到另一边，
-                                // 不在原地硬切一下
-                                let side: CGFloat = dx < 0 ? 1 : -1
-                                switchStyle(dir: dx)
-                                var reset = Transaction()
-                                reset.animation = nil
-                                withTransaction(reset) {
-                                    styleDragX = side
-                                        * styleCardSpacing
+                    .frame(width: geo.size.width,
+                           height: geo.size.height)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { v in
+                                // 只认横滑：竖着动不带动卡片，
+                                // 免得误触把样式换掉
+                                let dx = v.translation.width
+                                guard abs(dx) >= 12,
+                                      abs(dx)
+                                        > abs(v.translation.height)
+                                else { return }
+                                // 卡跟手一比一走，拉过半程加
+                                // 橡皮筋阻力，不把卡拖出屏幕
+                                let limit = styleCardSpacing * 0.55
+                                styleDragX = abs(dx) <= limit ? dx
+                                    : (dx > 0 ? 1 : -1)
+                                        * (limit
+                                           + (abs(dx) - limit)
+                                           * 0.35)
+                            }
+                            .onEnded { v in
+                                let dx = v.translation.width
+                                let dy = v.translation.height
+                                // 点按：只点中间卡才回全屏，
+                                // 点背后卡/背景不误触退出
+                                if abs(dx) < 12, abs(dy) < 12 {
+                                    let cardW = geo.size.width
+                                        * styleCenterScale
+                                    let cardH = geo.size.height
+                                        * styleCenterScale
+                                    let cx = geo.size.width / 2
                                         + styleDragX
+                                    let cy = geo.size.height / 2
+                                        + styleCardYOffset
+                                    if abs(v.startLocation.x - cx)
+                                        <= cardW / 2,
+                                       abs(v.startLocation.y - cy)
+                                        <= cardH / 2 + 48 {
+                                        withAnimation(.spring(
+                                            response: 0.42,
+                                            dampingFraction: 0.88)) {
+                                            stylePicking = false
+                                            styleDragX = 0
+                                        }
+                                        scheduleImmersive()
+                                    }
+                                    return
                                 }
-                            }
-                            withAnimation(.spring(
-                                response: 0.42,
-                                dampingFraction: 0.88)) {
-                                styleDragX = 0
-                            }
-                        })
+                                guard abs(dx) > abs(dy) else {
+                                    withAnimation(.spring(
+                                        response: 0.42,
+                                        dampingFraction: 0.88)) {
+                                        styleDragX = 0
+                                    }
+                                    return
+                                }
+                                let predicted =
+                                    v.predictedEndTranslation.width
+                                // 拖够 48 或快速轻甩按动量投影换卡
+                                let shouldSwitch = abs(dx) >= 48
+                                    || (abs(dx) >= 18
+                                        && abs(predicted) >= 160
+                                        && (predicted > 0)
+                                            == (dx > 0))
+                                if shouldSwitch {
+                                    // 迎面那张侧卡就是新样式：
+                                    // 换上后让中间卡从它刚才的
+                                    // 位置滑进中心，老卡同时退
+                                    // 到另一边，不在原地硬切
+                                    let side: CGFloat =
+                                        dx < 0 ? 1 : -1
+                                    switchStyle(dir: dx)
+                                    var reset = Transaction()
+                                    reset.animation = nil
+                                    withTransaction(reset) {
+                                        styleDragX = side
+                                            * styleCardSpacing
+                                            + styleDragX
+                                    }
+                                }
+                                withAnimation(.spring(
+                                    response: 0.42,
+                                    dampingFraction: 0.88)) {
+                                    styleDragX = 0
+                                }
+                            })
+                }
                 .transition(.opacity)
             }
         }
