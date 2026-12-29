@@ -16,15 +16,21 @@ targets:
       - path: MofMusic
         excludes:
           - "Info.plist"
+          - "MofMusic.entitlements"
+      - path: Shared
     resources:
       - path: MofMusic/zh-Hans.lproj/AppShortcuts.strings
       - path: MofMusic/en.lproj/AppShortcuts.strings
+    dependencies:
+      - target: MofMusicWidget
+        embed: true
     info:
       path: MofMusic/Info.plist
     entitlements:
       path: MofMusic/MofMusic.entitlements
       properties:
-        com.apple.developer.siri: true
+        com.apple.security.application-groups:
+          - group.com.mofmusic.app
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.mofmusic.app
@@ -37,3 +43,35 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         CODE_SIGN_STYLE: Automatic
         DEVELOPMENT_TEAM: ""
+  # 桌面歌词小组件：只显示当前一句，长句字号自适应换行
+  MofMusicWidget:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: MofMusicWidget
+        excludes:
+          # 灵动岛歌词旧文件，她已定去掉，不编进包
+          - "MofMusicWidget.swift"
+          - "Info.plist"
+          - "MofMusicWidget.entitlements"
+      - path: Shared
+    info:
+      path: MofMusicWidget/Info.plist
+    entitlements:
+      path: MofMusicWidget/MofMusicWidget.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.mofmusic.app
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mofmusic.app.widget
+        PRODUCT_NAME: "$(TARGET_NAME)"
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: ""
+        SKIP_INSTALL: YES

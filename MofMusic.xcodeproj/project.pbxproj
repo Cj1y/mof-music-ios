@@ -14,6 +14,10 @@
 		A0000000000000000000000F /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000000B /* Assets.xcassets */; };
 		B00000000000000000000006 /* QuickActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000016 /* QuickActions.swift */; };
 		C00000000000000000000001 /* AppShortcuts.strings in Resources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000002 /* AppShortcuts.strings */; };
+		E00000000000000000000001 /* LyricWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000011 /* LyricWidget.swift */; };
+		E00000000000000000000002 /* WidgetShared.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000012 /* WidgetShared.swift */; };
+		E00000000000000000000003 /* WidgetShared.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000012 /* WidgetShared.swift */; };
+		E00000000000000000000004 /* MofMusicWidget.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = E00000000000000000000010 /* MofMusicWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -27,6 +31,12 @@
 		B00000000000000000000016 /* QuickActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickActions.swift; sourceTree = "<group>"; };
 		C00000000000000000000003 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/AppShortcuts.strings"; sourceTree = "<group>"; };
 		C00000000000000000000004 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/AppShortcuts.strings; sourceTree = "<group>"; };
+		E00000000000000000000010 /* MofMusicWidget.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = MofMusicWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		E00000000000000000000011 /* LyricWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LyricWidget.swift; sourceTree = "<group>"; };
+		E00000000000000000000012 /* WidgetShared.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetShared.swift; sourceTree = "<group>"; };
+		E00000000000000000000013 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		E00000000000000000000014 /* MofMusicWidget.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = MofMusicWidget.entitlements; sourceTree = "<group>"; };
+		E00000000000000000000015 /* MofMusic.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = MofMusic.entitlements; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXVariantGroup section */
@@ -49,6 +59,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		E00000000000000000000032 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -56,6 +73,8 @@
 			isa = PBXGroup;
 			children = (
 				A00000000000000000000004 /* MofMusic */,
+				E00000000000000000000021 /* MofMusicWidget */,
+				E00000000000000000000020 /* Shared */,
 				A00000000000000000000005 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -71,6 +90,7 @@
 				C00000000000000000000002 /* AppShortcuts.strings */,
 				A0000000000000000000000B /* Assets.xcassets */,
 				A0000000000000000000000A /* Info.plist */,
+				E00000000000000000000015 /* MofMusic.entitlements */,
 			);
 			path = MofMusic;
 			sourceTree = "<group>";
@@ -79,8 +99,27 @@
 			isa = PBXGroup;
 			children = (
 				A00000000000000000000006 /* MofMusic.app */,
+				E00000000000000000000010 /* MofMusicWidget.appex */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		E00000000000000000000020 /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				E00000000000000000000012 /* WidgetShared.swift */,
+			);
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		E00000000000000000000021 /* MofMusicWidget */ = {
+			isa = PBXGroup;
+			children = (
+				E00000000000000000000011 /* LyricWidget.swift */,
+				E00000000000000000000013 /* Info.plist */,
+				E00000000000000000000014 /* MofMusicWidget.entitlements */,
+			);
+			path = MofMusicWidget;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -94,15 +133,35 @@
 				A00000000000000000000010 /* Sources */,
 				A00000000000000000000012 /* Frameworks */,
 				A00000000000000000000011 /* Resources */,
+				E00000000000000000000037 /* Embed App Extensions */,
+				E00000000000000000000038 /* Sign Widget Entitlements */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				E00000000000000000000035 /* PBXTargetDependency */,
 			);
 			name = MofMusic;
 			productName = MofMusic;
 			productReference = A00000000000000000000006 /* MofMusic.app */;
 			productType = "com.apple.product-type.application";
+		};
+		E00000000000000000000030 /* MofMusicWidget */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = E00000000000000000000034 /* Build configuration list for PBXNativeTarget "MofMusicWidget" */;
+			buildPhases = (
+				E00000000000000000000031 /* Sources */,
+				E00000000000000000000032 /* Frameworks */,
+				E00000000000000000000033 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = MofMusicWidget;
+			productName = MofMusicWidget;
+			productReference = E00000000000000000000010 /* MofMusicWidget.appex */;
+			productType = "com.apple.product-type.app-extension";
 		};
 /* End PBXNativeTarget section */
 
@@ -115,6 +174,9 @@
 				LastUpgradeCheck = 1500;
 				TargetAttributes = {
 					A00000000000000000000002 = {
+						CreatedOnToolsVersion = 15.0;
+					};
+					E00000000000000000000030 = {
 						CreatedOnToolsVersion = 15.0;
 					};
 				};
@@ -134,6 +196,7 @@
 			projectRoot = "";
 			targets = (
 				A00000000000000000000002 /* MofMusic */,
+				E00000000000000000000030 /* MofMusicWidget */,
 			);
 		};
 /* End PBXProject section */
@@ -145,6 +208,13 @@
 			files = (
 				A0000000000000000000000F /* Assets.xcassets in Resources */,
 				C00000000000000000000001 /* AppShortcuts.strings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		E00000000000000000000033 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -165,7 +235,53 @@
 			shellPath = /bin/sh;
 			shellScript = "base64 -D -i \"$SRCROOT/MofMusic/Assets.xcassets/AppIcon.appiconset/icon-logo-1024.png\" -o \"$SRCROOT/MofMusic/Assets.xcassets/AppIcon.appiconset/icon-1024.png\"\n";
 		};
+		E00000000000000000000038 /* Sign Widget Entitlements */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Sign Widget Entitlements";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "APPEX=\"$TARGET_BUILD_DIR/$WRAPPER_NAME/PlugIns/MofMusicWidget.appex\"\nif [ -d \"$APPEX\" ]; then\n  codesign --force --sign - --entitlements \"$SRCROOT/MofMusicWidget/MofMusicWidget.entitlements\" \"$APPEX\"\nfi\ncodesign --force --sign - --entitlements \"$SRCROOT/MofMusic/MofMusic.entitlements\" \"$TARGET_BUILD_DIR/$WRAPPER_NAME\"\n";
+		};
 /* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		E00000000000000000000037 /* Embed App Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				E00000000000000000000004 /* MofMusicWidget.appex in Embed App Extensions */,
+			);
+			name = "Embed App Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXContainerItemProxy section */
+		E00000000000000000000036 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A00000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = E00000000000000000000030;
+			remoteInfo = MofMusicWidget;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXTargetDependency section */
+		E00000000000000000000035 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = E00000000000000000000030 /* MofMusicWidget */;
+			targetProxy = E00000000000000000000036 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin PBXSourcesBuildPhase section */
 		A00000000000000000000010 /* Sources */ = {
@@ -177,6 +293,16 @@
 				A0000000000000000000000E /* Models.swift in Sources */,
 				A0000000000000000000001A /* Features.swift in Sources */,
 				B00000000000000000000006 /* QuickActions.swift in Sources */,
+				E00000000000000000000002 /* WidgetShared.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		E00000000000000000000031 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				E00000000000000000000001 /* LyricWidget.swift in Sources */,
+				E00000000000000000000003 /* WidgetShared.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -300,6 +426,7 @@
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
+				CODE_SIGN_ENTITLEMENTS = MofMusic/MofMusic.entitlements;
 				INFOPLIST_FILE = MofMusic/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.1;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -325,6 +452,7 @@
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
+				CODE_SIGN_ENTITLEMENTS = MofMusic/MofMusic.entitlements;
 				INFOPLIST_FILE = MofMusic/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.1;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -335,6 +463,54 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.mofmusic.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		E00000000000000000000040 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = MofMusicWidget/MofMusicWidget.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = MofMusicWidget/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.mofmusic.app.widget;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		E00000000000000000000041 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = MofMusicWidget/MofMusicWidget.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = MofMusicWidget/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.mofmusic.app.widget;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -357,6 +533,15 @@
 			buildConfigurations = (
 				A00000000000000000000015 /* Debug */,
 				A00000000000000000000016 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		E00000000000000000000034 /* Build configuration list for PBXNativeTarget "MofMusicWidget" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E00000000000000000000040 /* Debug */,
+				E00000000000000000000041 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

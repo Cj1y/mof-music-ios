@@ -2,10 +2,12 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- SiriKit 媒体播放权限。免费 Apple ID 签不出来，
-	     自签包里不会带；付费证书签时靠它通 Siri 媒体指令。
-	     免费自签走 App Shortcuts 点歌说法，不靠这个。 -->
-	<key>com.apple.developer.siri</key>
-	<true/>
+	<!-- 和桌面小组件共用当前歌词数据。
+	     SiriKit 权限免费 Apple ID 签不出来，不写在这里，
+	     免得自签时整份权限被拒；免费自签走 App Shortcuts。 -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.mofmusic.app</string>
+	</array>
 </dict>
 </plist>

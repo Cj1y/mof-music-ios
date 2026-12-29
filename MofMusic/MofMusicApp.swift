@@ -33,6 +33,13 @@ struct MofMusicApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()
+                .onOpenURL { url in
+                    // 桌面小组件点开：直接进播放页
+                    if url.scheme == "mofmusic",
+                       url.host == "player" {
+                        AppState.shared.pendingPlayerVisible = true
+                    }
+                }
         }
     }
 }

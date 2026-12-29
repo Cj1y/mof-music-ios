@@ -9019,6 +9019,12 @@ final class Player: ObservableObject {
     private var lockSquareBox: LockArtworkBox?
     /// 锁屏控件当前显示的歌词句，换句才重写系统信息
     private var lockLyricLine: String = ""
+    /// 桌面小组件上次写的数据签名：歌/播放状态/歌词表
+    /// 没变、位置没跳，就不重复写不重复叫醒小组件，
+    /// 免得半秒一次把小组件刷新额度耗光。
+    private var widgetSignature: String = ""
+    private var widgetPublishedAt = Date.distantPast
+    private var widgetPublishedPosition: Double = 0
     /// 上次补发系统播放信息的时间：补发最多几秒一次，
     /// 不每半秒重写一遍把岛刷闪。
     private var lastNowPlayingHeal = Date.distantPast
@@ -10474,7 +10480,43 @@ final class Player: ObservableObject {
         if lyric.isEmpty { return (song.title, song.artist) }
         return (lyric, "\(song.title) · \(song.artist)")
     }
+    /// 把当前歌和整首歌词时间表写给桌面小组件：
+    /// 小组件只显示当前一句、按时间表自己换句。
+    /// 切歌、播放/暂停、拉进度、歌词刚加载好时才真写，
+    /// 其余时候签名对上就直接返回，不抢滑动和播放。
+    private func publishWidget() {
+        guard let song = current else { return }
+        let now = Date()
+        let signature = song.key
+            + "|\(isPlaying)|\(lyrics.count)"
+            + "|\(lyrics.first?.time ?? -1)"
+            + "|\(lyrics.last?.time ?? -1)"
+        // 位置和上次写的对不上（拉了进度/切了歌）也要重写；
+        // 正常播放位置自己往前走，不算跳。
+        let expected = widgetPublishedPosition
+            + (isPlaying
+               ? now.timeIntervalSince(widgetPublishedAt) : 0)
+        let jumped = abs(currentTime - expected) > 2
+        guard signature != widgetSignature || jumped else { return }
+        widgetSignature = signature
+        widgetPublishedAt = now
+        widgetPublishedPosition = currentTime
+        WidgetStore.save(WidgetSnapshot(
+            title: song.title,
+            artist: song.artist,
+            isPlaying: isPlaying,
+            position: currentTime,
+            updatedAt: now,
+            duration: duration,
+            lines: lyrics.compactMap { line in
+                line.text.isEmpty ? nil
+                    : WidgetSnapshot.Line(time: line.time,
+                                          text: line.text)
+            }))
+    }
+
     private func updateLockLyric() {
+        publishWidget()
         guard !appleActive, let song = current else { return }
         let lyric = lockLyricText
         guard lyric != lockLyricLine else { return }
@@ -10501,6 +10543,7 @@ final class Player: ObservableObject {
     }
 
     private func updateNowPlaying(song: Song) {
+        publishWidget()
         if appleActive || song.source == "apple" { return }
         let (lockTitle, lockArtist) = lockTitleArtist(song: song)
         lockLyricLine = lockLyricText
@@ -11207,6 +11250,7 @@ final class Player: ObservableObject {
     }
 
     private func updateNowPlayingState() {
+        publishWidget()
         if appleActive { return }
         guard var info = MPNowPlayingInfoCenter.default().nowPlayingInfo else {
             // 信息没了就整份补发（暂停状态也补，岛上摆暂停），

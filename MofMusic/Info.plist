@@ -134,6 +134,18 @@
 			<string>magnifyingglass</string>
 		</dict>
 	</array>
+	<!-- 桌面小组件点开进播放页（mofmusic://player） -->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.mofmusic.app</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>mofmusic</string>
+			</array>
+		</dict>
+	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
 </dict>
