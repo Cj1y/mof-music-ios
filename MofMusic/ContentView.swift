@@ -5075,7 +5075,8 @@ struct PlaylistsView: View {
         Group {
             playlistEntryContent(item, label: label)
         }
-        .opacity(draggingPlaylistKey == item.key ? 0.45 : 1)
+        // 长按拖动不压透明度：拖动取消时系统不回调，
+        // 压了会一直泛白回不来
         .onDrag {
             draggingPlaylistKey = item.key
             return NSItemProvider(
