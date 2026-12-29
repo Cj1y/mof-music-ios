@@ -6920,6 +6920,285 @@ private struct FlyingCoverModifier: AnimatableModifier {
     }
 }
 
+/// 长按切样式时两边露出的整页预览卡：照效果图，是一整张
+/// 播放页的样子（不是一张封面小图），在中间卡后面被遮挡，
+/// 只露外侧一截。内容跟当前歌/当前句实时走；单独一个视图
+/// 观察时钟，逐句刷新不拖整页重算。预览只摆样子不接手势。
+struct StylePreviewCard: View {
+    @EnvironmentObject var player: Player
+    @EnvironmentObject var clock: PlaybackClock
+    @Environment(\.colorScheme) private var scheme
+    /// 卡片代表的样式名（竖屏极简/经典，横屏跟随/空间/蒙太奇）
+    let name: String
+    /// 横屏「跟随」实际跟的是竖屏样式
+    let followStyle: String
+    let width: CGFloat
+    let height: CGFloat
+    let cornerRadius: CGFloat
+    /// 离中间越远压得越暗，前后遮挡的景深靠它和缩放
+    let dim: Double
+
+    private var effective: String {
+        name == "跟随" ? followStyle : name
+    }
+    private var landscape: Bool { width > height }
+    private var lyricIndex: Int? {
+        player.lyrics.lastIndex { $0.time <= clock.time }
+    }
+    private func lyric(offset: Int) -> String {
+        guard let i = lyricIndex,
+              player.lyrics.indices.contains(i + offset) else {
+            return offset == 0 ? (player.current?.title ?? "") : ""
+        }
+        return player.lyrics[i + offset].text
+    }
+    private var playIcon: String {
+        player.isPlaying ? "pause.fill" : "play.fill"
+    }
+    /// 蒙太奇底色只读缓存色，不在预览里做取色文件活
+    private var montageEntry: MontageColorCache.Entry {
+        player.current.flatMap {
+            MontageColorCache.cached(cover: $0.cover)
+        } ?? MontageColorCache.lastEntry ?? MontageColorCache.fallback
+    }
+
+    @ViewBuilder
+    private func cover(size: CGFloat, radius: CGFloat) -> some View {
+        if let song = player.current {
+            SongCoverImage(song: song, size: size,
+                           cornerRadius: radius, onDark: true)
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: radius,
+                                            style: .continuous))
+        } else {
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .fill(Color.white.opacity(0.08))
+                .frame(width: size, height: size)
+        }
+    }
+
+    @ViewBuilder
+    private func titleBlock(size: CGFloat, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(player.current?.title ?? "")
+                .font(.system(size: size, weight: .semibold))
+                .foregroundStyle(color)
+                .lineLimit(1)
+            Text(player.current?.artist ?? "")
+                .font(.system(size: size * 0.78))
+                .foregroundStyle(color.opacity(0.6))
+                .lineLimit(1)
+        }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        switch effective {
+        case "空间":
+            // 纯色底中间一句当前歌词，照空间本体
+            ZStack {
+                (scheme == .dark
+                    ? Color(red: 0.11, green: 0.11, blue: 0.12)
+                    : Color(red: 0.96, green: 0.96, blue: 0.97))
+                Text(lyric(offset: 0))
+                    .font(.system(size: 54, weight: .black))
+                    .foregroundStyle(scheme == .dark
+                        ? Color(red: 0.96, green: 0.96, blue: 0.97)
+                        : Color(red: 0.11, green: 0.11, blue: 0.12))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(3)
+                    .frame(maxWidth: width * 0.72)
+            }
+        case "蒙太奇":
+            // 专辑取色底 + 大字歌词，照蒙太奇本体
+            ZStack(alignment: .bottomLeading) {
+                montageEntry.color
+                Text(lyric(offset: 0))
+                    .font(.system(size: 58, weight: .black))
+                    .foregroundStyle(montageEntry.darkText
+                                     ? Color.black : Color.white)
+                    .lineLimit(3)
+                    .frame(maxWidth: width * 0.78, alignment: .leading)
+                    .offset(x: width * 0.07, y: -height * 0.30)
+                Text("\(player.current?.title ?? "") — \(player.current?.artist ?? "")")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle((montageEntry.darkText
+                                      ? Color.black : Color.white)
+                                     .opacity(0.75))
+                    .lineLimit(1)
+                    .padding(.leading, width * 0.045)
+                    .padding(.bottom, height * 0.07)
+            }
+        case "极简" where landscape:
+            // 封面贴左方形往右渐隐，右边歌词/歌名/进度
+            ZStack(alignment: .bottomTrailing) {
+                Color(red: 0.07, green: 0.08, blue: 0.10)
+                HStack(spacing: 0) {
+                    cover(size: height, radius: 0)
+                    Spacer(minLength: 0)
+                }
+                LinearGradient(
+                    stops: [.init(color: .clear, location: 0.18),
+                            .init(color: .black.opacity(0.55),
+                                  location: 0.45),
+                            .init(color: .black.opacity(0.92),
+                                  location: 0.72)],
+                    startPoint: .leading, endPoint: .trailing)
+                VStack(alignment: .leading, spacing: 14) {
+                    Spacer()
+                    Text(lyric(offset: -1))
+                        .font(.system(size: 24, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.4))
+                        .lineLimit(1)
+                    Text(lyric(offset: 0))
+                        .font(.system(size: 32, weight: .heavy))
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+                    Text(lyric(offset: 1))
+                        .font(.system(size: 24, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.55))
+                        .lineLimit(1)
+                    titleBlock(size: 19, color: .white)
+                        .padding(.top, 8)
+                    Capsule()
+                        .fill(Color.white.opacity(0.35))
+                        .frame(width: width * 0.34, height: 4)
+                        .padding(.top, 10)
+                    Spacer().frame(height: height * 0.08)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, width * 0.50)
+                .padding(.trailing, width * 0.06)
+                Image(systemName: playIcon)
+                    .font(.system(size: 42, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.trailing, width * 0.045)
+                    .padding(.bottom, height * 0.10)
+            }
+        case "极简":
+            // 清晰封面铺满宽贴上、往下融进暗底，歌词在下
+            ZStack(alignment: .bottomTrailing) {
+                Color(red: 0.07, green: 0.08, blue: 0.10)
+                VStack(spacing: 0) {
+                    cover(size: width, radius: 0)
+                    Spacer(minLength: 0)
+                }
+                LinearGradient(
+                    stops: [.init(color: .clear, location: 0.30),
+                            .init(color: .black.opacity(0.45),
+                                  location: 0.55),
+                            .init(color: .black.opacity(0.94),
+                                  location: 0.82)],
+                    startPoint: .top, endPoint: .bottom)
+                VStack(alignment: .leading, spacing: 12) {
+                    Spacer()
+                    Text(lyric(offset: 0))
+                        .font(.system(size: 27, weight: .heavy))
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+                    Text(lyric(offset: 1))
+                        .font(.system(size: 27, weight: .heavy))
+                        .foregroundStyle(.white.opacity(0.48))
+                        .lineLimit(2)
+                    Spacer().frame(height: height * 0.13)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 26)
+                Image(systemName: playIcon)
+                    .font(.system(size: 40, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.trailing, 30)
+                    .padding(.bottom, height * 0.075)
+            }
+        case "经典" where landscape:
+            // 封面在左、歌词在右，照经典横屏
+            ZStack {
+                LinearGradient(
+                    colors: [Color(red: 0.20, green: 0.21, blue: 0.24),
+                             Color(red: 0.08, green: 0.09, blue: 0.11)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing)
+                HStack(spacing: width * 0.055) {
+                    cover(size: height * 0.62, radius: 18)
+                    VStack(alignment: .leading, spacing: 13) {
+                        Text(lyric(offset: -1))
+                            .font(.system(size: 23, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.4))
+                            .lineLimit(1)
+                        Text(lyric(offset: 0))
+                            .font(.system(size: 31, weight: .heavy))
+                            .foregroundStyle(.white)
+                            .lineLimit(2)
+                        Text(lyric(offset: 1))
+                            .font(.system(size: 23, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.55))
+                            .lineLimit(1)
+                        HStack(alignment: .center, spacing: 26) {
+                            titleBlock(size: 19, color: .white)
+                            Spacer(minLength: 0)
+                            Image(systemName: "heart.fill")
+                                .font(.system(size: 26))
+                                .foregroundStyle(.white)
+                            Image(systemName: playIcon)
+                                .font(.system(size: 34, weight: .semibold))
+                                .foregroundStyle(.white)
+                        }
+                        .padding(.top, 10)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, width * 0.07)
+            }
+        default:
+            // 经典竖屏：封面居中、歌名歌手、控件一排
+            ZStack {
+                LinearGradient(
+                    colors: [Color(red: 0.20, green: 0.21, blue: 0.24),
+                             Color(red: 0.08, green: 0.09, blue: 0.11)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing)
+                VStack(spacing: 0) {
+                    Spacer().frame(height: height * 0.14)
+                    cover(size: min(width * 0.68, height * 0.40),
+                          radius: 20)
+                    titleBlock(size: 21, color: .white)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, width * 0.09)
+                        .padding(.top, height * 0.045)
+                    Capsule()
+                        .fill(Color.white.opacity(0.35))
+                        .frame(height: 4)
+                        .padding(.horizontal, width * 0.09)
+                        .padding(.top, height * 0.035)
+                    HStack(spacing: width * 0.14) {
+                        Image(systemName: "backward.fill")
+                            .font(.system(size: 30))
+                        Image(systemName: playIcon)
+                            .font(.system(size: 44, weight: .semibold))
+                        Image(systemName: "forward.fill")
+                            .font(.system(size: 30))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.top, height * 0.04)
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            content
+            Color.black.opacity(dim)
+            RoundedRectangle(cornerRadius: cornerRadius,
+                             style: .continuous)
+                .stroke(Color.white.opacity(0.14), lineWidth: 1.5)
+        }
+        .frame(width: width, height: height)
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius,
+                                    style: .continuous))
+        .allowsHitTesting(false)
+    }
+}
+
 struct PlayerView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var player: Player
@@ -7666,6 +7945,43 @@ struct PlayerView: View {
         if landscapeNow { state.landStyle = next }
         else { state.playerStyle = next }
         state.persist()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+    // 切样式照效果图：整页只缩小一点露出两边（竖屏 0.74、
+    // 横屏 0.78），两边整页预览卡在后面更小一号（0.66/0.70）
+    // 被中间卡遮挡；卡片整体上移一截，主题名写在卡片下方。
+    // 横屏居中：中间卡左右露出一样宽，上下靠上移给名字留位。
+    private var styleBaseScale: CGFloat { landscapeNow ? 0.78 : 0.74 }
+    private var styleSideScale: CGFloat { landscapeNow ? 0.70 : 0.66 }
+    /// 相邻卡中心离中间卡中心的距离
+    private var styleCardSpacing: CGFloat {
+        max(screenWidth, 320) * (landscapeNow ? 0.58 : 0.60)
+    }
+    /// 卡离中间越远越小：拖动途中中间卡边走边缩、迎面来的
+    /// 侧卡边走边长，松手换卡时新卡正好从侧卡大小长回中间
+    private func styleScale(forOffset offset: CGFloat) -> CGFloat {
+        let p = min(abs(offset) / max(styleCardSpacing, 1), 1)
+        return styleBaseScale - (styleBaseScale - styleSideScale) * p
+    }
+    private var styleCenterScale: CGFloat {
+        stylePicking ? styleScale(forOffset: styleDragX) : 1
+    }
+    private var styleCardYOffset: CGFloat {
+        stylePicking
+            ? -max(screenHeight, 1) * (landscapeNow ? 0.04 : 0.045)
+            : 0
+    }
+    /// 圆角大一点照效果图：屏幕上看着竖屏约 46、横屏约 36，
+    /// 裁切在缩放之前做，半径按缩放折算才不变小
+    private var styleCornerRadius: CGFloat {
+        stylePicking
+            ? (landscapeNow ? 36 : 46) / max(styleCenterScale, 0.01)
+            : 0
+    }
+    /// 主题名中心纵坐标：贴在卡片底边下方
+    private func styleNameY(scale: CGFloat) -> CGFloat {
+        max(screenHeight, 1) / 2 + styleCardYOffset
+            + scale * max(screenHeight, 1) / 2 + 24
     }
     private var vinyl: Bool { false }
     /// 沉浸进/出主曲线照网页 FLIP：540ms cubic-bezier(.32,.72,.24,1)。
@@ -8422,6 +8738,9 @@ struct PlayerView: View {
             }
             .onChange(of: landscape) { isLand in
                 landscapeNow = isLand
+                // 转屏后切换界面按新方向居中，拖动位置作废；
+                // 还在切换中就留在切换中，样式选项换成横屏那套
+                styleDragX = 0
                 if isLand { withAnimation(.spring(response: 0.38, dampingFraction: 1)) { showLyrics = false } }
                 // 排版尺寸按新方向窗口最终尺寸一次定好，不拿
                 // 转屏半路的 geo 尺寸，不然控件转完还要跳一下
@@ -8476,11 +8795,25 @@ struct PlayerView: View {
             .offset(x: landscape ? -geo.frame(in: .global).minX : 0,
                     y: landscape ? -geo.frame(in: .global).minY : 0)
         }
-        .scaleEffect(stylePicking ? 0.72 : 1)
-        .offset(x: stylePicking ? styleDragX * 0.35 : 0)
+        // 先裁大圆角再缩放：以前先缩放再裁，裁的是整屏框，
+        // 缩小后的卡片边角根本没被裁到、还是直角。细边和
+        // 阴影也在缩放前，中间卡压在两边卡前面有前后关系
         .clipShape(RoundedRectangle(
-            cornerRadius: stylePicking ? 56 : 0,
+            cornerRadius: styleCornerRadius,
             style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: styleCornerRadius,
+                             style: .continuous)
+                .stroke(Color.white.opacity(stylePicking ? 0.16 : 0),
+                        lineWidth: 1.2)
+                .allowsHitTesting(false)
+        }
+        .shadow(color: Color.black.opacity(stylePicking ? 0.5 : 0),
+                radius: stylePicking ? 36 : 0,
+                y: stylePicking ? 20 : 0)
+        .scaleEffect(styleCenterScale)
+        .offset(x: stylePicking ? styleDragX : 0,
+                y: styleCardYOffset)
         .animation(.spring(response: 0.42,
                            dampingFraction: 0.88),
                    value: stylePicking)
@@ -8502,6 +8835,8 @@ struct PlayerView: View {
             // 关完彻底清掉，下次打开从原位开始，不叠旧遮罩
             dragDown = 0
             coverDragX = 0
+            stylePicking = false
+            styleDragX = 0
             closing = false
             lyricTopClose = false
             flyVisible = false
@@ -8583,29 +8918,59 @@ struct PlayerView: View {
         }
         .background {
             if stylePicking {
-                // 两边卡片在整页后面，前后遮挡：中间页
-                // 压住两边卡内侧，只露外侧一截
+                // 照效果图：底是封面虚化压暗，两边是整页预览卡，
+                // 在中间卡后面被遮挡、只露外侧一截，主题名在
+                // 露出那截的下方。拖动时三张卡一起跟手走
                 ZStack {
+                    Color.black
+                    if let song = player.current, !song.cover.isEmpty {
+                        backdropLayer(song: song,
+                                      w: max(screenWidth, 320),
+                                      h: max(screenHeight, 320))
+                            .opacity(0.55)
+                    }
+                    Color.black.opacity(0.42)
                     ForEach([-1, 1], id: \.self) { side in
-                        VStack(spacing: 10) {
-                            if let song = player.current {
-                                SongCoverImage(song: song, size: 150,
-                                               cornerRadius: 36)
-                            }
-                            Text(styleName(side: side))
-                                .font(.system(size: 17,
-                                              weight: .semibold))
-                                .foregroundStyle(.white)
-                        }
-                        .scaleEffect(0.72)
-                        .opacity(0.85)
-                        .offset(x: CGFloat(side)
-                                * max(screenWidth, 320) * 0.44
-                                + styleDragX * 0.35)
+                        let offset = CGFloat(side) * styleCardSpacing
+                            + styleDragX
+                        let scale = styleScale(forOffset: offset)
+                        StylePreviewCard(
+                            name: styleName(side: side),
+                            followStyle: state.playerStyle,
+                            width: max(screenWidth, 320),
+                            height: max(screenHeight, 320),
+                            cornerRadius: (landscapeNow ? 36 : 46)
+                                / max(scale, 0.01),
+                            dim: 0.34 * min(
+                                abs(offset)
+                                    / max(styleCardSpacing, 1), 1))
+                            .environmentObject(player)
+                            .environmentObject(player.clock)
+                            .scaleEffect(scale)
+                            .offset(x: offset, y: styleCardYOffset)
+                        Text(styleName(side: side))
+                            .font(.system(size: 17,
+                                          weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .shadow(color: .black.opacity(0.45),
+                                    radius: 6, y: 2)
+                            .position(
+                                x: max(screenWidth, 320) / 2
+                                    + CGFloat(side)
+                                        * (max(screenWidth, 320) / 2 - 46)
+                                    + styleDragX,
+                                y: styleNameY(scale: scale))
+                            // 卡不在侧位时名字淡掉，换卡途中
+                            // 不和中间卡的名字叠在一起
+                            .opacity(1 - min(
+                                abs(abs(offset) - styleCardSpacing)
+                                    / max(styleCardSpacing * 0.65, 1),
+                                1))
                     }
                 }
                 .frame(maxWidth: .infinity,
                        maxHeight: .infinity)
+                .transition(.opacity)
             }
         }
         .simultaneousGesture(
@@ -8615,6 +8980,9 @@ struct PlayerView: View {
                           !stylePicking else { return }
                     cancelCoverTapPending()
                     immersiveTask?.cancel()
+                    styleDragX = 0
+                    UIImpactFeedbackGenerator(style: .light)
+                        .impactOccurred()
                     withAnimation(.spring(response: 0.42,
                                           dampingFraction: 0.88)) {
                         immersive = false
@@ -8626,16 +8994,16 @@ struct PlayerView: View {
                 // 两边露出另一个样式的卡；左右滑直接换，
                 // 点一下回全屏，没有应用按钮
                 ZStack {
-                    // 当前卡片下方写主题名
+                    // 当前卡片下方写主题名，贴着卡片底边，
+                    // 拖动/换卡时跟着卡一起走
                     Text(currentStyleName)
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(.white)
                         .shadow(color: .black.opacity(0.45),
                                 radius: 6, y: 2)
-                        .frame(maxHeight: .infinity,
-                               alignment: .bottom)
-                        .padding(.bottom,
-                                 max(screenHeight, 600) * 0.055)
+                        .position(
+                            x: max(screenWidth, 320) / 2 + styleDragX,
+                            y: styleNameY(scale: styleCenterScale))
                 }
                 .frame(maxWidth: .infinity,
                        maxHeight: .infinity)
@@ -8651,16 +9019,41 @@ struct PlayerView: View {
                 .gesture(
                     DragGesture(minimumDistance: 12)
                         .onChanged { v in
-                            styleDragX = v.translation.width
+                            // 卡跟手一比一走，拉过半程加橡皮筋
+                            // 阻力，不把卡整张拖出屏幕
+                            let dx = v.translation.width
+                            let limit = styleCardSpacing * 0.55
+                            styleDragX = abs(dx) <= limit ? dx
+                                : (dx > 0 ? 1 : -1)
+                                    * (limit + (abs(dx) - limit) * 0.35)
                         }
                         .onEnded { v in
-                            if abs(v.translation.width) >= 40 {
-                                switchStyle(
-                                    dir: v.translation.width)
+                            let dx = v.translation.width
+                            let predicted =
+                                v.predictedEndTranslation.width
+                            // 拖够 48 或快速轻甩按动量投影换卡
+                            let shouldSwitch = abs(dx) >= 48
+                                || (abs(dx) >= 18
+                                    && abs(predicted) >= 160
+                                    && (predicted > 0) == (dx > 0))
+                            if shouldSwitch {
+                                // 迎面那张侧卡就是新样式：换上后
+                                // 让中间卡从它刚才的位置滑进
+                                // 中心，老卡同时退到另一边，
+                                // 不在原地硬切一下
+                                let side: CGFloat = dx < 0 ? 1 : -1
+                                switchStyle(dir: dx)
+                                var reset = Transaction()
+                                reset.animation = nil
+                                withTransaction(reset) {
+                                    styleDragX = side
+                                        * styleCardSpacing
+                                        + styleDragX
+                                }
                             }
                             withAnimation(.spring(
-                                response: 0.38,
-                                dampingFraction: 0.9)) {
+                                response: 0.42,
+                                dampingFraction: 0.88)) {
                                 styleDragX = 0
                             }
                         })
