@@ -5856,7 +5856,7 @@ struct MineView: View {
                                     .foregroundStyle(G.ink).lineLimit(1)
                                 Text(state.activeAccount.map {
                                     MusicSource.name($0.platform)
-                                } ?? "网易云 / QQ / 酷狗 / 汽水 / 波点 / Spotify")
+                                } ?? "网易云 / QQ / 酷狗 / 汽水 / 波点")
                                     .font(.system(size: 13)).foregroundStyle(G.inkSoft)
                             }
                             Spacer()
@@ -13960,8 +13960,7 @@ enum VoiceCommand {
         ("网易云", "netease"), ("QQ音乐", "qq"), ("QQ", "qq"),
         ("酷狗", "kugou"), ("汽水", "qishui"), ("波点", "bodian"),
         ("Apple Music", "apple"), ("苹果音乐", "apple"),
-        ("苹果", "apple"), ("Spotify", "spotify"),
-        ("spotify", "spotify")]
+        ("苹果", "apple")]
 
     /// 音源开关/只用某源/全部音源
     private static func sourceCommand(_ cmd: String) -> Bool {

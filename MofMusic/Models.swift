@@ -389,7 +389,7 @@ struct LyricLine: Identifiable, Hashable, Codable {
 /// 按这里选的源重新匹配同一首。
 enum MusicSource {
     static let all = ["netease", "qq", "kugou", "qishui",
-                      "bodian", "apple", "spotify"]
+                      "bodian", "apple"]
     static let names = ["netease": "网易云", "qq": "QQ音乐",
                         "kugou": "酷狗", "qishui": "汽水",
                         "bodian": "波点", "apple": "Apple Music",
@@ -419,14 +419,6 @@ enum MusicSource {
         if !UserDefaults.standard.bool(forKey: appleKey) {
             UserDefaults.standard.set(true, forKey: appleKey)
             if !clean.contains("apple") { clean.append("apple") }
-            clean = all.filter { clean.contains($0) }
-        }
-        // Spotify 是后加的第七路：第一次见到默认开着，
-        // 她手动关掉后记下，不再加回。
-        let spotifyKey = "spotifySourceSeen"
-        if !UserDefaults.standard.bool(forKey: spotifyKey) {
-            UserDefaults.standard.set(true, forKey: spotifyKey)
-            if !clean.contains("spotify") { clean.append("spotify") }
             clean = all.filter { clean.contains($0) }
         }
         return clean.isEmpty ? all : clean
@@ -8095,7 +8087,6 @@ enum ProviderAPI {
         case "qishui": return ["扫码登录", "短信登录", "网页登录", "Cookie 登录"]
         case "bodian": return ["扫码登录", "Cookie 登录"]
         case "apple": return ["授权同步"]
-        case "spotify": return ["网页登录"]
         default: return []
         }
     }
