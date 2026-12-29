@@ -6930,6 +6930,10 @@ struct PlayerView: View {
     var onCloseStart: () -> Void = {}
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showLyrics = false
+    // 长按切样式：整页缩小露出两边，左右滑直接换
+    // 极简/经典（不用应用按钮），点一下回全屏
+    @State private var stylePicking = false
+    @State private var styleDragX: CGFloat = 0
     @State private var showQueue = false
     @State private var queueArtist: ArtistInfo? = nil
     @State private var queueAlbum: AlbumInfo? = nil
@@ -8451,6 +8455,14 @@ struct PlayerView: View {
             .offset(x: landscape ? -geo.frame(in: .global).minX : 0,
                     y: landscape ? -geo.frame(in: .global).minY : 0)
         }
+        .scaleEffect(stylePicking ? 0.72 : 1)
+        .offset(x: stylePicking ? styleDragX * 0.35 : 0)
+        .clipShape(RoundedRectangle(
+            cornerRadius: stylePicking ? 36 : 0,
+            style: .continuous))
+        .animation(.spring(response: 0.42,
+                           dampingFraction: 0.88),
+                   value: stylePicking)
         .ignoresSafeArea()
         // 整屏都是播放页的触摸面：同层覆盖时空白处
         // 不漏到底下歌单，打开时歌单不会被误滑；
@@ -8546,6 +8558,83 @@ struct PlayerView: View {
                                 }
                             }
                     )
+            }
+        }
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.45)
+                .onEnded { _ in
+                    guard !closing, !showQueue,
+                          !stylePicking else { return }
+                    cancelCoverTapPending()
+                    immersiveTask?.cancel()
+                    withAnimation(.spring(response: 0.42,
+                                          dampingFraction: 0.88)) {
+                        immersive = false
+                        stylePicking = true
+                    }
+                })
+        .overlay {
+            if stylePicking {
+                // 两边露出另一个样式的卡；左右滑直接换，
+                // 点一下回全屏，没有应用按钮
+                ZStack {
+                    ForEach([-1, 1], id: \.self) { side in
+                        VStack(spacing: 10) {
+                            if let song = player.current {
+                                SongCoverImage(song: song, size: 150,
+                                               cornerRadius: 24)
+                            }
+                            Text(minimal ? "经典" : "极简")
+                                .font(.system(size: 17,
+                                              weight: .semibold))
+                                .foregroundStyle(.white)
+                        }
+                        .scaleEffect(0.72)
+                        .opacity(0.85)
+                        .offset(x: CGFloat(side)
+                                * max(screenWidth, 320) * 0.44
+                                + styleDragX * 0.35)
+                    }
+                    Text(state.playerStyle)
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(Capsule()
+                            .fill(Color.black.opacity(0.45)))
+                        .frame(maxHeight: .infinity,
+                               alignment: .bottom)
+                        .padding(.bottom, 36)
+                }
+                .frame(maxWidth: .infinity,
+                       maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    withAnimation(.spring(response: 0.42,
+                                          dampingFraction: 0.88)) {
+                        stylePicking = false
+                        styleDragX = 0
+                    }
+                    scheduleImmersive()
+                }
+                .gesture(
+                    DragGesture(minimumDistance: 12)
+                        .onChanged { v in
+                            styleDragX = v.translation.width
+                        }
+                        .onEnded { v in
+                            if abs(v.translation.width) >= 40 {
+                                state.playerStyle = minimal
+                                    ? "经典" : "极简"
+                                state.persist()
+                            }
+                            withAnimation(.spring(
+                                response: 0.38,
+                                dampingFraction: 0.9)) {
+                                styleDragX = 0
+                            }
+                        })
+                .transition(.opacity)
             }
         }
          .overlay { favPopOverlay }
@@ -8668,7 +8757,7 @@ struct PlayerView: View {
                         morphSettleBack()
                     }
                 },
-            including: (closing || showLyrics || (landscapeNow && state.landStyle != "跟随")) ? .none : .all
+            including: (closing || showLyrics || stylePicking || (landscapeNow && state.landStyle != "跟随")) ? .none : .all
         )
         .sheet(isPresented: $showQueue) {
             NavigationStack {
