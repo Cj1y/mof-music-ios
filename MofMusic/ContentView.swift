@@ -8707,16 +8707,19 @@ struct PlayerView: View {
                     // 播放模式在播放列表底部悬浮（照网页位置），
                     // 系统真玻璃，播放页控件栏不放模式键；
                     // 模式旁三点更多：定时关闭、音质、收藏、艺人、专辑、分享
-                    HStack(spacing: 10) {
+                    HStack(alignment: .center, spacing: 10) {
                         Button {
                             player.cycleMode()
                         } label: {
                             Text(player.mode.rawValue)
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(G.ink)
-                                .frame(maxWidth: .infinity).frame(height: 48)
+                                // 玻璃按钮自带上下内边距：内高 32
+                                // 加内边距正好 48，和更多按钮一样高
+                                .frame(maxWidth: .infinity).frame(height: 32)
                         }
                         .systemGlassButton()
+                        .frame(height: 48)
                         // 更多用系统原生 UIMenu（UIKit），不用
                         // SwiftUI Menu：SwiftUI 菜单内容跟着
                         // 页面重画反复重建，打开/进二级时
