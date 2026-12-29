@@ -8581,23 +8581,10 @@ struct PlayerView: View {
                     )
             }
         }
-        .simultaneousGesture(
-            LongPressGesture(minimumDuration: 0.45)
-                .onEnded { _ in
-                    guard !closing, !showQueue,
-                          !stylePicking else { return }
-                    cancelCoverTapPending()
-                    immersiveTask?.cancel()
-                    withAnimation(.spring(response: 0.42,
-                                          dampingFraction: 0.88)) {
-                        immersive = false
-                        stylePicking = true
-                    }
-                })
-        .overlay {
+        .background {
             if stylePicking {
-                // 两边露出另一个样式的卡；左右滑直接换，
-                // 点一下回全屏，没有应用按钮
+                // 两边卡片在整页后面，前后遮挡：中间页
+                // 压住两边卡内侧，只露外侧一截
                 ZStack {
                     ForEach([-1, 1], id: \.self) { side in
                         VStack(spacing: 10) {
@@ -8616,6 +8603,29 @@ struct PlayerView: View {
                                 * max(screenWidth, 320) * 0.44
                                 + styleDragX * 0.35)
                     }
+                }
+                .frame(maxWidth: .infinity,
+                       maxHeight: .infinity)
+            }
+        }
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.45)
+                .onEnded { _ in
+                    guard !closing, !showQueue,
+                          !stylePicking else { return }
+                    cancelCoverTapPending()
+                    immersiveTask?.cancel()
+                    withAnimation(.spring(response: 0.42,
+                                          dampingFraction: 0.88)) {
+                        immersive = false
+                        stylePicking = true
+                    }
+                })
+        .overlay {
+            if stylePicking {
+                // 两边露出另一个样式的卡；左右滑直接换，
+                // 点一下回全屏，没有应用按钮
+                ZStack {
                     // 当前卡片下方写主题名
                     Text(currentStyleName)
                         .font(.system(size: 17, weight: .semibold))
