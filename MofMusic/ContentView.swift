@@ -7967,22 +7967,24 @@ struct PlayerView: View {
     // 横屏居中：中间卡左右露出一样宽，上下靠上移给名字留位。
     private var styleBaseScale: CGFloat { landscapeNow ? 0.78 : 0.74 }
     // 侧卡再小一号，滑动时边移边缩看得出来
-    private var styleSideScale: CGFloat { landscapeNow ? 0.64 : 0.60 }
+    private var styleSideScale: CGFloat { landscapeNow ? 0.68 : 0.66 }
     /// 相邻卡中心离中间卡中心的距离：背后卡整张落在
     /// 屏内显示全，外侧圆角完整露出、不被屏边切掉，
     /// 内侧被中间卡遮挡，前后关系靠遮挡和压暗
     private var styleCardSpacing: CGFloat {
-        // 三张卡一样大、只左右平移：间距=卡宽+一条缝，
-        // 不靠放大缩小和遮挡做前后关系，滑动最顺
-        max(screenWidth, 320) * styleBaseScale + 14
+        // 卡片横滑缩放：间距小于卡宽，两边卡露出
+        // 一截，离中间越远越小
+        max(screenWidth, 320) * 0.66
     }
     /// 卡离中间越远越小：拖动途中中间卡边走边缩、迎面来的
     /// 侧卡边走边长，松手换卡时新卡正好从侧卡大小长回中间
     private func styleScale(forOffset offset: CGFloat) -> CGFloat {
         // 一滑就开始缩、越靠边缩得越明显；迎面卡同步长大，
         // 位置和大小同一帧算，不先移后缩
-        // 滑动全程大小不变，只平移
+        let p = min(abs(offset) / max(styleCardSpacing, 1), 1)
+        let eased = p * p * (3 - 2 * p)
         return styleBaseScale
+            - (styleBaseScale - styleSideScale) * eased
     }
     private var styleCenterScale: CGFloat {
         stylePicking ? styleScale(forOffset: styleDragX) : 1
@@ -8014,7 +8016,9 @@ struct PlayerView: View {
                 + styleSideBase
             let isFront = false
             if isFront == front {
-                let scale = styleScale(forOffset: offset)
+                // 侧卡不比中间卡高，换卡交接时不露头
+                let scale = min(styleScale(forOffset: offset),
+                                styleCenterScale)
                 StylePreviewCard(
                     name: styleName(side: side),
                     followStyle: state.playerStyle,
