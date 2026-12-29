@@ -5999,6 +5999,7 @@ struct SettingsView: View {
     @State private var customText = ""
     @State private var coverCustomText = ""
     @State private var statsTick = 0
+    @State private var sourcesExpanded = false
 
     // 分组页配色走 G.groupedBg/groupedCard：浅色白底、
     // 深色苹果黑底，不要纯黑整页、不要系统分组灰底
@@ -6071,18 +6072,45 @@ struct SettingsView: View {
                     }
                 }
 
-                settingsGroup("播放音源") {
-                    ForEach(Array(MusicSource.all.enumerated()),
-                            id: \.element) { i, source in
-                        if i > 0 { rowDivider }
-                        Toggle(MusicSource.names[source] ?? source,
-                               isOn: Binding(
-                                get: { state.selectedSources.contains(source) },
-                                set: { state.setSource(source, enabled: $0) }))
-                            .font(.system(size: 17))
-                            .settingsRow()
+                // 所有音源统一折叠为「音源」一行，点开才展开开关
+                VStack(spacing: 0) {
+                    Button {
+                        withAnimation(.snappy(duration: 0.28)) {
+                            sourcesExpanded.toggle()
+                        }
+                    } label: {
+                        HStack {
+                            Text("音源").font(.system(size: 17))
+                                .foregroundStyle(G.ink)
+                            Spacer()
+                            Text("\(state.selectedSources.count) 个")
+                                .font(.system(size: 17))
+                                .foregroundStyle(G.inkSoft)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(G.inkFaint)
+                                .rotationEffect(.degrees(
+                                    sourcesExpanded ? 90 : 0))
+                        }
+                        .settingsRow()
+                    }
+                    .buttonStyle(.plain)
+                    if sourcesExpanded {
+                        ForEach(Array(MusicSource.all.enumerated()),
+                                id: \.element) { _, source in
+                            rowDivider
+                            Toggle(MusicSource.names[source] ?? source,
+                                   isOn: Binding(
+                                    get: { state.selectedSources.contains(source) },
+                                    set: { state.setSource(source, enabled: $0) }))
+                                .font(.system(size: 17))
+                                .settingsRow()
+                        }
                     }
                 }
+                .background(cardBG)
+                .clipShape(RoundedRectangle(cornerRadius: 28,
+                                            style: .continuous))
 
                 settingsGroup("播放页和歌词") {
                     choiceRow("播放器样式", value: state.playerStyle,
