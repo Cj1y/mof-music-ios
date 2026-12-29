@@ -9326,6 +9326,30 @@ final class Player: ObservableObject {
 
     func play(song: Song) { play(songs: [song], startAt: 0) }
 
+    /// 播放全部：切顺序模式，从第一首开始一首接一首播到尾。
+    func playAllSequential(songs: [Song]) {
+        guard !songs.isEmpty else { return }
+        setMode(.sequence)
+        play(songs: songs, startAt: 0)
+    }
+
+    /// 随机播放：切随机模式，随机抽一首开始，不从第一首开始；
+    /// 后面按这次打乱的固定顺序走。歌单只有一首时就播那首。
+    func playRandom(songs: [Song]) {
+        guard !songs.isEmpty else { return }
+        setMode(.shuffle)
+        let start: Int
+        if songs.count > 1 {
+            let pool = Array(songs.indices.dropFirst())
+                .filter { songs[$0].key != current?.key }
+            start = (pool.isEmpty ? Array(songs.indices.dropFirst()) : pool)
+                .randomElement() ?? 0
+        } else {
+            start = 0
+        }
+        play(songs: songs, startAt: start)
+    }
+
     /// 下一首播放（插队）：插到当前歌后面，当前播完就播它。
     /// 随机模式同时插到随机顺序的下一位，不被打乱顺序顶掉。
     /// 没在播就直接播这首。

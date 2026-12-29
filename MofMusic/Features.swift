@@ -140,7 +140,7 @@ struct ArtistPageView: View {
                                 .shadow(color: .black.opacity(0.45), radius: 6, y: 2)
                                 .lineLimit(2)
                             Button {
-                                player.play(songs: songs, startAt: 0)
+                                player.playAllSequential(songs: songs)
                                 showPlayer = true
                             } label: {
                                 HStack(spacing: 5) {
@@ -413,7 +413,7 @@ struct AlbumDetailView: View {
                                 .foregroundStyle(.white.opacity(0.85))
                                 .shadow(color: .black.opacity(0.4), radius: 4, y: 1)
                             Button {
-                                player.play(songs: songs, startAt: 0)
+                                player.playAllSequential(songs: songs)
                                 showPlayer = true
                             } label: {
                                 HStack(spacing: 5) {
@@ -713,7 +713,7 @@ struct VinylAlbumListView: View {
                             .padding(.vertical, 10)
                         }
                         Button {
-                            player.play(songs: songs, startAt: 0)
+                            player.playAllSequential(songs: songs)
                             closeAnimated()
                         } label: {
                             HStack(spacing: 10) {
@@ -3581,7 +3581,7 @@ struct LocalPlaylistDetailView: View {
                     Text("\(state.isSynced ? "已同步" : "未同步") · \(songs.count) 首")
                         .font(.caption).foregroundStyle(G.inkSoft)
                     Button {
-                        player.play(songs: songs, startAt: 0); showPlayer = true
+                        player.playAllSequential(songs: songs); showPlayer = true
                     } label: {
                         HStack(spacing: 5) {
                             PlayPauseIcon(isPlaying: false, size: 16)
@@ -3711,12 +3711,11 @@ struct LocalPlaylistDetailView: View {
         .background(G.bg)
         .iosGlassBack {
             Menu {
-                Button { player.play(songs: songs, startAt: 0); showPlayer = true } label: {
+                Button { player.playAllSequential(songs: songs); showPlayer = true } label: {
                     Label("播放全部", systemImage: "play.fill")
                 }
                 Button {
-                    if player.mode != .shuffle { player.setMode(.shuffle) }
-                    player.play(songs: songs, startAt: 0); showPlayer = true
+                    player.playRandom(songs: songs); showPlayer = true
                 } label: { Label("随机播放", systemImage: "shuffle") }
                 Menu {
                     ForEach(["添加顺序", "最近添加", "歌名", "歌手", "时长"], id: \.self) { mode in

@@ -4136,9 +4136,8 @@ struct SongListView: View {
                                     .opacity(0.4),
                                         radius: 4, y: 1)
                             Button {
-                                player.play(
-                                    songs: sortedSongs,
-                                    startAt: 0)
+                                player.playAllSequential(
+                                    songs: sortedSongs)
                                 showPlayer = true
                             } label: {
                                 HStack(spacing: 5) {
@@ -4272,12 +4271,11 @@ struct SongListView: View {
         .background(G.bg)
         .iosGlassBack {
             Menu {
-                Button { player.play(songs: sortedSongs, startAt: 0); showPlayer = true } label: {
+                Button { player.playAllSequential(songs: sortedSongs); showPlayer = true } label: {
                     Label("播放全部", systemImage: "play.fill")
                 }
                 Button {
-                    if player.mode != .shuffle { player.setMode(.shuffle) }
-                    player.play(songs: sortedSongs, startAt: 0); showPlayer = true
+                    player.playRandom(songs: sortedSongs); showPlayer = true
                 } label: { Label("随机播放", systemImage: "shuffle") }
             } label: {
                 Image(systemName: "ellipsis")
@@ -16372,9 +16370,8 @@ struct AppleCardDetailView: View {
                                 }
                                 HStack(spacing: 10) {
                                     Button {
-                                        player.play(
-                                            songs: card.songs,
-                                            startAt: 0)
+                                        player.playAllSequential(
+                                            songs: card.songs)
                                         showPlayer = true
                                     } label: {
                                         HStack(spacing: 5) {
@@ -16393,10 +16390,8 @@ struct AppleCardDetailView: View {
                                         prominent: true)
                                     .disabled(card.songs.isEmpty)
                                     Button {
-                                        player.setMode(.shuffle)
-                                        player.play(
-                                            songs: card.songs,
-                                            startAt: 0)
+                                        player.playRandom(
+                                            songs: card.songs)
                                         showPlayer = true
                                     } label: {
                                         Image(systemName: "shuffle")
