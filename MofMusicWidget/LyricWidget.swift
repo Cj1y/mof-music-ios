@@ -1,7 +1,7 @@
 import SwiftUI
 import WidgetKit
 
-/// 桌面歌词小组件：照她给的图第二排第二个（紫色那块），
+/// 桌面歌词小组件：底色从当前封面取色，不用固定紫色；
 /// 只显示当前这一句歌词，上下句不摆（她 2026-12-29 定）。
 /// 长句放不下就字号自适应、自动换行，整句摆全不截断。
 /// 底部歌名歌手和播放状态，点开进播放页。
@@ -71,13 +71,22 @@ struct LyricWidgetView: View {
         family == .accessoryRectangular
     }
 
+    /// 字色跟着封面色走：亮封面黑字，暗封面白字。
+    /// 锁屏/待机强调色模式系统自己管，照旧白字。
+    private var foreground: Color {
+        if isAccessory || renderingMode != .fullColor {
+            return .white
+        }
+        return (snapshot?.darkText ?? false) ? .black : .white
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ViewThatFits(in: .vertical) {
                 ForEach(fontSizes, id: \.self) { size in
                     Text(lyric)
                         .font(.system(size: size, weight: .bold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(foreground)
                         .lineSpacing(size * 0.12)
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
@@ -89,14 +98,14 @@ struct LyricWidgetView: View {
             HStack(spacing: 6) {
                 Text(bottomText)
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.85))
+                    .foregroundStyle(foreground.opacity(0.85))
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer(minLength: 0)
                 Image(systemName: (snapshot?.isPlaying ?? false)
                       ? "pause.circle.fill" : "play.circle.fill")
                     .font(.system(size: isAccessory ? 16 : 22))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(foreground)
             }
             .widgetAccentable()
         }
@@ -104,7 +113,8 @@ struct LyricWidgetView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity,
                alignment: .topLeading)
         .widgetBackground(accessory: isAccessory,
-                          accented: renderingMode != .fullColor)
+                          accented: renderingMode != .fullColor,
+                          snapshot: snapshot)
         .widgetURL(URL(string: "mofmusic://player"))
     }
 
@@ -116,21 +126,35 @@ struct LyricWidgetView: View {
 }
 
 private extension View {
-    /// 紫色渐变底，照参考图那块。待机/强调色模式照
-    /// 官方规范换黑底，锁屏小组件不铺底色，
-    /// 免得夜间红光下糊成一片、远看认不出字。
+    /// 底色从当前封面取色：封面色做渐变上端，
+    /// 同色压暗做下端。还没取到色先用深灰，
+    /// 不用固定紫色。待机/强调色模式照官方规范
+    /// 换黑底，锁屏小组件不铺底色。
     func widgetBackground(accessory: Bool,
-                          accented: Bool) -> some View {
+                          accented: Bool,
+                          snapshot: WidgetSnapshot?) -> some View {
         containerBackground(for: .widget) {
             if accessory {
                 Color.clear
             } else if accented {
                 Color.black
+            } else if let snapshot, snapshot.hasCoverColor,
+                      let r = snapshot.coverRed,
+                      let g = snapshot.coverGreen,
+                      let b = snapshot.coverBlue {
+                LinearGradient(
+                    colors: [
+                        Color(red: r, green: g, blue: b),
+                        Color(red: r * 0.62, green: g * 0.62,
+                              blue: b * 0.62),
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing)
             } else {
                 LinearGradient(
                     colors: [
-                        Color(red: 0.55, green: 0.36, blue: 1.0),
-                        Color(red: 0.36, green: 0.16, blue: 0.85),
+                        Color(red: 0.23, green: 0.23, blue: 0.25),
+                        Color(red: 0.10, green: 0.10, blue: 0.12),
                     ],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing)

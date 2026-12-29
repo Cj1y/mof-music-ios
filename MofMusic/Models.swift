@@ -9025,6 +9025,8 @@ final class Player: ObservableObject {
     private var widgetSignature: String = ""
     private var widgetPublishedAt = Date.distantPast
     private var widgetPublishedPosition: Double = 0
+    /// 小组件封面取色试过哪张封面：没取到也别半秒重试一次
+    private var widgetColorTriedCover: String = ""
     /// 上次补发系统播放信息的时间：补发最多几秒一次，
     /// 不每半秒重写一遍把岛刷闪。
     private var lastNowPlayingHeal = Date.distantPast
@@ -9081,6 +9083,7 @@ final class Player: ObservableObject {
             object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 _ = self?.syncAppleFromSystem()
+                self?.publishWidget(force: true)
             }
         }
     }
@@ -9118,6 +9121,7 @@ final class Player: ObservableObject {
                                 .systemMusicPlayer.pause()
                         }
                         self.isPlaying = false
+                        self.publishWidget(force: true)
                         if !self.appleActive {
                             self.updateNowPlayingState()
                         }
@@ -9139,6 +9143,7 @@ final class Player: ObservableObject {
                             self.avPlayer?.play()
                         }
                         self.isPlaying = true
+                        self.publishWidget(force: true)
                         if !self.appleActive {
                             self.updateNowPlayingState()
                         }
@@ -9164,6 +9169,9 @@ final class Player: ObservableObject {
             center.addObserver(forName: name, object: nil,
                                queue: .main) { [weak self] _ in
                 Task { @MainActor in
+                    // 退后台前把当前歌/句/封面色写给小组件，
+                    // 桌面和待机显示才跟得上
+                    self?.publishWidget(force: true)
                     self?.republishNowPlaying()
                 }
             }
@@ -9464,6 +9472,9 @@ final class Player: ObservableObject {
         lyrics = API.cachedLyrics(song: song) ?? []
         lyricsEmptySince = lyrics.isEmpty ? Date() : nil
         lockLyricLine = ""
+        // 切歌立刻同步小组件（Apple 歌也一样），
+        // 不等歌词/封面回来桌面还挂上一首
+        publishWidget(force: true)
         // 音频优先：动态封面/封面匹配/蒙太奇色/最近播放存盘
         // 全等挂上音频再跑（startCompanions）。以前点歌同一拍
         // 就起两路封面搜索（五源各搜一遍），冷启动第一首和
@@ -9970,6 +9981,9 @@ final class Player: ObservableObject {
                 avPlayer?.play()
             }
             isPlaying = true
+            // 单曲循环回到开头：小组件时间表也要从头排，
+            // 不然桌面停在最后一句
+            publishWidget(force: true)
         } else {
             next(auto: true)
         }
@@ -10101,6 +10115,7 @@ final class Player: ObservableObject {
                     }
                     lastAppleSyncDate = Date()
                     applyAppleModeToSystem()
+                    publishWidget(force: true)
                     startCompanions(song: song, token: token,
                                     retrying: false)
                     loadLyrics(song: song, token: token)
@@ -10116,6 +10131,7 @@ final class Player: ObservableObject {
             appleStarting = false
             isPlaying = false
             loading = false
+            publishWidget(force: true)
             // 失败原因写清：未授权/没会员先说，
             // 都不是就是这首在账号地区播不了
             message = await AppleDirect.unavailableReason()
@@ -10176,6 +10192,7 @@ final class Player: ObservableObject {
         appleHeard = isPlaying
         loading = false
         message = ""
+        publishWidget(force: true)
         startCompanions(song: adopted, token: playToken,
                         retrying: false)
         loadLyrics(song: adopted, token: playToken)
@@ -10251,6 +10268,9 @@ final class Player: ObservableObject {
         default:
             break
         }
+        // Apple Music 里暂停/拉进度，小组件跟着同步；
+        // 没变化时 publishWidget 自己会挡掉，不重复写
+        publishWidget()
         return appleActive
     }
 
@@ -10294,6 +10314,7 @@ final class Player: ObservableObject {
                 retriedKeys.remove(song.key)
                 startCurrent()
             }
+            publishWidget(force: true)
             QuickAction.refresh(isPlaying: isPlaying,
                                 hasCurrent: true)
             return
@@ -10344,6 +10365,7 @@ final class Player: ObservableObject {
             if np >= shuffleOrder.count {
                 if auto {
                     isPlaying = false
+                    publishWidget(force: true)
                     QuickAction.refresh(isPlaying: false, hasCurrent: true)
                     return
                 }
@@ -10353,6 +10375,7 @@ final class Player: ObservableObject {
             if index + 1 >= queue.count {
                 if auto {
                     isPlaying = false
+                    publishWidget(force: true)
                     QuickAction.refresh(isPlaying: false, hasCurrent: true)
                     return
                 }
@@ -10398,6 +10421,7 @@ final class Player: ObservableObject {
             }
             currentTime = target
             lastAppleSyncDate = Date()
+            publishWidget(force: true)
             return
         }
         avPlayer?.seek(to: CMTime(seconds: target, preferredTimescale: 600),
@@ -10484,20 +10508,58 @@ final class Player: ObservableObject {
     /// 小组件只显示当前一句、按时间表自己换句。
     /// 切歌、播放/暂停、拉进度、歌词刚加载好时才真写，
     /// 其余时候签名对上就直接返回，不抢滑动和播放。
-    private func publishWidget() {
+    private func publishWidget(force: Bool = false) {
         guard let song = current else { return }
         let now = Date()
+        // 封面色先用本地记下的/本地封面当场算，不等网络；
+        // 还没有就后台下小图取色，取到后签名变了，
+        // 周期回调下一次就会把新色写给小组件。
+        let entry = MontageColorCache.seed(cover: song.cover)
+        if entry == nil, !song.cover.isEmpty,
+           widgetColorTriedCover != song.cover {
+            widgetColorTriedCover = song.cover
+            let cover = song.cover
+            Task.detached(priority: .utility) {
+                var data: Data? = nil
+                if AppleDirect.isLibraryCover(cover) {
+                    data = AppleDirect.libraryCoverData(ref: cover)
+                } else if let url = API.webURL(
+                    CoverMemory.largeURL(cover, pixels: 300)),
+                          let (raw, resp) = try? await URLSession
+                            .shared.data(from: url),
+                          (resp as? HTTPURLResponse)?
+                            .statusCode == 200 {
+                    data = raw
+                }
+                guard let data,
+                      let img = downsampledImage(data: data,
+                                                 maxPixel: 48),
+                      let got = MontageColorCache.entry(from: img)
+                else { return }
+                MontageColorCache.store(cover: cover, entry: got)
+            }
+        }
+        // 签名把歌、歌手、封面、封面色、播放状态、
+        // 整份歌词都算进去：以前只算歌词条数和首尾时间，
+        // 封面换了/歌词换了同条数时小组件一直是旧的。
+        var lyricHash = Hasher()
+        for line in lyrics {
+            lyricHash.combine(line.time)
+            lyricHash.combine(line.text)
+        }
         let signature = song.key
-            + "|\(isPlaying)|\(lyrics.count)"
-            + "|\(lyrics.first?.time ?? -1)"
-            + "|\(lyrics.last?.time ?? -1)"
+            + "|\(song.title)|\(song.artist)|\(song.cover)"
+            + "|\(entry.map { "\($0.r),\($0.g),\($0.b)" } ?? "-")"
+            + "|\(isPlaying)|\(Int(duration))"
+            + "|\(lyrics.count)|\(lyricHash.finalize())"
         // 位置和上次写的对不上（拉了进度/切了歌）也要重写；
         // 正常播放位置自己往前走，不算跳。
         let expected = widgetPublishedPosition
             + (isPlaying
                ? now.timeIntervalSince(widgetPublishedAt) : 0)
         let jumped = abs(currentTime - expected) > 2
-        guard signature != widgetSignature || jumped else { return }
+        guard force || signature != widgetSignature || jumped
+        else { return }
         widgetSignature = signature
         widgetPublishedAt = now
         widgetPublishedPosition = currentTime
@@ -10512,7 +10574,10 @@ final class Player: ObservableObject {
                 line.text.isEmpty ? nil
                     : WidgetSnapshot.Line(time: line.time,
                                           text: line.text)
-            }))
+            },
+            coverRed: entry?.r,
+            coverGreen: entry?.g,
+            coverBlue: entry?.b))
     }
 
     private func updateLockLyric() {

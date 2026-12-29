@@ -20,12 +20,37 @@ struct WidgetSnapshot: Codable {
     var updatedAt: Date
     var duration: Double
     var lines: [Line]
+    /// 封面取色（0...1）。旧快照没这三个字段也能解，
+    /// 没取到色时为空，小组件用深灰底，不用固定紫色。
+    var coverRed: Double? = nil
+    var coverGreen: Double? = nil
+    var coverBlue: Double? = nil
+
+    var hasCoverColor: Bool {
+        coverRed != nil && coverGreen != nil && coverBlue != nil
+    }
+
+    /// 封面色太亮就用黑字，不然白字，远看也认得出。
+    var darkText: Bool {
+        guard let r = coverRed, let g = coverGreen,
+              let b = coverBlue else { return false }
+        func lin(_ c: Double) -> Double {
+            c <= 0.03928 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * lin(r) + 0.7152 * lin(g)
+            + 0.0722 * lin(b) > 0.179
+    }
 
     /// 某一时刻正在唱的那一句。前奏还没到第一句、
     /// 或者这首没歌词，就摆歌名，不摆空的。
     func currentText(at date: Date) -> String {
         let pos = position
             + (isPlaying ? date.timeIntervalSince(updatedAt) : 0)
+        // 歌已经播完、主 App 还没写下一首：摆歌名，
+        // 不许最后一句一直挂在桌面上冒充还在唱。
+        if isPlaying, duration > 0, pos > duration + 2 {
+            return title
+        }
         var text = ""
         for line in lines {
             if line.time <= pos + 0.15 {
@@ -53,27 +78,74 @@ struct WidgetSnapshot: Codable {
 
 enum WidgetStore {
     static let kind = "MofMusicLyricWidget"
+    /// 工程里写的名字。自签时工具会把 App Group 改名：
+    /// SideStore/AltStore 改成 group.com.mofmusic.app.<团队号>
+    /// 并把真名写进主 App 和扩展的 ALTAppGroups；
+    /// BariStore 也会给组名加上团队号。以前代码写死原名，
+    /// 主 App 写一处、小组件读另一处，所以一直不同步。
     static let groupID = "group.com.mofmusic.app"
     private static let key = "widgetSnapshot"
 
-    private static var defaults: UserDefaults? {
-        UserDefaults(suiteName: groupID)
+    /// 运行时真正能用的共享组名，按可信程度排：
+    /// 1. 自签工具写进 Info.plist 的 ALTAppGroups
+    /// 2. 从自签后的包名尾巴推出团队号拼的组名
+    /// 3. 工程里写的原名（付费签名/模拟器）
+    static var groupIDs: [String] {
+        var out: [String] = []
+        func add(_ id: String?) {
+            guard let id, id.hasPrefix("group."),
+                  !out.contains(id) else { return }
+            out.append(id)
+        }
+        let info = Bundle.main.infoDictionary
+        for id in info?["ALTAppGroups"] as? [String] ?? [] {
+            add(id)
+        }
+        add(info?["ALTAppGroup"] as? String)
+        // 自签后包名形如 com.mofmusic.app.<团队号>，
+        // 扩展是 com.mofmusic.app.widget.<团队号>
+        if let bundleID = Bundle.main.bundleIdentifier {
+            for prefix in ["com.mofmusic.app.widget.",
+                           "com.mofmusic.app."] {
+                if bundleID.hasPrefix(prefix) {
+                    let tail = bundleID.dropFirst(prefix.count)
+                    if let team = tail.split(separator: ".").first,
+                       !team.isEmpty {
+                        add(groupID + "." + team)
+                    }
+                }
+            }
+        }
+        add(groupID)
+        return out
     }
 
     static func save(_ snapshot: WidgetSnapshot) {
         guard let data = try? JSONEncoder().encode(snapshot)
         else { return }
-        defaults?.set(data, forKey: key)
-        // 主 App 这边也留一份，方便排查写没写进去；
-        // 小组件只读 App Group 那份。
+        // 候选组名都写一遍：没授权的那份只会落进自己
+        // 沙盒、不共享；真授权的那份主 App 和小组件
+        // 两边都认，写进去小组件就读得到。
+        for id in groupIDs {
+            let defaults = UserDefaults(suiteName: id)
+            defaults?.set(data, forKey: key)
+            defaults?.synchronize()
+        }
         UserDefaults.standard.set(data, forKey: key)
-        WidgetCenter.shared.reloadTimelines(ofKind: kind)
+        WidgetCenter.shared.reloadAllTimelines()
     }
 
     static func load() -> WidgetSnapshot? {
-        guard let data = defaults?.data(forKey: key)
-        else { return nil }
-        return try? JSONDecoder().decode(
-            WidgetSnapshot.self, from: data)
+        // 先读自签真名那份，最后才读原名，免得自己
+        // 沙盒里旧的原名数据盖住共享的那份。
+        for id in groupIDs {
+            guard let data = UserDefaults(suiteName: id)?
+                .data(forKey: key),
+                  let snapshot = try? JSONDecoder().decode(
+                    WidgetSnapshot.self, from: data)
+            else { continue }
+            return snapshot
+        }
+        return nil
     }
 }
