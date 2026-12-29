@@ -7972,18 +7972,17 @@ struct PlayerView: View {
     /// 屏内显示全，外侧圆角完整露出、不被屏边切掉，
     /// 内侧被中间卡遮挡，前后关系靠遮挡和压暗
     private var styleCardSpacing: CGFloat {
-        let w = max(screenWidth, 320)
-        return max(w * (0.5 - styleSideScale / 2) - 10, 44)
+        // 三张卡一样大、只左右平移：间距=卡宽+一条缝，
+        // 不靠放大缩小和遮挡做前后关系，滑动最顺
+        max(screenWidth, 320) * styleBaseScale + 14
     }
     /// 卡离中间越远越小：拖动途中中间卡边走边缩、迎面来的
     /// 侧卡边走边长，松手换卡时新卡正好从侧卡大小长回中间
     private func styleScale(forOffset offset: CGFloat) -> CGFloat {
         // 一滑就开始缩、越靠边缩得越明显；迎面卡同步长大，
         // 位置和大小同一帧算，不先移后缩
-        let p = min(abs(offset) / max(styleCardSpacing, 1), 1)
-        let eased = pow(p, 0.75)
+        // 滑动全程大小不变，只平移
         return styleBaseScale
-            - (styleBaseScale - styleSideScale) * eased
     }
     private var styleCenterScale: CGFloat {
         stylePicking ? styleScale(forOffset: styleDragX) : 1
@@ -8013,8 +8012,7 @@ struct PlayerView: View {
         ForEach([-1, 1], id: \.self) { side in
             let offset = CGFloat(side) * styleCardSpacing
                 + styleSideBase
-            let isFront = stylePicking
-                && abs(offset) < abs(styleDragX)
+            let isFront = false
             if isFront == front {
                 let scale = styleScale(forOffset: offset)
                 StylePreviewCard(
@@ -8892,7 +8890,7 @@ struct PlayerView: View {
         .offset(x: stylePicking ? styleDragX : 0,
                 y: styleCardYOffset)
         .animation(.spring(response: 0.42,
-                           dampingFraction: 0.88),
+                           dampingFraction: 0.90),
                    value: stylePicking)
         .ignoresSafeArea()
         // 整屏都是播放页的触摸面：同层覆盖时空白处
@@ -9035,7 +9033,7 @@ struct PlayerView: View {
                     DispatchQueue.main.async {
                         guard !stylePicking else { return }
                         withAnimation(.spring(response: 0.42,
-                                              dampingFraction: 0.88)) {
+                                              dampingFraction: 0.90)) {
                             immersive = false
                             stylePicking = true
                         }
@@ -9112,7 +9110,7 @@ struct PlayerView: View {
                                         <= cardH / 2 + 48 {
                                         withAnimation(.spring(
                                             response: 0.42,
-                                            dampingFraction: 0.88)) {
+                                            dampingFraction: 0.90)) {
                                             stylePicking = false
                                             styleDragX = 0
                                             styleSideBase = 0
@@ -9147,7 +9145,7 @@ struct PlayerView: View {
                                 guard abs(dx) > abs(dy) else {
                                     withAnimation(.spring(
                                         response: 0.42,
-                                        dampingFraction: 0.88)) {
+                                        dampingFraction: 0.90)) {
                                         styleDragX = 0
                                         styleSideBase = 0
                                     }
@@ -9186,7 +9184,7 @@ struct PlayerView: View {
                                 }
                                 withAnimation(.spring(
                                     response: 0.42,
-                                    dampingFraction: 0.88)) {
+                                    dampingFraction: 0.90)) {
                                     styleDragX = 0
                                     styleSideBase = 0
                                 }
@@ -9201,13 +9199,13 @@ struct PlayerView: View {
                 VinylShelfView(onPick: { song in
                     // 选中专辑展开列表选歌，播了自然过渡回播放器
                     withAnimation(.spring(response: 0.5,
-                                          dampingFraction: 0.88)) {
+                                          dampingFraction: 0.90)) {
                         showVinylShelf = false
                     }
                     openQueueAlbum(song)
                 }, onClose: {
                     withAnimation(.spring(response: 0.5,
-                                          dampingFraction: 0.88)) {
+                                          dampingFraction: 0.90)) {
                         showVinylShelf = false
                     }
                 })
@@ -9225,13 +9223,13 @@ struct PlayerView: View {
                         .ignoresSafeArea()
                         .onTapGesture {
                             withAnimation(.spring(response: 0.5,
-                                                  dampingFraction: 0.88)) {
+                                                  dampingFraction: 0.90)) {
                                 vinylAlbum = nil
                             }
                         }
                     VinylAlbumListView(album: album, onClose: {
                         withAnimation(.spring(response: 0.5,
-                                              dampingFraction: 0.88)) {
+                                              dampingFraction: 0.90)) {
                             vinylAlbum = nil
                         }
                     })
@@ -9301,7 +9299,7 @@ struct PlayerView: View {
                         dragDown = 0
                         if vinyl, vinylAlbum == nil {
                             withAnimation(.spring(response: 0.4,
-                                                  dampingFraction: 0.88)) {
+                                                  dampingFraction: 0.90)) {
                                 showVinylShelf = true
                             }
                         } else {
@@ -10268,7 +10266,7 @@ struct ProgressBarView: View {
                                 grabbing = false
                                 withAnimation(.spring(
                                     response: 0.42,
-                                    dampingFraction: 0.88)) {
+                                    dampingFraction: 0.90)) {
                                     lift = 0
                                 }
                                 withAnimation(.spring(
