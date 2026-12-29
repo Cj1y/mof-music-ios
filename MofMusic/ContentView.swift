@@ -8595,16 +8595,16 @@ struct PlayerView: View {
                                 * max(screenWidth, 320) * 0.44
                                 + styleDragX * 0.35)
                     }
+                    // 当前卡片下方写主题名
                     Text(state.playerStyle)
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(Capsule()
-                            .fill(Color.black.opacity(0.45)))
+                        .shadow(color: .black.opacity(0.45),
+                                radius: 6, y: 2)
                         .frame(maxHeight: .infinity,
                                alignment: .bottom)
-                        .padding(.bottom, 36)
+                        .padding(.bottom,
+                                 max(screenHeight, 600) * 0.055)
                 }
                 .frame(maxWidth: .infinity,
                        maxHeight: .infinity)
