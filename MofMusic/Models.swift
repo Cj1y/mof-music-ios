@@ -44,6 +44,14 @@ struct PlaylistInfo: Codable, Identifiable, Hashable {
     var remoteId: String? = nil
     var accountId: String? = nil
     var subtitle: String? = nil
+    // 网易云那个「今天从xxx听起」统一显示每日推荐
+    var displayName: String {
+        let n = name.trimmingCharacters(in: .whitespaces)
+        if n.hasPrefix("今天从") && n.contains("听起") {
+            return "每日推荐"
+        }
+        return name
+    }
 }
 
 /// 主页缓存：每次拿到一版今日推荐 / 推荐歌单就存下来，
@@ -11691,7 +11699,7 @@ final class AppState: ObservableObject {
         [("推荐", "推荐"), ("我喜欢的音乐", "liked")]
             + syncedPlaylists
                 .filter { !$0.liked && (syncEnabled[String($0.id)] ?? true) }
-                .map { ($0.name, "sync:\($0.id)") }
+                .map { ($0.displayName, "sync:\($0.id)") }
             + localPlaylists.map { ($0.name, "local:\($0.id)") }
     }
 
@@ -11703,7 +11711,7 @@ final class AppState: ObservableObject {
     }
     private func widgetPlaylistLabel(_ pl: PlaylistInfo,
                                      group: String) -> String {
-        "\(group) · \(pl.liked ? "我喜欢的音乐" : pl.name)"
+        "\(group) · \(pl.liked ? "我喜欢的音乐" : pl.displayName)"
     }
     var widgetPlaylistOptions: [(String, String)] {
         var options: [(String, String)] = [("每日推荐", "daily")]
@@ -11746,7 +11754,7 @@ final class AppState: ObservableObject {
             }
         }
         if let info = widgetPlaylistInfo {
-            return info.liked ? "我喜欢的音乐" : info.name
+            return info.liked ? "我喜欢的音乐" : info.displayName
         }
         return "每日推荐"
     }

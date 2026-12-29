@@ -2711,7 +2711,7 @@ struct HomeView: View {
                                 SongCardList(songs: pl.songs, showPlayer: $showPlayer)
                             }
                         } else if let pl = state.homeSyncedPlaylist {
-                            SectionHead(title: pl.liked ? "我喜欢的音乐" : pl.name,
+                            SectionHead(title: pl.liked ? "我喜欢的音乐" : pl.displayName,
                                         count: "\(homeSongs.count) 首")
                             if !homeSongs.isEmpty {
                                 SongCardList(songs: homeSongs, showPlayer: $showPlayer)
@@ -3499,7 +3499,7 @@ struct HomeView: View {
                     NavigationLink {
                         RemotePlaylistView(playlist: pl, showPlayer: $showPlayer)
                     } label: {
-                        bigCardLabel(title: pl.name, cover: pl.cover)
+                        bigCardLabel(title: pl.displayName, cover: pl.cover)
                     }
                     .buttonStyle(.plain)
                 }
@@ -4451,8 +4451,6 @@ struct PlaylistsView: View {
     @State private var selectedKeys: Set<String> = []
     @State private var foldedExpanded = false
     @AppStorage("foldedPlaylistKeys") private var foldedRaw = ""
-    // 长按置顶的歌单（最近置顶在前），存本机
-    @AppStorage("pinnedPlaylistKeys") private var pinnedRaw = ""
     // 长按拖动排好的歌单顺序（key 一行一个），存本机，
     // 列表/网格/焦点三种排列都按这个顺序摆
     @AppStorage("playlistOrderKeys") private var playlistOrderRaw = ""
@@ -4515,20 +4513,6 @@ struct PlaylistsView: View {
     private var foldedKeys: Set<String> {
         Set(foldedRaw.split(separator: "\n").map(String.init))
     }
-    private var pinnedKeys: [String] {
-        pinnedRaw.split(separator: "\n").map(String.init)
-    }
-    private func togglePin(_ item: PlaylistEntryItem) {
-        var next = pinnedKeys
-        if let i = next.firstIndex(of: item.key) {
-            next.remove(at: i)
-        } else {
-            next.insert(item.key, at: 0)
-        }
-        withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
-            pinnedRaw = next.joined(separator: "\n")
-        }
-    }
     private var playlistOrderKeys: [String] {
         playlistOrderRaw.split(separator: "\n").map(String.init)
     }
@@ -4586,7 +4570,7 @@ struct PlaylistsView: View {
                         cover: pl.liked
                             ? (state.accountLikedSongs.first?.cover
                                ?? pl.cover) : pl.cover,
-                        name: pl.liked ? "我喜欢的音乐" : pl.name,
+                        name: pl.liked ? "我喜欢的音乐" : pl.displayName,
                         destination: .remote(pl))
                 }))
         }
@@ -4601,7 +4585,7 @@ struct PlaylistsView: View {
                             cover: pl.liked
                                 ? (state.accountLikedSongs.first?.cover
                                    ?? pl.cover) : pl.cover,
-                            name: pl.liked ? "我喜欢的音乐" : pl.name,
+                            name: pl.liked ? "我喜欢的音乐" : pl.displayName,
                             destination: .remote(pl))
                     }))
             }
@@ -4615,7 +4599,7 @@ struct PlaylistsView: View {
                     localCoverId: pl.id, name: pl.name,
                     destination: .local(pl))
             }))
-        // 置顶只进焦点大图：我喜欢+置顶+最近3首，下面顺序不动
+        // 焦点大图：我喜欢+最近3首
         // 下面顺序按长按拖动排好的来，没排过的照平台顺序
         return groups.map {
             PlaylistGroup(title: $0.title,
@@ -4918,17 +4902,6 @@ struct PlaylistsView: View {
                 sub: "",
                 item: first))
         }
-        // 置顶歌单排我喜欢后面、最近3首前面，
-        // 最近置顶的在前；我喜欢本身不重复摆
-        let pinnedItems = pinnedKeys.compactMap { key in
-            items.first { $0.key == key }
-        }.filter { $0.key != first?.key }
-        for item in pinnedItems {
-            pages.append(FocusPage(
-                id: "pin|" + item.key, cover: item.cover,
-                localCoverId: item.localCoverId,
-                title: item.name, sub: "", item: item))
-        }
         let recent = recentCollectedSongs
         for (i, song) in recent.enumerated() {
             pages.append(FocusPage(
@@ -5093,8 +5066,8 @@ struct PlaylistsView: View {
         scope: [PlaylistEntryItem] = [],
         draggable: Bool = true,
         @ViewBuilder label: () -> Label) -> some View {
-        // 长按抬起拖动排序；轻点照旧进歌单，
-        // 长按菜单里的置顶/删除还在。焦点大图和
+        // 长按抬起拖动排序；轻点照旧进歌单。
+        // 焦点大图和
         // 多选时不拖，免得和横滑翻页/勾选打架。
         if selecting || !draggable {
             playlistEntryContent(item, label: label)
@@ -5146,14 +5119,6 @@ struct PlaylistsView: View {
                     label()
                 }
                 .buttonStyle(.plain)
-                .contextMenu {
-                    Button(pinnedKeys.contains(item.key)
-                           ? "取消置顶" : "置顶",
-                           systemImage: pinnedKeys.contains(item.key)
-                               ? "pin.slash" : "pin") {
-                        togglePin(item)
-                    }
-                }
             case .local(let pl):
                 NavigationLink {
                     LocalPlaylistDetailView(playlistId: pl.id,
@@ -5163,12 +5128,6 @@ struct PlaylistsView: View {
                 }
                 .buttonStyle(.plain)
                 .contextMenu {
-                    Button(pinnedKeys.contains(item.key)
-                           ? "取消置顶" : "置顶",
-                           systemImage: pinnedKeys.contains(item.key)
-                               ? "pin.slash" : "pin") {
-                        togglePin(item)
-                    }
                     Button("删除歌单", role: .destructive) { deleteLocal(pl) }
                 }
             }
@@ -5264,8 +5223,6 @@ struct PlaylistsView: View {
         var next = foldedKeys
         next.remove("local|\(pl.id)")
         foldedRaw = next.sorted().joined(separator: "\n")
-        pinnedRaw = pinnedKeys.filter { $0 != "local|\(pl.id)" }
-            .joined(separator: "\n")
         playlistOrderRaw = playlistOrderKeys.filter {
             $0 != "local|\(pl.id)"
         }.joined(separator: "\n")
@@ -5351,7 +5308,7 @@ struct RemotePlaylistView: View {
 
     var body: some View {
         // 有缓存第一帧就摆歌；没缓存先摆封面名字 + 骨架，不整页转圈
-        SongListView(title: playlist.liked ? "我喜欢的音乐" : playlist.name,
+        SongListView(title: playlist.liked ? "我喜欢的音乐" : playlist.displayName,
                      cover: cover, songs: songs, loading: !loaded,
                      onRetry: { loaded = false; Task { await load() } },
                      showPlayer: $showPlayer)
@@ -6394,7 +6351,7 @@ struct SyncView: View {
                             VStack(spacing: 0) {
                                 ForEach(Array(state.syncedPlaylists.enumerated()),
                                         id: \.offset) { index, pl in
-                                    Toggle(pl.liked ? "我喜欢的音乐" : pl.name, isOn: Binding(
+                                    Toggle(pl.liked ? "我喜欢的音乐" : pl.displayName, isOn: Binding(
                                         get: { state.syncEnabled[String(pl.id)] ?? true },
                                         set: { state.syncEnabled[String(pl.id)] = $0; state.persist() }))
                                         .font(.system(size: 17))
