@@ -4501,6 +4501,7 @@ struct PlaylistsView: View {
         let cover: String
         var localCoverId: String? = nil
         let name: String
+        var isLiked: Bool = false
         let destination: PlaylistDestination
         var id: String { key }
     }
@@ -4522,6 +4523,10 @@ struct PlaylistsView: View {
             uniqueKeysWithValues: playlistOrderKeys.enumerated()
                 .map { ($1, $0) })
         return items.enumerated().sorted { a, b in
+            // 我喜欢一直在最顶上，拖动排序也压不过它
+            if a.element.isLiked != b.element.isLiked {
+                return a.element.isLiked
+            }
             let pa = pos[a.element.key] ?? Int.max
             let pb = pos[b.element.key] ?? Int.max
             if pa != pb { return pa < pb }
@@ -4571,6 +4576,7 @@ struct PlaylistsView: View {
                             ? (state.accountLikedSongs.first?.cover
                                ?? pl.cover) : pl.cover,
                         name: pl.liked ? "我喜欢的音乐" : pl.displayName,
+                        isLiked: pl.liked,
                         destination: .remote(pl))
                 }))
         }
@@ -4586,6 +4592,7 @@ struct PlaylistsView: View {
                                 ? (state.accountLikedSongs.first?.cover
                                    ?? pl.cover) : pl.cover,
                             name: pl.liked ? "我喜欢的音乐" : pl.displayName,
+                            isLiked: pl.liked,
                             destination: .remote(pl))
                     }))
             }
@@ -4601,9 +4608,22 @@ struct PlaylistsView: View {
             }))
         // 焦点大图：我喜欢+最近3首
         // 下面顺序按长按拖动排好的来，没排过的照平台顺序
-        return groups.map {
-            PlaylistGroup(title: $0.title,
-                          items: orderedItems($0.items))
+        // 账号组和网易云同步组是同一单就只摆一次；
+        // 我喜欢全页只摆一个，当前账号那份优先
+        var seenKeys: Set<String> = []
+        var seenLiked = false
+        return groups.compactMap { group in
+            let items = orderedItems(group.items).filter { item in
+                guard seenKeys.insert(item.key).inserted
+                else { return false }
+                if item.isLiked {
+                    if seenLiked { return false }
+                    seenLiked = true
+                }
+                return true
+            }
+            return items.isEmpty ? nil
+                : PlaylistGroup(title: group.title, items: items)
         }
     }
     private func visibleGroups(
@@ -5496,7 +5516,8 @@ struct SearchView: View {
                         if state.selectedSources.count > 1 {
                             Picker("播放音源", selection: $source) {
                                 ForEach(state.selectedSources, id: \.self) { src in
-                                    Text(MusicSource.names[src] ?? src).tag(src)
+                                    Text(src == "apple" ? "Apple"
+                                             : (MusicSource.names[src] ?? src)).tag(src)
                                 }
                             }
                             .pickerStyle(.segmented)
@@ -5560,7 +5581,7 @@ struct SearchView: View {
                                              })
                             } else if !searching {
                                 Text(source == "apple"
-                                     ? "Apple Music 没找到，或网络没通，换个词重试"
+                                     ? "Apple 没找到，或网络没通，换个词重试"
                                      : "没找到，换个词试试")
                                     .font(.subheadline).foregroundStyle(G.inkSoft)
                                     .padding(.vertical, 20)
