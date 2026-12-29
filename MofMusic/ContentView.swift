@@ -1151,12 +1151,7 @@ struct MiniPlayer: View {
                         .frame(width: 40, height: 40).contentShape(Rectangle())
                 }
                 .buttonStyle(RelayPressStyle())
-                Button { player.next() } label: {
-                    PrevNextIcon(next: true, size: 21)
-                        .foregroundStyle(G.ink)
-                        .frame(width: 40, height: 40).contentShape(Rectangle())
-                }
-                .buttonStyle(RelayPressStyle(direction: 1))
+                // 折叠控件不摆下一曲按钮，左右滑切歌照旧
             }
             .padding(.leading, 12).padding(.trailing, 8)
             .frame(height: 48)
