@@ -11381,6 +11381,11 @@ final class AppState: ObservableObject {
     @Published var homeMode: String = "推荐"     // 主页模式默认推荐
     @Published var homeStyle: String = "默认"    // 主页样式默认「默认」
     @Published var homeRecommendMode: String = "每日推荐"  // 首页歌曲推荐：每日推荐/无限
+    // 小组件歌单默认每日推荐；设置里可改成任意歌单。
+    // 远程歌单另存一份信息，切账号/冷启动还没拉歌单时
+    // 也认得选的是哪一单、能直接拿歌。
+    @Published var widgetPlaylist: String = "daily"
+    @Published var widgetPlaylistInfo: PlaylistInfo? = nil
     @Published var playerStyle: String = "经典"  // 播放器样式默认经典
     @Published var landStyle: String = "跟随"    // 横屏播放样式默认跟随
     @Published var forceFullscreen: Bool = false  // 强制全屏隐藏状态栏，默认关
@@ -11666,6 +11671,220 @@ final class AppState: ObservableObject {
             + localPlaylists.map { ($0.name, "local:\($0.id)") }
     }
 
+    // 小组件歌单：默认每日推荐，当前账号歌单、网易云
+    // 同步歌单、本地歌单全可选。名字带来源，免得
+    // 同名歌单分不清选的是哪一单。
+    private func widgetRemoteValue(_ pl: PlaylistInfo) -> String {
+        "account:\(pl.accountId ?? "")|\(pl.source ?? "netease")|\(pl.remoteId ?? String(pl.id))"
+    }
+    private func widgetPlaylistLabel(_ pl: PlaylistInfo,
+                                     group: String) -> String {
+        "\(group) · \(pl.liked ? "我喜欢的音乐" : pl.name)"
+    }
+    var widgetPlaylistOptions: [(String, String)] {
+        var options: [(String, String)] = [("每日推荐", "daily")]
+        if let account = activeAccount {
+            options += accountPlaylists.map {
+                (widgetPlaylistLabel(
+                    $0, group: MusicSource.name(account.platform)),
+                 widgetRemoteValue($0))
+            }
+        }
+        options += syncedPlaylists
+            .filter { syncEnabled[String($0.id)] ?? true }
+            .map {
+                (widgetPlaylistLabel($0, group: "网易云同步"),
+                 "sync:\($0.id)")
+            }
+        options += localPlaylists.map {
+            ("本地 · \($0.name)", "local:\($0.id)")
+        }
+        // 选过的远程歌单不在当前列表里（切了账号/还没拉到）
+        // 也留着这一项，不让设置里勾选凭空消失。
+        if !options.contains(where: { $0.1 == widgetPlaylist }),
+           let info = widgetPlaylistInfo {
+            let group = info.source.map(MusicSource.name) ?? "歌单"
+            options.append((widgetPlaylistLabel(info, group: group),
+                            widgetPlaylist))
+        }
+        return options
+    }
+    var widgetPlaylistName: String {
+        if widgetPlaylist == "daily" { return "每日推荐" }
+        if let hit = widgetPlaylistOptions.first(
+            where: { $0.1 == widgetPlaylist }) {
+            return hit.0
+        }
+        if widgetPlaylist.hasPrefix("local:") {
+            let id = String(widgetPlaylist.dropFirst("local:".count))
+            if let pl = localPlaylists.first(where: { $0.id == id }) {
+                return "本地 · \(pl.name)"
+            }
+        }
+        if let info = widgetPlaylistInfo {
+            return info.liked ? "我喜欢的音乐" : info.name
+        }
+        return "每日推荐"
+    }
+    func selectWidgetPlaylist(_ value: String) {
+        widgetPlaylist = value
+        if value.hasPrefix("account:") {
+            widgetPlaylistInfo = accountPlaylists.first {
+                widgetRemoteValue($0) == value
+            } ?? widgetPlaylistInfo
+        } else if value.hasPrefix("sync:"),
+                  let id = Int64(value.dropFirst("sync:".count)) {
+            widgetPlaylistInfo = syncedPlaylists.first { $0.id == id }
+        } else {
+            widgetPlaylistInfo = nil
+        }
+        persist()
+    }
+
+    /// 每日推荐那份歌：跟当前账号走。网易云拿真每日
+    /// 推荐；别的平台先用今天缓存的那批，没有再拿
+    /// 平台推荐；没账号用首页推荐。拿不到才退公开推荐，
+    /// 不拿我喜欢冒充每日推荐。
+    private func widgetDailySongs() async -> [Song] {
+        if let account = activeAccount {
+            if account.platform == "netease" {
+                let daily = await NeteaseDirect.dailySongs(
+                    account: account)
+                if !daily.isEmpty {
+                    HomeCache.saveRecommend(daily, uid: uid)
+                    return daily
+                }
+                let cached = HomeCache.recommend(uid: uid)
+                if !cached.isEmpty { return cached }
+            } else if account.platform == "apple" {
+                let cached = HomeCache.appleRecommend
+                if !cached.isEmpty { return cached }
+                let fresh = await AppleDirect.homeRecommend(
+                    excluding: [], limit: 30)
+                if !fresh.isEmpty {
+                    HomeCache.saveAppleRecommend(fresh)
+                    return fresh
+                }
+            } else {
+                let cached = HomeCache.accountRecommend(
+                    accountId: account.id)
+                if !cached.isEmpty { return cached }
+                var fresh: [Song] = []
+                if !accountLikedSongs.isEmpty {
+                    fresh = await API.styleRecommend(
+                        liked: accountLikedSongs, limit: 30,
+                        source: account.platform)
+                }
+                if fresh.isEmpty {
+                    let home = await API.searchHome(
+                        source: account.platform)
+                    fresh = home.recommend.isEmpty
+                        ? home.chart : home.recommend
+                }
+                fresh = fresh.filter { $0.source == account.platform }
+                if !fresh.isEmpty {
+                    HomeCache.saveAccountRecommend(
+                        fresh, accountId: account.id)
+                    return fresh
+                }
+            }
+        } else if let account = AccountStore.account(for: "netease") {
+            let daily = await NeteaseDirect.dailySongs(account: account)
+            if !daily.isEmpty { return daily }
+        }
+        let cached = HomeCache.initialRecommend()
+        if !cached.isEmpty { return cached }
+        return await API.recommendSongs()
+    }
+
+    private func widgetRemoteSongs(_ pl: PlaylistInfo) async -> [Song] {
+        let key: String
+        if let source = pl.source, let accountId = pl.accountId {
+            key = "pl-\(source)-\(accountId)-\(pl.remoteId ?? String(pl.id))"
+        } else {
+            key = "pl-\(pl.id)"
+        }
+        // 打开过的歌单先用本机整单，点小组件立刻起播，
+        // 不等整单重新拉完。
+        if let cached = await PlaylistCache.load(key),
+           !cached.songs.isEmpty {
+            return cached.songs
+        }
+        if let accountId = pl.accountId,
+           let account = AccountStore.all().first(
+               where: { $0.id == accountId }) {
+            let fresh = await ProviderAPI.playlistSongs(
+                account: account, playlist: pl)
+            if !fresh.isEmpty {
+                PlaylistCache.save(
+                    key: key, name: pl.name,
+                    cover: pl.cover.isEmpty
+                        ? (fresh.first?.cover ?? "") : pl.cover,
+                    songs: fresh)
+            }
+            return fresh
+        }
+        let fetched = await API.playlistSongs(id: pl.id)
+        if !fetched.songs.isEmpty {
+            PlaylistCache.save(
+                key: key,
+                name: fetched.name.isEmpty ? pl.name : fetched.name,
+                cover: fetched.cover.isEmpty ? pl.cover : fetched.cover,
+                songs: fetched.songs)
+        }
+        return fetched.songs
+    }
+
+    private func widgetSelectedSongs() async -> [Song] {
+        if widgetPlaylist == "daily" {
+            return await widgetDailySongs()
+        }
+        if widgetPlaylist.hasPrefix("local:") {
+            let id = String(widgetPlaylist.dropFirst("local:".count))
+            return localPlaylists.first { $0.id == id }?.songs ?? []
+        }
+        if widgetPlaylist.hasPrefix("sync:"),
+           let id = Int64(widgetPlaylist.dropFirst("sync:".count)),
+           let pl = syncedPlaylists.first(where: { $0.id == id })
+               ?? widgetPlaylistInfo {
+            return await widgetRemoteSongs(pl)
+        }
+        if widgetPlaylist.hasPrefix("account:") {
+            let pl = accountPlaylists.first {
+                widgetRemoteValue($0) == widgetPlaylist
+            } ?? widgetPlaylistInfo
+            if let pl { return await widgetRemoteSongs(pl) }
+        }
+        return []
+    }
+
+    /// 点小组件起播：从设置选的歌单起播，整单进队列
+    /// （下一首还在这一单里），不打开软件。随机还是
+    /// 顺序跟应用内上次选的播放模式，不写死：随机
+    /// 就随机抽一首开头，顺序/单曲就从第一首开头，
+    /// 后面怎么走也照那个模式（player.mode 本机记住，
+    /// 冷启动点小组件也认上次选择）。选的歌单空了/
+    /// 拿不到歌就退每日推荐，不点个空。
+    @discardableResult
+    func playWidgetPlaylistRandom() async -> Bool {
+        var songs = await widgetSelectedSongs()
+        if songs.isEmpty, widgetPlaylist != "daily" {
+            songs = await widgetDailySongs()
+        }
+        songs = Self.cleanSongs(songs)
+        guard !songs.isEmpty else { return false }
+        var start = 0
+        if player.mode == .shuffle {
+            start = Int.random(in: songs.indices)
+            if songs.count > 1, let current = player.current,
+               songs[start].key == current.key {
+                start = (start + 1) % songs.count
+            }
+        }
+        player.play(songs: songs, startAt: start)
+        return true
+    }
+
     private func rebuildFavoriteKeys() {
         // isFavorite 每行渲染都问，查集合，不扫近千首的数组
         favoriteKeys = favTarget == "liked"
@@ -11928,6 +12147,8 @@ final class AppState: ObservableObject {
         let songCoverOn = songCoverOn, favTarget = favTarget
         let homeMode = homeMode, homeStyle = homeStyle
         let homeRecommendMode = homeRecommendMode
+        let widgetPlaylist = widgetPlaylist
+        let widgetPlaylistInfo = widgetPlaylistInfo
         let playerStyle = playerStyle, landStyle = landStyle
         let forceFullscreen = forceFullscreen
         let lyricLeft = lyricLeft, autoDownload = autoDownload
@@ -11952,6 +12173,13 @@ final class AppState: ObservableObject {
             d.set(homeMode, forKey: "homeMode")
             d.set(homeStyle, forKey: "homeStyle")
             d.set(homeRecommendMode, forKey: "homeRecommendMode")
+            d.set(widgetPlaylist, forKey: "widgetPlaylist")
+            if let widgetPlaylistInfo,
+               let data = try? JSONEncoder().encode(widgetPlaylistInfo) {
+                d.set(data, forKey: "widgetPlaylistInfo")
+            } else {
+                d.removeObject(forKey: "widgetPlaylistInfo")
+            }
             d.set(playerStyle, forKey: "playerStyle")
             d.set(landStyle, forKey: "landStyle")
             d.set(forceFullscreen, forKey: "forceFullscreen")
@@ -12021,6 +12249,11 @@ final class AppState: ObservableObject {
         homeMode = d.string(forKey: "homeMode") ?? "推荐"
         homeStyle = d.string(forKey: "homeStyle") ?? "默认"
         homeRecommendMode = d.string(forKey: "homeRecommendMode") ?? "每日推荐"
+        widgetPlaylist = d.string(forKey: "widgetPlaylist") ?? "daily"
+        if let data = d.data(forKey: "widgetPlaylistInfo") {
+            widgetPlaylistInfo = try? JSONDecoder().decode(
+                PlaylistInfo.self, from: data)
+        }
         playerStyle = d.string(forKey: "playerStyle") ?? "经典"
         landStyle = d.string(forKey: "landStyle") ?? "跟随"
         forceFullscreen = d.object(forKey: "forceFullscreen") as? Bool ?? false
@@ -12056,6 +12289,13 @@ final class AppState: ObservableObject {
         if !["默认", "瀑布"].contains(homeStyle) { homeStyle = "默认" }
         if !["每日推荐", "无限"].contains(homeRecommendMode) {
             homeRecommendMode = "每日推荐"
+        }
+        if widgetPlaylist != "daily",
+           !widgetPlaylist.hasPrefix("local:"),
+           !widgetPlaylist.hasPrefix("sync:"),
+           !widgetPlaylist.hasPrefix("account:") {
+            widgetPlaylist = "daily"
+            widgetPlaylistInfo = nil
         }
         if !["经典", "极简"].contains(playerStyle) { playerStyle = "经典" }
         if !["跟随", "空间", "蒙太奇"].contains(landStyle) { landStyle = "跟随" }

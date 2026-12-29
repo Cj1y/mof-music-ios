@@ -165,12 +165,18 @@ struct WidgetPlayIntent: AudioPlaybackIntent {
     @MainActor
     func perform() async throws -> some IntentResult {
         #if !WIDGET
-        // 还没播过歌（冷启动点小组件）：直接播我喜欢，
-        // 不点个空没反应
-        if AppState.shared.player.current == nil {
-            _ = try? await PlayLikedIntent().perform()
+        let state = AppState.shared
+        if state.player.isPlaying {
+            // 正在播：点小组件暂停，不跳转
+            state.player.toggle()
+        } else if await state.playWidgetPlaylistRandom() {
+            // 没在播：从设置选的小组件歌单起播
+            // （默认每日推荐），随机/顺序跟应用内
+            // 上次选的播放模式，不打开软件
+        } else if state.player.current != nil {
+            state.player.toggle()
         } else {
-            AppState.shared.player.toggle()
+            _ = try? await PlayLikedIntent().perform()
         }
         #endif
         return .result()

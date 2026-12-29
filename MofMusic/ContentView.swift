@@ -6063,6 +6063,14 @@ struct SettingsView: View {
                             state.player.refreshGapless()
                         }
                         .settingsRow()
+                    rowDivider
+                    // 小组件歌单：默认每日推荐，任意歌单可选
+                    choiceRow("小组件歌单",
+                              value: state.widgetPlaylistName,
+                              options: state.widgetPlaylistOptions,
+                              selected: state.widgetPlaylist) {
+                        state.selectWidgetPlaylist($0)
+                    }
                 }
 
                 settingsGroup("播放音源") {
@@ -6217,6 +6225,7 @@ struct SettingsView: View {
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .iosGlassBack()
+        .onAppear { state.refreshAccountDataIfStale() }
     }
 
     private var rowDivider: some View {
