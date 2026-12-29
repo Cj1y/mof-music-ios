@@ -8029,7 +8029,7 @@ struct PlayerView: View {
                             / max(styleCardSpacing, 1), 1))
                     .environmentObject(player)
                     .environmentObject(player.clock)
-                    .scaleEffect(scale)
+                    .scaleEffect(scale, anchor: .center)
                     .offset(x: offset, y: styleCardYOffset)
                     .opacity(stylePicking ? 1 : 0)
                     .allowsHitTesting(false)
@@ -8867,6 +8867,11 @@ struct PlayerView: View {
             .offset(x: landscape ? -geo.frame(in: .global).minX : 0,
                     y: landscape ? -geo.frame(in: .global).minY : 0)
         }
+        // 框钉成真屏尺寸并居中，缩放锚点就是屏幕正中心，
+        // 朝着居中目标位置缩小，不向左上角缩
+        .frame(width: screenWidth > 0 ? screenWidth : nil,
+               height: screenHeight > 0 ? screenHeight : nil,
+               alignment: .center)
         // 先裁大圆角再缩放：以前先缩放再裁，裁的是整屏框，
         // 缩小后的卡片边角根本没被裁到、还是直角。细边和
         // 阴影也在缩放前，中间卡压在两边卡前面有前后关系
